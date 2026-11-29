@@ -1,0 +1,51 @@
+{
+  "name": "dvitest",
+  "version": "0.0.0",
+  "description": "A drop-in pool for vitest 5.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/liveappbase/dvitest.git"
+  },
+  "bugs": {
+    "url": "https://github.com/liveappbase/dvitest/issues"
+  },
+  "homepage": "https://github.com/liveappbase/dvitest#readme",
+  "keywords": [
+    "vitest",
+    "pool",
+    "test"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "bin": {
+    "dvitest": "./dist/bin/dvitest.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
+  "peerDependencies": {
+    "vitest": "~5.1.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "oxlint src bin test",
+    "pretest": "npm run build",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "oxlint": "^1.95.0",
+    "typescript": "^5.9.3",
+    "vitest": "~5.1.2"
+  }
+}
