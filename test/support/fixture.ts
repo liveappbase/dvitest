@@ -34,11 +34,52 @@ export interface ConfigSpec {
  * vitest.config.mjs is used as it is (it names no dvitest pool); the basic fixture's
  * setup-file.mjs is copied in.
  */
-export function freshMulti(): string {
+export function freshMulti(root: MultiRoot = {}): string {
   const dir = tempDir()
   cpSync(join(FIXTURES, 'multi'), dir, { recursive: true })
   cpSync(join(FIXTURES, 'basic', 'setup-file.mjs'), join(dir, 'setup-file.mjs'))
+  if (root.rootPool || root.injectThreadsProject) writeMultiConfig(dir, root)
   return dir
+}
+
+export interface MultiRoot {
+  /**
+   * Give the ROOT config a pool object, which its inline project inherits (packages/a and
+   * packages/b keep their own config files): `dvitest` is `pool: dvitest(opts)` wrapped by
+   * the witness; `other` is a pool object NOT named dvitest that runs vitest's forks worker.
+   */
+  rootPool?: { dvitest: { worker?: string } } | 'other'
+  /** Also add a project from a plugin's configureVitest hook, during the run. */
+  injectThreadsProject?: boolean
+}
+
+function writeMultiConfig(dir: string, root: MultiRoot): void {
+  const lines = [`import { defineConfig } from 'vitest/config'`]
+  let pool = ''
+  if (root.rootPool === undefined) {
+    // no pool in the root config
+  } else if (root.rootPool === 'other') {
+    lines.push(`import { ForksPoolWorker } from 'vitest/node'`)
+    pool = `pool: { name: 'other', createPoolWorker(o) { const w = new ForksPoolWorker(o); Object.defineProperty(w, 'name', { value: 'other' }); return w } },`
+  } else {
+    lines.push(`import { witness } from ${JSON.stringify(pathToFileURL(WITNESS).href)}`)
+    pool = `pool: witness(${JSON.stringify(root.rootPool.dvitest)}),`
+  }
+  const plugins = root.injectThreadsProject
+    ? `plugins: [{ name: 'inject', async configureVitest({ project, injectTestProjects }) {
+        if (project.name !== 'inline') return
+        await injectTestProjects({ test: { name: 'injected', pool: 'threads', include: ['packages/b/b.test.mjs'] } })
+      } }],`
+    : ''
+  lines.push(`export default defineConfig({
+  ${plugins}
+  test: {
+    ${pool}
+    setupFiles: ['./setup-file.mjs'],
+    projects: ['packages/*', { extends: true, test: { name: 'inline', include: ['inline/*.test.mjs'] } }],
+  },
+})`)
+  writeFileSync(join(dir, 'vitest.config.mjs'), lines.join('\n') + '\n')
 }
 
 function tempDir(): string {
