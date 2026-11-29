@@ -1,0 +1,15 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`matching snapshot 1`] = `
+{
+  "a": 1,
+}
+`;
+
+exports[`mismatching snapshot 1`] = `
+{
+  "b": 3,
+}
+`;
+
+exports[`removed test 1`] = `"obsolete"`;
