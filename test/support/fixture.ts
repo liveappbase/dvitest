@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 export const REPO = realpathSync(fileURLToPath(new URL('../..', import.meta.url)))
-const FIXTURE = join(REPO, 'test', 'fixtures', 'basic')
+const FIXTURES = join(REPO, 'test', 'fixtures')
 const TMP_ROOT = join(REPO, '.tmp')
 const VITEST_BIN = join(REPO, 'node_modules', 'vitest', 'vitest.mjs')
 const DVITEST_BIN = join(REPO, 'dist', 'bin', 'dvitest.js')
@@ -29,14 +29,31 @@ export interface ConfigSpec {
   projects?: boolean
 }
 
+/**
+ * A fresh copy of the `multi` fixture: projects with their own config files. Its committed
+ * vitest.config.mjs is used as it is (it names no dvitest pool); the basic fixture's
+ * setup-file.mjs is copied in.
+ */
+export function freshMulti(): string {
+  const dir = tempDir()
+  cpSync(join(FIXTURES, 'multi'), dir, { recursive: true })
+  cpSync(join(FIXTURES, 'basic', 'setup-file.mjs'), join(dir, 'setup-file.mjs'))
+  return dir
+}
+
+function tempDir(): string {
+  mkdirSync(TMP_ROOT, { recursive: true })
+  const dir = realpathSync(mkdtempSync(join(TMP_ROOT, 'run-')))
+  created.push(dir)
+  return dir
+}
+
 const created: string[] = []
 
 /** A fresh copy of the fixture with its own vitest.config.mjs. */
 export function freshFixture(spec: ConfigSpec = {}): string {
-  mkdirSync(TMP_ROOT, { recursive: true })
-  const dir = realpathSync(mkdtempSync(join(TMP_ROOT, 'run-')))
-  created.push(dir)
-  cpSync(FIXTURE, dir, { recursive: true })
+  const dir = tempDir()
+  cpSync(join(FIXTURES, 'basic'), dir, { recursive: true })
   writeConfig(dir, spec)
   return dir
 }
@@ -81,6 +98,8 @@ export interface SetupRecord {
   pool: string | null
   thread: boolean
   childProcess: boolean
+  project: string | null
+  file: string | null
 }
 
 export interface RunResult {

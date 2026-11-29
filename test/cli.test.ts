@@ -84,13 +84,52 @@ describe('cell 6b: dvitest run arguments', () => {
     expect(passed(full)).toBeGreaterThan(1)
   })
 
-  it('--exclude: same as vitest run; CONTROL: the excluded file did not run', async () => {
+  it('--exclude adds to the config\'s own exclude, as in vitest run: only a.test.mjs runs', async () => {
+    // the config excludes b; the CLI excludes c. vitest's CLI turns --exclude into an extra
+    // exclude (normalizeCliOptions); taken as a plain option it would REPLACE the config's.
+    const spec: ConfigSpec = { test: { exclude: ['tests/b.test.mjs'] } }
     const args = ['--exclude', 'tests/c.test.mjs']
-    const def = await runFixture(freshFixture(), { cli: 'vitest', args })
-    const dv = await runFixture(freshFixture(), { cli: 'dvitest', args })
+    const def = await runFixture(freshFixture(spec), { cli: 'vitest', args })
+    const dv = await runFixture(freshFixture(spec), { cli: 'dvitest', args })
     expectEqual(def, dv)
     const names = (r: RunResult) => r.raw.testResults.map((f: { name: string }) => f.name.split('/').pop()).sort()
-    expect(names(dv)).toEqual(['a.test.mjs', 'b.test.mjs'])
+    expect(names(def)).toEqual(['a.test.mjs'])
+    expect(names(dv)).toEqual(['a.test.mjs'])
+  })
+
+  for (const [label, extra, message] of [
+    ['an unknown option', ['--bogus'], 'Unknown option `--bogus`'],
+    ['a misspelt option', ['--reporters=junit'], 'Unknown option `--reporters`'],
+  ] as const) {
+    it(`${label} is refused like vitest run refuses it: exit 1, the message, no run`, async () => {
+      const def = await runFixture(freshFixture(), { cli: 'vitest', args: [...extra] })
+      const dv = await runFixture(freshFixture(), { cli: 'dvitest', args: [...extra] })
+      for (const r of [def, dv]) {
+        expect(r.code).toBe(1)
+        expect(r.output).toContain(message)
+        expect(r.raw, 'no JSON report').toBeNull()
+        expect(r.globalSetup).toBe(0)
+        expect(r.setupFiles.length).toBe(0)
+      }
+    })
+  }
+
+  it('--help prints help, exits 0 and starts no run, like vitest run --help', async () => {
+    const def = await runFixture(freshFixture(), { cli: 'vitest', args: ['--help'] })
+    const dv = await runFixture(freshFixture(), { cli: 'dvitest', args: ['--help'] })
+    for (const r of [def, dv]) {
+      expect(r.code).toBe(0)
+      expect(r.output).toContain('--pool')
+      expect(r.raw, 'no JSON report').toBeNull()
+      expect(r.globalSetup).toBe(0)
+      expect(r.setupFiles.length).toBe(0)
+    }
+  })
+
+  it('CONTROL: the same arguments without the bad option do start a run', async () => {
+    const dv = await runFixture(freshFixture(), { cli: 'dvitest' })
+    expect(dv.raw).not.toBeNull()
+    expect(dv.globalSetup).toBe(1)
   })
 
   it('a handle left open in the main process: the run exits as vitest run does', async () => {
@@ -101,6 +140,23 @@ describe('cell 6b: dvitest run arguments', () => {
     expectEqual(def, dv)
     expect(def.output).toContain('close timed out')
     expect(dv.output).toContain('close timed out')
+  })
+
+  it('a config that already sets pool: dvitest() runs as it is, as vitest run runs it', async () => {
+    const def = await runFixture(freshFixture({ dvitest: {} }), { cli: 'vitest' })
+    const dv = await runFixture(freshFixture({ dvitest: {} }), { cli: 'dvitest' })
+    expectEqual(def, dv)
+    expect(dv.poolCalls).toBeGreaterThanOrEqual(1)
+    expectWorkers(dv, 3, 'forks')
+  })
+
+  it('--pool vmThreads is refused before any run, with the reason', async () => {
+    const dv = await runFixture(freshFixture(), { cli: 'dvitest', args: ['--pool', 'vmThreads'] })
+    expect(dv.code).toBe(1)
+    expect(dv.output).toContain('vmThreads')
+    expect(dv.output).toContain('pool name')
+    expect(dv.raw).toBeNull()
+    expect(dv.globalSetup).toBe(0)
   })
 
   it('a missing subcommand is refused with usage and exit code 2', async () => {
