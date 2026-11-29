@@ -49,7 +49,8 @@ npx dvitest run [vitest options] [filters]
 `dvitest run` takes the same options as `vitest run`, and refuses an unknown option as
 `vitest run` does. It runs every project in dvitest, also a project with its own config file.
 The inner worker of each project is the one `vitest run` with the same arguments would use:
-`--pool forks|threads` if you give it, else the pool that project sets, else `forks`.
+`--pool forks|threads` if you give it, else the pool that project sets, else `forks`. A project
+that already sets `pool: dvitest()` keeps its own dvitest pool.
 
 ## Known differences from the default pool
 
@@ -66,7 +67,9 @@ The inner worker of each project is the one `vitest run` with the same arguments
 - `vmForks` and `vmThreads`: vitest's runtime changes its behaviour for these by the pool name,
   so `dvitest({ worker: 'vmForks' })` throws. Use `pool: 'vmForks'` without dvitest.
 - A custom pool other than dvitest: `dvitest run` refuses a config or project that sets one.
-  If every project already sets `pool: dvitest()`, `dvitest run` runs them as they are.
+- A project that a plugin adds during the run (`injectTestProjects`): without `--pool`,
+  `dvitest run` does not know its pool, so that project's files fail with a message that
+  names the project. Give `--pool`, or set `pool: dvitest()` in the config.
 
 ## Recursion marker
 

@@ -13,7 +13,8 @@
 //
 // The inner worker per project is the one `vitest run` with the same arguments would use:
 // `--pool forks|threads` if given, else the pool each project resolves to (found by
-// resolving the config once before the run). Around the run it does what vitest's own CLI
+// resolving the config once before the run). A project that already sets `pool: dvitest()`
+// keeps its own dvitest pool. Around the run it does what vitest's own CLI
 // does: normalizeCliOptions, then ctx.exit() unless the server is kept (watch mode).
 import { posix } from 'node:path'
 import { createCLI, resolveConfig, startVitest } from 'vitest/node'
@@ -53,49 +54,48 @@ const WORKERS: readonly string[] = ['forks', 'threads']
 
 /**
  * The dvitest pool `dvitest run` passes: a class instance, so vitest's CLI-option merge
- * assigns it whole (see the header). It picks the inner worker per project.
+ * assigns it whole (see the header). It hands each project's workers to that project's pool.
  */
 export class CliPool implements PoolRunnerInitializer {
   readonly name = POOL_NAME
-  constructor(
-    private readonly pools: Record<DvitestWorker, PoolRunnerInitializer>,
-    private readonly workerFor: (projectName: string) => DvitestWorker,
-  ) {}
+  constructor(private readonly poolFor: (projectName: string) => PoolRunnerInitializer) {}
 
   createPoolWorker(options: PoolOptions): PoolWorker {
-    return this.pools[this.workerFor(options.project.name)].createPoolWorker(options)
+    return this.poolFor(options.project.name).createPoolWorker(options)
   }
 }
 
 interface ResolvedProjectEntry {
-  projectConfig: { name: string; pool: string; poolRunner?: { name: string } }
+  projectConfig: { name: string; pool: string; poolRunner?: PoolRunnerInitializer }
 }
 
+const label = (name: string) => (name ? `project "${name}"` : 'the config')
+
 /**
- * The inner worker of each project, by project name, as the config resolves it. `null`
- * means every project already uses a dvitest pool, and the run needs no override.
+ * The pool of each project, by project name, as the config resolves it: a dvitest pool of
+ * the project's own worker kind, or the project's own dvitest pool if it already sets one.
  */
-async function configuredWorkers(options: LooseOptions): Promise<Map<string, DvitestWorker> | null> {
+async function configuredPools(
+  options: LooseOptions,
+  pools: Record<DvitestWorker, PoolRunnerInitializer>,
+): Promise<Map<string, PoolRunnerInitializer>> {
   const resolved = ((await resolveConfig(structuredClone(options))) as unknown as {
     test: { resolvedProjects?: ResolvedProjectEntry[] }
   }).test
-  const entries = resolved.resolvedProjects ?? []
-  const runners = entries.filter((e) => e.projectConfig.poolRunner)
-  if (entries.length > 0 && runners.length === entries.length && runners.every((e) => e.projectConfig.poolRunner!.name === POOL_NAME)) {
-    return null
-  }
-  const workers = new Map<string, DvitestWorker>()
-  for (const { projectConfig: { name, pool, poolRunner } } of entries) {
-    const label = name ? `project "${name}"` : 'the config'
+  const byProject = new Map<string, PoolRunnerInitializer>()
+  for (const { projectConfig: { name, pool, poolRunner } } of resolved.resolvedProjects ?? []) {
     if (poolRunner) {
-      throw new Error(`dvitest run: ${label} sets the custom pool "${poolRunner.name}". dvitest run cannot wrap a custom pool.`)
+      if (poolRunner.name !== POOL_NAME) {
+        throw new Error(`dvitest run: ${label(name)} sets the custom pool "${poolRunner.name}". dvitest run cannot wrap a pool that is not dvitest.`)
+      }
+      byProject.set(name, poolRunner)
+    } else if (WORKERS.includes(pool)) {
+      byProject.set(name, pools[pool as DvitestWorker])
+    } else {
+      throw new Error(`dvitest run: ${label(name)} sets pool "${pool}". dvitest runs only "forks" and "threads" workers.`)
     }
-    if (!WORKERS.includes(pool)) {
-      throw new Error(`dvitest run: ${label} sets pool "${pool}". dvitest runs only "forks" and "threads" workers.`)
-    }
-    workers.set(name, pool as DvitestWorker)
   }
-  return workers
+  return byProject
 }
 
 /** The value for the CLI option `pool`, or `undefined` to leave the run as it is. */
@@ -108,10 +108,23 @@ async function poolOption(options: LooseOptions, deps: CliDeps): Promise<CliPool
   // under the recursion marker dvitest() gives plain pool names: run as vitest run would
   if (typeof forks === 'string' || typeof threads === 'string') return asked as DvitestWorker | undefined
   const pools = { forks, threads }
-  if (asked !== undefined) return new CliPool(pools, () => asked as DvitestWorker)
-  const workers = await configuredWorkers(options)
-  if (workers === null) return undefined
-  return new CliPool(pools, (projectName) => workers.get(projectName) ?? 'forks')
+  if (asked !== undefined) {
+    const pool = pools[asked as DvitestWorker]
+    return new CliPool(() => pool)
+  }
+  const byProject = await configuredPools(options, pools)
+  return new CliPool((projectName) => {
+    const pool = byProject.get(projectName)
+    // A project a plugin adds during the run (injectTestProjects) was not in the config read
+    // before the run, so its pool is not known here. Fail; never guess a worker.
+    if (!pool) {
+      throw new Error(
+        `dvitest run: ${label(projectName)} was added during the run, so dvitest run does not know its pool. ` +
+          `Run it with --pool forks or --pool threads, or set pool: dvitest() in the config.`,
+      )
+    }
+    return pool
+  })
 }
 
 async function start(filters: string[], options: LooseOptions, deps: CliDeps): Promise<void> {
