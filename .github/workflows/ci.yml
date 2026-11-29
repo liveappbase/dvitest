@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # weekly, so a new vitest 5 release is seen without a push
+  schedule:
+    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
@@ -29,10 +32,11 @@ jobs:
       - run: npm run lint
       - run: npm test
 
-  # The pass-through relies on vitest worker classes marked experimental. This leg runs the
-  # EQUAL cells on the newest vitest 5; when it is green on a newer minor, widen the peer range.
+  # The pass-through relies on vitest worker classes marked experimental, and dvitest run on
+  # how vitest hands CLI options to projects. This leg runs those cells on the newest vitest 5;
+  # when it is green on a newer minor, widen the peer range.
   latest-vitest-5:
-    name: EQUAL on the latest vitest 5
+    name: cells on the latest vitest 5
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -45,4 +49,4 @@ jobs:
       - run: npm i --no-save vitest@5
       - run: node -e "console.log('vitest', require('vitest/package.json').version)"
       - run: npm run build
-      - run: npx vitest run test/equal.test.ts -t "cell 1:"
+      - run: npx vitest run test/equal.test.ts test/cli.test.ts test/projects.test.ts
