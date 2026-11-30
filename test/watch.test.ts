@@ -8,9 +8,9 @@
 // it) resolves to run mode, and IS queued. CONTROL: `vitest --watch` is not queued. A config file
 // with `watch: true` in such a shell is a watch run: capped and journaled like any other.
 //
-// A refused watch run does not end the watcher (review round 3, P2-2): vitest's rerun timer does
-// not catch what onTestRunStart throws. The run-mode refusal still exits non-zero
-// (test/plugin.test.ts, "policy refuses").
+// The policy runs ONCE in watch mode, when the watcher starts (round 4, P2-2): a refusal there ends
+// the process with a non-zero code before any test runs, and writes one refused row. CONTROL: an
+// admitting policy lets watching start, and no run of the watcher calls the policy again.
 import { appendFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
@@ -158,25 +158,44 @@ describe('the cap on every watch run, also after a config restart; one row per r
   }, 120_000)
 })
 
-describe('P2-2: a refused watch run does not end the watcher', () => {
-  it('the watcher stays up, says why, writes one refused row, holds no slot, and the next save runs', async () => {
+describe('the policy at a watch start runs once (round 4, P2-2)', () => {
+  const policyCalls = (dir: string) => {
+    try {
+      return readFileSync(join(dir, 'policy.log'), 'utf8').trim().split('\n').filter(Boolean)
+    } catch {
+      return []
+    }
+  }
+
+  it('a refusing policy at the watch start: the process exits non-zero before the first run, with one refused row', async () => {
     const dir = freshQueueFixture({ opts, seam: true })
     const q = join(dir, 'queue')
-    const slots = anySlot(q)
-    const w = start(dir, { watch: true, args: ['two/'], env: { DVT_POLICY: 'refuse-second', DVT_SLEEP: '200' } })
-    await waitFor(() => intervals(dir).length === 2, 30_000, 'the first watch run to end')
+    // on a watcher that does not exit, the fixture kills it after 30 s (code null)
+    const w = start(dir, { watch: true, timeoutMs: 30_000, env: { DVT_POLICY: 'refuse-big', DVT_POLICY_LOG: join(dir, 'policy.log') } })
+    const r = await w.done
+    expect(r.code, r.output).not.toBe(0)
+    expect(r.code).not.toBeNull()
+    expect(r.output).toContain('this run is refused — a big run goes to CI')
+    expect(filesStarted(dir), 'no test file started').toBe(0)
+    expect(readAdmits(q, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'a big run goes to CI', watch: true, specs: 14 })])
+    expect(readHolds(q, 0)).toEqual([])
+    expect(policyCalls(dir)).toEqual(['watch 14'])
+  }, 120_000)
+
+  it('CONTROL: an admitting policy: watching starts, and the runs and a rerun write their rows with no policy call', async () => {
+    const dir = freshQueueFixture({ opts, seam: true })
+    const q = join(dir, 'queue')
+    const w = start(dir, { watch: true, args: ['two/'], env: { DVT_POLICY: 'refuse-big', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_SLEEP: '200' } })
+    await waitFor(() => watchRows(q).length === 1, 30_000, 'the first watch run\'s row')
+    expect(policyCalls(dir), 'the policy ran at the watch start').toEqual(['watch 2'])
     await sleep(500)
     appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
-    await waitFor(() => w.output().includes('this run is refused — not this one'), 30_000, 'the refusal')
-    await sleep(1500)
-    expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
-    expect(w.child.signalCode).toBeNull()
-    expect(readAdmits(q, 0).filter((r) => r.refused === true)).toEqual([expect.objectContaining({ refusal: 'not this one', watch: true })])
-    const before = filesStarted(dir)
-    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
-    await waitFor(() => filesStarted(dir) > before, 30_000, 'the next save to run')
-    await waitFor(() => watchRows(q).filter((r) => r.refused !== true).length === 2, 10_000, 'its row')
-    expect(await slots.stop(), 'a slot held by the watcher').toBe(false)
+    await waitFor(() => watchRows(q).length === 2, 30_000, 'the rerun\'s row')
+    expect(watchRows(q)).toEqual([
+      expect.objectContaining({ unqueued: true, specs: 2, origin: 'fixture' }),
+      expect.objectContaining({ unqueued: true, specs: 1, origin: 'fixture' }),
+    ])
+    expect(policyCalls(dir), 'no policy call for a run of the watcher').toEqual(['watch 2'])
     expect(w.child.exitCode, 'the watcher is still running').toBeNull()
   }, 120_000)
 })

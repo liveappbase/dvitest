@@ -4,8 +4,9 @@
 // Also: a queue module that cannot load lets the run go on, and says so once. The order check is
 // made at the first admission of a start only: a later admission of the same start (a big run
 // after a fast-lane run) is not late because of the earlier run's workers. Watch mode takes no
-// slot: every start gets min(files, 2) workers, the policy sees `watch: true` and can refuse, and
-// each run writes one row with its file count and how long it ran (round 3). The public
+// slot: every start gets min(files, 2) workers and each run writes one row with its file count and
+// how long it ran (round 3); the policy runs once, at the watch start, sees `watch: true` and can
+// refuse there; no run of the watcher calls it (round 4). The public
 // seam is bounded: an async annotate is awaited, and an annotate or a policy that never answers
 // is cut after the seam bound, the run admitted and the error kind journaled (review P3-2).
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
@@ -182,13 +183,32 @@ describe('watch mode: no slot; the cap, the policy and one row per run', () => {
     expect(p.project.config.maxWorkers).toBe(4)
   })
 
-  it('the policy sees watch: true, and a refusal refuses: one refused row, no slot', async () => {
+  it('a watch run calls no policy (round 4, P2-2): three runs, three rows, no call', async () => {
+    let calls = 0
+    const h = harness({}, { watch: true, seam: { policy: () => { calls++; return { refuse: 'never asked' } } } })
+    for (const n of [1, 2, 3]) {
+      await h.run.onTestRunStart(spec(n))
+      await h.run.onTestRunEnd()
+    }
+    expect(calls).toBe(0)
+    expect(readAdmits(h.dir, 0).map((r) => [r.specs, r.refused])).toEqual([[1, undefined], [2, undefined], [3, undefined]])
+  })
+
+  it('the watch start: the policy runs once, sees watch: true, and a refusal throws with one refused row, no slot', async () => {
     const seen: SeamContext[] = []
     const h = harness({}, { watch: true, seam: { policy: (_s, ctx) => { seen.push(ctx); return { refuse: 'no watch here' } } } })
-    await expect(h.run.onTestRunStart(spec(2))).rejects.toThrow('no watch here')
-    expect(seen.map((c) => c.watch)).toEqual([true])
-    expect(readAdmits(h.dir, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'no watch here', watch: true })])
+    await expect(h.run.watchStart(spec(2))).rejects.toThrow('no watch here')
+    expect(seen.map((c) => [c.watch, c.files])).toEqual([[true, 2]])
+    expect(readAdmits(h.dir, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'no watch here', watch: true, specs: 2 })])
     expect(probe(slotFile(h.dir, 'slot-0'))).not.toBe('held')
+  })
+
+  it('CONTROL: the watch start with an admitting policy: no throw, no row', async () => {
+    let calls = 0
+    const h = harness({}, { watch: true, seam: { policy: () => { calls++; return 'admit' } } })
+    await h.run.watchStart(spec(2))
+    expect(calls).toBe(1)
+    expect(readAdmits(h.dir, 0)).toEqual([])
   })
 })
 

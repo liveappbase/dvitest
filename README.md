@@ -155,11 +155,11 @@ does not answer in time, the run is admitted and the journal row names the kind 
 (`annotateError` or `policyError`; `TimeoutError` when it did not answer). A policy that did not
 answer also prints one line.
 
-The policy runs for every run of the plugin, whatever the queue's state: also for a watch run
-(`watch: true`; a refused watch run prints the message and the watcher waits for the next
-change), for a nested run
+The policy runs for every run of the plugin, whatever the queue's state: for a nested run
 (`DVITEST_QUEUE_HELD=1` or `DVITEST_CHILD=1`), when the queue folder is not usable, and when the
-queue cannot load. So no setting gets a run past a refusal. `inherited` is `true` for a nested
+queue cannot load. In watch mode it runs ONCE, when the watcher starts, with `watch: true` and the
+test files the command line names: a refusal prints the message and ends vitest with a non-zero
+exit before any test runs. The runs of a watcher that started do not ask the policy again. So no setting gets a run past a refusal. `inherited` is `true` for a nested
 run: it takes no slot of its own, and a policy that refuses big runs can let it in, so a test
 that starts vitest is not failed by its own project's policy.
 

@@ -24,8 +24,10 @@
 // WATCH MODE IS NOT QUEUED. A watch run takes no slot: it prints one line, gets at most
 // min(files, FAST_WORKERS) workers on EVERY run (a restart after a config edit makes a new
 // QueueRun, which caps again), and writes one journal row per run with its file count and how
-// long it ran, so its machine time can be counted. The policy still runs and sees `watch: true`.
-// (A watcher that held a slot per rerun met three rounds of defects in one class: starts that
+// long it ran, so its machine time can be counted. The policy runs ONCE, when the watcher starts
+// (in configureVitest, which vitest awaits while it creates the instance), and sees `watch: true`:
+// a refusal ends vitest before it watches, with a non-zero exit. No run of the watcher asks it
+// again, so no vitest internals are needed to keep a watcher alive past a refusal. (A watcher that held a slot per rerun met three rounds of defects in one class: starts that
 // overlap in one process. Taking watch out of the queue removes the class.) A bare `vitest` whose
 // stdin is not a TTY resolves `watch` to false, so it is queued like `vitest run`.
 //
@@ -48,7 +50,10 @@
 // THE POLICY RUNS FIRST, whatever the queue's state: before the queue folder is checked, before
 // the queue module (which carries a native module) is loaded, and for a nested run. No setting
 // gets a run past a refusal; a refusal is journaled (ONE row, `refused: true`) whenever the queue
-// folder is usable.
+// folder is usable. In watch mode "first" is the watcher's start (above).
+//
+// A RUN OF NO TEST FILE (`--changed` with nothing changed, `related` with nothing related) runs
+// nothing: it takes no slot and waits for none. It is journaled (`unqueued: true`, `specs: 0`).
 import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
@@ -96,7 +101,9 @@ export interface QueueSeam {
    * Admit the run, or refuse it: a refused run does not run, prints the message, and is journaled
    * as refused. It runs for every run whatever the queue's state: also a nested run
    * (DVITEST_QUEUE_HELD=1 or DVITEST_CHILD=1; `ctx.inherited`), a queue folder that is not usable
-   * and a queue that cannot load, so no setting gets past a refusal. A policy that has not
+   * and a queue that cannot load, so no setting gets past a refusal. In watch mode it runs ONCE,
+   * when the watcher starts, with the files of the command line (`ctx.watch` is true): a refusal
+   * ends vitest before it watches; the watcher's runs do not ask again. A policy that has not
    * answered after SEAM_MS admits the run.
    */
   policy?: (specs: readonly TestSpecification[], ctx: SeamContext) => Decision | Promise<Decision>
@@ -161,20 +168,14 @@ function globalSetupRan(): boolean {
   return (globalThis as unknown as Globals)[GLOBAL_SETUP_MARK] === true
 }
 
-/** Marks a policy's refusal, also one thrown by another copy of this module. */
-const REFUSAL = Symbol.for('dvitest.refusal')
-
 /** A policy's refusal: vitest prints the message, and the run does not run. */
 class Refusal extends Error {
-  readonly [REFUSAL] = true
   constructor(message: string) {
     super(`dvitest: this run is refused — ${message}`)
     this.name = 'Refusal'
     this.stack = this.message
   }
 }
-
-const isRefusal = (e: unknown): e is Error => e instanceof Error && (e as unknown as Record<symbol, unknown>)[REFUSAL] === true
 
 const errorKind = (e: unknown): string => (e instanceof Error ? e.name : typeof e)
 
@@ -294,32 +295,11 @@ export class QueueRun {
     // startVitest) IS nested, as a child process would be.
     const inherited = cfg.inherited && !this.queued
     const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch, inherited }
-    const fields: Fields = {}
-    const { annotate, policy } = this.opts
-    if (annotate !== undefined) {
-      try {
-        Object.assign(fields, plainFields(await bounded(() => annotate(specs, ctx), this.deps.seamMs)))
-      } catch (e) {
-        fields.annotateError = errorKind(e)
-      }
-    }
-    fields.specs = files
+    const fields = await this.annotated(specs, ctx)
     // THE POLICY RUNS FIRST: before the queue folder, the queue module and the nested-run check,
-    // so no setting gets a run past a refusal
-    if (policy !== undefined) {
-      let d: Decision | undefined
-      try {
-        d = await bounded(() => policy(specs, ctx), this.deps.seamMs)
-      } catch (e) {
-        fields.policyError = errorKind(e)
-        if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
-      }
-      if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') {
-        // journaled whenever the folder is usable (recordRefused writes nothing to a relative one)
-        if (cfg.enabled) recordRefused(cfg.dir, cfg.budget, 'vitest', d.refuse, fields, inherited, watch)
-        throw new Refusal(d.refuse)
-      }
-    }
+    // so no setting gets a run past a refusal. In watch mode it ran ONCE, when the watcher
+    // started (watchStart); no run of the watcher asks it again.
+    if (!watch) await this.decide(specs, ctx, cfg, fields)
     if (this.closed) return
     if (watch) {
       this.watchStarted(cfg, inherited, fields)
@@ -353,6 +333,58 @@ export class QueueRun {
     } catch (e) {
       this.unavailable(e)
     }
+  }
+
+  /** The journal fields of a run: annotate's (bounded; an error is named), and the file count. */
+  private async annotated(specs: readonly TestSpecification[], ctx: SeamContext): Promise<Fields> {
+    const fields: Fields = {}
+    const { annotate } = this.opts
+    if (annotate !== undefined) {
+      try {
+        Object.assign(fields, plainFields(await bounded(() => annotate(specs, ctx), this.deps.seamMs)))
+      } catch (e) {
+        fields.annotateError = errorKind(e)
+      }
+    }
+    fields.specs = ctx.files
+    return fields
+  }
+
+  /** Ask the policy (bounded). A refusal is journaled (ONE row, whenever the folder is usable)
+   *  and thrown; anything else, a throw or no answer too, admits the run. */
+  private async decide(specs: readonly TestSpecification[], ctx: SeamContext, cfg: QueueConfig | null, fields: Fields): Promise<void> {
+    const { policy } = this.opts
+    if (policy === undefined) return
+    let d: Decision | undefined
+    try {
+      d = await bounded(() => policy(specs, ctx), this.deps.seamMs)
+    } catch (e) {
+      fields.policyError = errorKind(e)
+      if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
+    }
+    if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') {
+      // journaled whenever the folder is usable (recordRefused writes nothing to a relative one)
+      if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', d.refuse, fields, ctx.inherited, ctx.watch)
+      throw new Refusal(d.refuse)
+    }
+  }
+
+  /**
+   * THE POLICY OF A WATCH RUN, once: when the watcher starts, before its first run. A refusal is
+   * journaled (one row, `refused: true, watch: true`) and thrown, so vitest ends before it
+   * watches. The runs of the watcher do not ask the policy again.
+   */
+  async watchStart(specs: readonly TestSpecification[]): Promise<void> {
+    if (this.opts.policy === undefined) return
+    let cfg: QueueConfig | null = null
+    try {
+      cfg = queueConfig(this.opts.queue ?? {}, process.env)
+    } catch {
+      /* the policy still runs; the refusal is not journaled */
+    }
+    const files = specs.length
+    const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch: true, inherited: cfg?.inherited === true }
+    await this.decide(specs, ctx, cfg, await this.annotated(specs, ctx))
   }
 
   /** A watch run goes on unqueued; its row is written at its end, with how long it ran. */
@@ -500,35 +532,21 @@ export class QueueRun {
 interface VitestLike extends RunHost {
   config: { watch: boolean; reporters: unknown[] }
   onClose: (fn: () => void) => void
+  getRelevantTestSpecifications: (filters?: string[]) => Promise<TestSpecification[]>
 }
 
 /**
- * A REFUSED WATCH RUN MUST NOT END THE WATCHER. vitest's rerun timer (a file save) and its key
- * handler do not catch what onTestRunStart throws, and vitest's own handler for an unhandled
- * rejection then ends the process. So in watch mode a refusal is caught where every run, rerun
- * and API run of vitest goes through, its `runFiles`: the message is printed, the run ends with no
- * test, and the watcher waits for the next change. In run mode it is thrown on as before (the run
- * fails). `runFiles` (and the watcher's `invalidates` below) are not public API: on a vitest
- * without them nothing is wrapped, and a refused watch rerun ends the watcher (or the next save of
- * the same file is not rerun); the watch cells on the latest vitest 5 would show it.
+ * The test files a watcher's first run would get: the files of the command line's filters. The
+ * filters are read from `config._cliFilters`, which is not public API: on a vitest without it the
+ * policy at a watch start gets every test file of the config. Files that cannot be listed: none.
  */
-function keepWatcherOnRefusal(vitest: VitestLike): void {
-  const v = vitest as unknown as { runFiles?: (...args: unknown[]) => Promise<unknown> }
-  const inner = v.runFiles
-  if (typeof inner !== 'function') return
-  v.runFiles = async function (this: unknown, ...args: unknown[]): Promise<unknown> {
-    try {
-      return await inner.apply(this, args)
-    } catch (e) {
-      if (!isRefusal(e) || vitest.config.watch !== true) throw e
-      process.stderr.write(`${e.message}\n`)
-      // The refused run stopped before vitest forgets the files it was told had changed, and
-      // vitest never reruns a file it still remembers as changed: forget them, so the next save
-      // of the same file runs it. (Its workers start fresh, so nothing stale is kept.)
-      const changed = (this as { watcher?: { invalidates?: unknown } } | undefined)?.watcher?.invalidates
-      if (changed instanceof Set) changed.clear()
-      return { testModules: [], unhandledErrors: [] }
-    }
+async function watchSpecs(vitest: VitestLike): Promise<readonly TestSpecification[]> {
+  const raw = (vitest.config as { _cliFilters?: unknown })._cliFilters
+  const filters = Array.isArray(raw) && raw.every((f) => typeof f === 'string') ? (raw as string[]) : []
+  try {
+    return await vitest.getRelevantTestSpecifications(filters)
+  } catch {
+    return []
   }
 }
 
@@ -549,10 +567,10 @@ interface Hooked {
  * and a new reporter. The onClose and exit hooks are registered once per instance and close the
  * CURRENT run; closing a run twice is harmless.
  */
-export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; configureVitest: (ctx: { vitest: any }) => void } {
+export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; configureVitest: (ctx: { vitest: any }) => Promise<void> } {
   return {
     name: 'dvitest:queue',
-    configureVitest({ vitest }: { vitest: VitestLike }) {
+    async configureVitest({ vitest }: { vitest: VitestLike }) {
       const g = globalThis as unknown as Globals
       g[HOOKED] ??= new WeakMap<object, Hooked>()
       const hooked = g[HOOKED] as WeakMap<object, Hooked>
@@ -570,9 +588,12 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
         onTestRunEnd: () => run.onTestRunEnd(),
       })
       if (prior !== undefined) return
-      keepWatcherOnRefusal(vitest)
       vitest.onClose(() => hooked.get(vitest)?.run.close())
       process.once('exit', () => hooked.get(vitest)?.run.close())
+      // WATCH MODE: the policy runs once, here, before the watcher's first run. vitest awaits this
+      // hook while it creates the instance, so a refusal (thrown) ends it before it watches, with
+      // a non-zero exit. A restart after a config edit (prior above) does not ask again.
+      if (vitest.config.watch === true && opts.policy !== undefined) await run.watchStart(await watchSpecs(vitest))
     },
   }
 }

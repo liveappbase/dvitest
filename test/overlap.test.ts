@@ -40,10 +40,10 @@ afterEach(() => {
 const spec = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ moduleId: `/x/f${i}.test.mjs`, project: { config: { maxWorkers: 4 } } })) as never[]
 
-function harness(o: { watch?: boolean; seam?: QueuePluginOptions } = {}) {
+function harness(o: { seam?: QueuePluginOptions } = {}) {
   const dir = tempDir()
   const lines: string[] = []
-  const run = new QueueRun({ config: { watch: o.watch === true } }, { queue: { dir, budget: 1, pollMs: 20 }, ...o.seam }, {
+  const run = new QueueRun({ config: { watch: false } }, { queue: { dir, budget: 1, pollMs: 20 }, ...o.seam }, {
     globalSetupRan: () => false,
     out: (l) => lines.push(l),
   })
@@ -297,10 +297,11 @@ describe('P2-1: a big run whose seam answers after a small run\'s wait won fast-
 })
 
 describe('P1-2: a refused last start leaks no slot', () => {
-  /** A is admitted; B starts with a policy that refuses slowly; A ends; then B is refused. */
-  async function refusedAfterEnd(watch: boolean) {
+  /** A is admitted; B starts with a policy that refuses slowly; A ends; then B is refused. (Run
+   *  mode only: a run of a watcher does not ask the policy, test/watch.test.ts.) */
+  async function refusedAfterEnd() {
     let n = 0
-    const h = harness({ watch, seam: { policy: async () => (++n === 2 ? (await sleep(200), { refuse: 'not now' }) : 'admit') } })
+    const h = harness({ seam: { policy: async () => (++n === 2 ? (await sleep(200), { refuse: 'not now' }) : 'admit') } })
     await h.run.onTestRunStart(spec(2))
     const b = h.run.onTestRunStart(spec(2))
     await h.run.onTestRunEnd()
@@ -308,15 +309,8 @@ describe('P1-2: a refused last start leaks no slot', () => {
     return h
   }
 
-  it('watch: no slot is held, before or after the refusal, and no hold row', async () => {
-    const h = await refusedAfterEnd(true)
-    expect(heldNow(h.dir)).toEqual([])
-    expect(readHolds(h.dir, 0)).toEqual([])
-    expect(readAdmits(h.dir, 0).filter((r) => r.refused === true)).toHaveLength(1)
-  })
-
   it('run mode: the slot is held until close, then given back, with exactly one hold row', async () => {
-    const h = await refusedAfterEnd(false)
+    const h = await refusedAfterEnd()
     expect(heldNow(h.dir), 'run mode releases at close').toEqual(['slot-0'])
     h.run.close()
     expect(heldNow(h.dir)).toEqual([])
