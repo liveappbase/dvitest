@@ -5,11 +5,11 @@
 // made at the first admission of a start only: a later admission of the same start (a big run
 // after a fast-lane run) is not late because of the earlier run's workers. Watch mode takes no
 // slot: every start gets min(files, 2) workers and each run writes one row with its file count and
-// how long it ran (round 3); the policy runs once per watch start, at its FIRST run (round 5),
-// sees `watch: true` and that run's files, and a refusal there throws and ends vitest
-// (`exit(true)`); no later run of the start calls it, and a new start (a config restart) asks
-// again; a standalone start's first run is admitted with no call, its row saying
-// `policy: "skipped"`. A nested run under a fast-lane marker (or one it does not know) gets the
+// how long it ran (round 3). WATCH MODE MAKES NO POLICY CALL (round 6): not at the first run, not
+// at a rerun, not at a new start (a config restart), not with `--standalone`; a refusing policy
+// refuses nothing there, and every watch row says `policy: "skipped"`. CONTROL: the same policy in
+// run mode is called once and its refusal throws. A nested run under a fast-lane marker (or one it
+// does not know) gets the
 // fast lane's cap; under `normal` it keeps its count (round 5, P2). The public
 // seam is bounded: an async annotate is awaited, and an annotate or a policy that never answers
 // is cut after the seam bound, the run admitted and the error kind journaled (review P3-2).
@@ -36,9 +36,8 @@ function harness(deps: Partial<RunDeps> = {}, o: { watch?: boolean; standalone?:
   const dir = tempDir()
   const lines: string[] = []
   const tracker: WorkerTracker = deps.tracker ?? { started: 0 }
-  // vitest's exit, recorded: a refusal at a watch start ends the instance through it
-  const exits: (boolean | undefined)[] = []
-  const host: RunHost = { config: { watch: o.watch === true, standalone: o.standalone === true }, exit: async (force) => { exits.push(force) } }
+  // vitest's own config has `standalone`; the queue reads none of it in watch mode
+  const host: RunHost = { config: { watch: o.watch === true, standalone: o.standalone === true } as RunHost['config'] }
   const run = new QueueRun(host, { queue: { dir, budget: 1, pollMs: 50 }, ...o.seam }, {
     tracker,
     globalSetupRan: () => false,
@@ -46,7 +45,7 @@ function harness(deps: Partial<RunDeps> = {}, o: { watch?: boolean; standalone?:
     ...deps,
   })
   runs.push(run)
-  return { dir, lines, tracker, run, exits }
+  return { dir, lines, tracker, run }
 }
 
 describe('cell 14: the hooks in the wrong order', () => {
@@ -141,7 +140,8 @@ describe('watch mode: no slot; the cap, the policy and one row per run', () => {
     }
     const rows = readAdmits(h.dir, 0)
     expect(rows.map((r) => r.specs)).toEqual([1, 2, 3])
-    for (const r of rows) expect(r).toMatchObject({ kind: 'vitest', watch: true, unqueued: true, bypassed: false })
+    // no policy is set, and the row still says that no policy was asked
+    for (const r of rows) expect(r).toMatchObject({ kind: 'vitest', watch: true, unqueued: true, bypassed: false, policy: 'skipped' })
     for (const r of rows) expect(r.slot).toBeUndefined()
     const took = rows.map((r) => r.durationS as number)
     expect(took[0]).toBeGreaterThanOrEqual(0.1)
@@ -190,70 +190,57 @@ describe('watch mode: no slot; the cap, the policy and one row per run', () => {
     expect(p.project.config.maxWorkers).toBe(4)
   })
 
-  it('a watch start asks the policy once, at its FIRST run, with that run\'s files (round 5, P1): three runs, three rows, one call', async () => {
-    const seen: SeamContext[] = []
-    const h = harness({}, { watch: true, seam: { policy: (_s, ctx) => { seen.push(ctx); return 'admit' } } })
+  /** A counting policy that refuses every run. */
+  function refuser() {
+    const calls: SeamContext[] = []
+    return { calls, seam: { policy: (_s: unknown, ctx: SeamContext) => { calls.push(ctx); return { refuse: 'no run here' } } } as QueuePluginOptions }
+  }
+  const skippedRows = (dir: string) => readAdmits(dir, 0).map((r) => [r.specs, r.refused, r.policy])
+
+  it('a watch run makes no policy call (round 6): three runs of one start, no throw, three rows that say policy: "skipped"', async () => {
+    const r = refuser()
+    const h = harness({}, { watch: true, seam: r.seam })
     for (const n of [3, 1, 2]) {
       await h.run.onTestRunStart(spec(n))
       await h.run.onTestRunEnd()
     }
-    expect(seen.map((c) => [c.watch, c.files])).toEqual([[true, 3]])
-    expect(readAdmits(h.dir, 0).map((r) => [r.specs, r.refused, r.policy])).toEqual([[3, undefined, undefined], [1, undefined, undefined], [2, undefined, undefined]])
-    expect(h.exits).toEqual([])
+    expect(r.calls).toEqual([])
+    expect(skippedRows(h.dir)).toEqual([[3, undefined, 'skipped'], [1, undefined, 'skipped'], [2, undefined, 'skipped']])
+    expect(h.lines.filter((l) => l.includes('refused'))).toEqual([])
   })
 
-  it('a new watch start (a config restart makes a new QueueRun) asks again', async () => {
-    let calls = 0
-    const seam = { policy: () => { calls++; return 'admit' as const } }
+  it('a new watch start (a config restart makes a new QueueRun) makes no call either', async () => {
+    const r = refuser()
     for (let i = 0; i < 2; i++) {
-      const h = harness({}, { watch: true, seam })
+      const h = harness({}, { watch: true, seam: r.seam })
       await h.run.onTestRunStart(spec(2))
-      await h.run.onTestRunStart(spec(2))
+      await h.run.onTestRunEnd()
+      expect(skippedRows(h.dir)).toEqual([[2, undefined, 'skipped']])
     }
-    expect(calls).toBe(2)
+    expect(r.calls).toEqual([])
   })
 
-  it('a refusal at the first watch run throws, writes one refused row, holds no slot, and ends vitest', async () => {
-    const h = harness({}, { watch: true, seam: { policy: () => ({ refuse: 'no watch here' }) } })
-    await expect(h.run.onTestRunStart(spec(2))).rejects.toThrow('no watch here')
-    expect(readAdmits(h.dir, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'no watch here', watch: true, specs: 2 })])
-    expect(probe(slotFile(h.dir, 'slot-0'))).not.toBe('held')
-    await sleep(50)
-    expect(h.exits, 'vitest.exit(true), after the throw').toEqual([true])
-    expect(process.exitCode).toBe(1)
-    process.exitCode = undefined
+  it('standalone: no run asks the policy, and every row says policy: "skipped"', async () => {
+    const r = refuser()
+    const h = harness({}, { watch: true, standalone: true, seam: r.seam })
+    for (let i = 0; i < 2; i++) {
+      await h.run.onTestRunStart(spec(1))
+      await h.run.onTestRunEnd()
+    }
+    expect(r.calls).toEqual([])
+    expect(skippedRows(h.dir)).toEqual([[1, undefined, 'skipped'], [1, undefined, 'skipped']])
   })
 
-  it('CONTROL: an admitting policy at the first watch run: no throw, no exit, no refused row', async () => {
-    let calls = 0
-    const h = harness({}, { watch: true, seam: { policy: () => { calls++; return 'admit' } } })
-    await h.run.onTestRunStart(spec(2))
-    await h.run.onTestRunEnd()
-    await sleep(50)
-    expect(calls).toBe(1)
-    expect(h.exits).toEqual([])
-    expect(readAdmits(h.dir, 0)).toEqual([expect.objectContaining({ watch: true, specs: 2 })])
-    expect(readAdmits(h.dir, 0)[0]!.refused).toBeUndefined()
-  })
-
-  it('standalone: the first watch run (a rerun of a file edit) is admitted with no call, and its row says policy: "skipped"', async () => {
-    let calls = 0
-    const h = harness({}, { watch: true, standalone: true, seam: { policy: () => { calls++; return { refuse: 'never' } } } })
-    await h.run.onTestRunStart(spec(1))
-    await h.run.onTestRunEnd()
-    await h.run.onTestRunStart(spec(1))
-    await h.run.onTestRunEnd()
-    await sleep(50)
-    expect(calls).toBe(0)
-    expect(h.exits).toEqual([])
-    expect(readAdmits(h.dir, 0).map((r) => [r.specs, r.refused, r.policy])).toEqual([[1, undefined, 'skipped'], [1, undefined, undefined]])
-  })
-
-  it('CONTROL: standalone with no policy: nothing was skipped, the row says nothing', async () => {
-    const h = harness({}, { watch: true, standalone: true })
-    await h.run.onTestRunStart(spec(1))
-    await h.run.onTestRunEnd()
+  it('CONTROL: the same policy in run mode is called exactly once, sees no `watch`, and its refusal throws with one refused row', async () => {
+    const r = refuser()
+    const h = harness({}, { seam: r.seam })
+    await expect(h.run.onTestRunStart(spec(2))).rejects.toThrow('no run here')
+    expect(r.calls).toHaveLength(1)
+    expect(Object.keys(r.calls[0]!).sort()).toEqual(['files', 'inherited', 'small'])
+    expect(readAdmits(h.dir, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'no run here', specs: 2 })])
     expect(readAdmits(h.dir, 0)[0]!.policy).toBeUndefined()
+    expect(readAdmits(h.dir, 0)[0]!.watch).toBeUndefined()
+    expect(probe(slotFile(h.dir, 'slot-0'))).not.toBe('held')
   })
 })
 
@@ -268,6 +255,40 @@ describe('a nested run under the fast lane is capped (round 5, P2)', () => {
       expect(p.project.config.maxWorkers).toBe(max)
     })
   }
+
+  // P3-1 (round 6): the nested cap holds no slot, so no release undoes it; the next run of the
+  // same start restores the project's own count before it decides its own cap
+  it('a later run of the same start under `normal` gets its own worker count back', async () => {
+    const h = harness()
+    const p = oneProject(8)
+    process.env[HELD_ENV] = 'fast'
+    await h.run.onTestRunStart(p.spec(12))
+    expect(p.project.config.maxWorkers, 'under fast').toBe(2)
+    process.env[HELD_ENV] = 'normal'
+    await h.run.onTestRunStart(p.spec(12))
+    expect(p.project.config.maxWorkers, 'under normal').toBe(8)
+  })
+
+  it('a later run of the same start after the marker is gone, on a path that holds no slot (the queue cannot load), gets its own worker count back', async () => {
+    const h = harness({ loadQueue: async () => { throw new Error('no prebuild for this platform') } })
+    const p = oneProject(8)
+    process.env[HELD_ENV] = 'fast'
+    await h.run.onTestRunStart(p.spec(12))
+    expect(p.project.config.maxWorkers, 'under fast').toBe(2)
+    delete process.env[HELD_ENV]
+    await h.run.onTestRunStart(p.spec(12))
+    expect(p.project.config.maxWorkers, 'no marker, unqueued').toBe(8)
+  })
+
+  it('CONTROL: a later run of the same start under `fast` is still capped', async () => {
+    const h = harness()
+    const p = oneProject(8)
+    process.env[HELD_ENV] = 'fast'
+    for (let i = 0; i < 2; i++) {
+      await h.run.onTestRunStart(p.spec(12))
+      expect(p.project.config.maxWorkers, `run ${i + 1}`).toBe(2)
+    }
+  })
 })
 
 /** Resolves 'hung' if the promise has not settled in `ms`. */

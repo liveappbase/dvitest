@@ -8,15 +8,15 @@
 // it) resolves to run mode, and IS queued. CONTROL: `vitest --watch` is not queued. A config file
 // with `watch: true` in such a shell is a watch run: capped and journaled like any other.
 //
-// The policy runs ONCE per watch start, at the watcher's FIRST run (round 5, P1), with the files
-// vitest resolved after every plugin's configureVitest: a plugin after dvitest() that sets the
-// include changes what a watcher with a policy runs exactly as it changes a watcher without one
-// (narrowed: a file the final config excludes does not run; widened: every file it adds runs).
-// A refusal at the first run ends the process BY ITSELF with a non-zero code before any test
-// module loads, writes one refused row, and leaves no slot held. CONTROL: an admitting policy lets
-// watching go on, and no rerun calls the policy again. `--standalone` runs no test at the start:
-// its first run is a rerun of a file edit, which is ADMITTED with no policy call, and its row says
-// `policy: "skipped"`.
+// WATCH MODE MAKES NO POLICY CALL (round 6). A watch run is unqueued, capped and journaled, and
+// never asks the policy: not at the first run, not at a rerun, not after a config restart, not with
+// `--standalone`. Every watch row says `policy: "skipped"`. A counting fake shows 0 calls, and a
+// refusing policy refuses nothing in watch mode. CONTROL: the same policy in RUN mode is asked
+// exactly once, and its refusal still refuses (non-zero exit, no test module loaded, one refused
+// row). The round-6 regression cell (a slow policy, a file save every 250 ms while it would have
+// been answering) is a normal watch run: no refused row, no exit. A plugin after dvitest() that
+// sets the include changes what a watcher with a policy runs exactly as it changes a watcher
+// without one (round 5, P1).
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -151,7 +151,8 @@ describe('the cap on every watch run, also after a config restart; one row per r
     // one row per run, each with its file count and how long it ran
     await waitFor(() => watchRows(q).length === runs + 1, 10_000, 'a row for each run')
     const all = watchRows(q)
-    for (const r of all) expect(r).toMatchObject({ kind: 'vitest', unqueued: true, specs: 14 })
+    // a watch run makes no policy call, with or without a policy: every row says so
+    for (const r of all) expect(r).toMatchObject({ kind: 'vitest', unqueued: true, specs: 14, policy: 'skipped' })
     // 14 files of 300 ms, 2 at once: each run took 2 s or more
     for (const r of all) expect(r.durationS as number).toBeGreaterThanOrEqual(2)
     expect(readHolds(q, 0)).toEqual([])
@@ -174,7 +175,7 @@ const fileLines = (file: string) => {
 }
 const policyCalls = (dir: string) => fileLines(join(dir, 'policy.log'))
 
-describe('the policy at a watch start sees the files of the FINAL config (round 5, P1)', () => {
+describe('a watcher with a policy runs the files of the FINAL config, with no policy call (round 5, P1; round 6)', () => {
   const url = (f: string) => JSON.stringify(pathToFileURL(join(REPO, 'test', 'support', f)).href)
   const BOTH = ['many/**/*.test.mjs', 'two/**/*.test.mjs']
   const TWO = ['two/**/*.test.mjs']
@@ -230,7 +231,7 @@ describe('the policy at a watch start sees the files of the FINAL config (round 
     expect(await runMode('narrow'), 'CONTROL: run mode').toEqual(['two/g1.test.mjs', 'two/g2.test.mjs'])
     const withPolicy = await firstWatchRun(true, 'narrow')
     expect(withPolicy.files, 'watch with a policy').toEqual(without.files)
-    expect(policyCalls(withPolicy.dir), 'one policy call, with the final file count').toEqual(['watch 2'])
+    expect(policyCalls(withPolicy.dir), 'no policy call in watch mode').toEqual([])
   }, 180_000)
 
   it('widened by the later plugin: a watcher with a policy runs every file the final config adds', async () => {
@@ -239,48 +240,92 @@ describe('the policy at a watch start sees the files of the FINAL config (round 
     expect(await runMode('widen'), 'CONTROL: run mode').toEqual(ALL)
     const withPolicy = await firstWatchRun(true, 'widen')
     expect(withPolicy.files, 'watch with a policy').toEqual(without.files)
-    expect(policyCalls(withPolicy.dir), 'one policy call, with the final file count').toEqual(['watch 14'])
+    expect(policyCalls(withPolicy.dir), 'no policy call in watch mode').toEqual([])
   }, 180_000)
 })
 
-describe('the policy at a watch start runs once, at the first run (round 4, P2-2; round 5, P1)', () => {
+describe('watch mode makes no policy call (round 6)', () => {
+  const refusedRows = (q: string) => readAdmits(q, 0).filter((r) => r.refused === true)
+  /** The rows of watch runs that RAN (an old build wrote a refused watch row too). */
+  const ranRows = (q: string) => watchRows(q).filter((r) => r.refused !== true)
 
-  it('a refusing policy at the first watch run: the process ends by itself, non-zero, before any test module loads, with one refused row and no slot held', async () => {
+  it('a refusing policy is never asked by a watcher: the first run, a rerun and a run after a config restart run, every row says policy: "skipped"', async () => {
     const dir = freshQueueFixture({ opts, seam: true })
     const q = join(dir, 'queue')
-    // on a watcher that does not exit, the fixture kills it after 30 s (code null)
-    const w = start(dir, { watch: true, timeoutMs: 30_000, env: { DVT_POLICY: 'refuse-big', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_LOADED: join(dir, 'loaded.log') } })
-    const r = await w.done
-    expect(r.timedOut, 'the process ended by itself').toBe(false)
-    expect(r.code, r.output).not.toBe(0)
-    expect(r.code).not.toBeNull()
-    expect(r.output).toContain('this run is refused — a big run goes to CI')
-    expect(filesStarted(dir), 'no test file started').toBe(0)
-    expect(fileLines(join(dir, 'loaded.log')), 'no test module loaded').toEqual([])
-    for (const n of NAMES) expect(probe(slotFile(q, n)), `${n} after the exit`).not.toBe('held')
-    expect(readAdmits(q, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'a big run goes to CI', watch: true, specs: 14 })])
-    expect(readHolds(q, 0)).toEqual([])
-    expect(policyCalls(dir)).toEqual(['watch 14'])
-  }, 120_000)
-
-  it('CONTROL: an admitting policy: watching starts, and the runs and a rerun write their rows with no policy call', async () => {
-    const dir = freshQueueFixture({ opts, seam: true })
-    const q = join(dir, 'queue')
-    const w = start(dir, { watch: true, args: ['two/'], env: { DVT_POLICY: 'refuse-big', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_SLEEP: '200' } })
-    await waitFor(() => watchRows(q).length === 1, 30_000, 'the first watch run\'s row')
-    expect(policyCalls(dir), 'the policy ran at the watch start').toEqual(['watch 2'])
+    const slots = anySlot(q)
+    const w = start(dir, { watch: true, args: ['two/'], env: { DVT_POLICY: 'refuse-all', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_LOADED: join(dir, 'loaded.log'), DVT_SLEEP: '200' } })
+    await waitFor(() => ranRows(q).length === 1 || w.child.exitCode !== null, 30_000, 'the first watch run\'s row')
+    expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
     await sleep(500)
     appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
-    await waitFor(() => watchRows(q).length === 2, 30_000, 'the rerun\'s row')
-    expect(watchRows(q)).toEqual([
-      expect.objectContaining({ unqueued: true, specs: 2, origin: 'fixture' }),
-      expect.objectContaining({ unqueued: true, specs: 1, origin: 'fixture' }),
-    ])
-    expect(policyCalls(dir), 'no policy call for a run of the watcher').toEqual(['watch 2'])
-    expect(w.child.exitCode, 'the watcher is still running').toBeNull()
+    await waitFor(() => ranRows(q).length === 2 || w.child.exitCode !== null, 30_000, 'the rerun\'s row')
+    appendFileSync(join(dir, 'vitest.config.mjs'), '// edit\n')
+    await waitFor(() => w.output().includes('Restarting due to config changes') || w.child.exitCode !== null, 30_000, 'the restart')
+    expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
+    // a restart may run the files again: wait until the restarted watcher is idle (no new row and
+    // no file started for 1.5 s, twice)
+    const until = Date.now() + 60_000
+    for (let stable = 0; stable < 2 && w.child.exitCode === null; ) {
+      if (Date.now() > until) throw new Error('timed out waiting for idle after the restart')
+      const at = [ranRows(q).length, filesStarted(dir)].join()
+      await sleep(1500)
+      stable = [ranRows(q).length, filesStarted(dir)].join() === at ? stable + 1 : 0
+    }
+    const n = ranRows(q).length
+    await sleep(500)
+    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
+    await waitFor(() => ranRows(q).length > n || w.child.exitCode !== null, 30_000, 'a rerun\'s row after the restart')
+    expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
+    expect(policyCalls(dir), 'no policy call').toEqual([])
+    expect(refusedRows(q), 'no refused row').toEqual([])
+    for (const r of watchRows(q)) expect(r).toMatchObject({ unqueued: true, policy: 'skipped', origin: 'fixture' })
+    expect(watchRows(q).map((r) => r.specs).slice(0, 2)).toEqual([2, 1])
+    expect(w.output()).not.toContain('this run is refused')
+    expect(fileLines(join(dir, 'loaded.log')).length, 'the test files ran').toBeGreaterThan(0)
+    expect(await slots.stop(), 'a slot held by the watcher').toBe(false)
+  }, 180_000)
+
+  it('CONTROL: the same policy in RUN mode is asked exactly once, and its refusal refuses: non-zero exit, no test module loaded, one refused row', async () => {
+    const dir = freshQueueFixture({ opts, seam: true })
+    const q = join(dir, 'queue')
+    const r = await runFixture(dir, { args: ['two/'], env: { DVT_POLICY: 'refuse-all', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_LOADED: join(dir, 'loaded.log') } })
+    expect(r.code, r.output).not.toBe(0)
+    expect(r.code).not.toBeNull()
+    expect(r.output).toContain('this run is refused — every run goes to CI')
+    expect(policyCalls(dir), 'one policy call').toEqual(['call 2'])
+    expect(fileLines(join(dir, 'loaded.log')), 'no test module loaded').toEqual([])
+    expect(refusedRows(q)).toEqual([expect.objectContaining({ refused: true, refusal: 'every run goes to CI', specs: 2 })])
+    expect(readAdmits(q, 0)).toHaveLength(1)
+    expect(readAdmits(q, 0)[0]!.policy).toBeUndefined()
   }, 120_000)
 
-  it('`--standalone` with a refusing policy: a file edit runs ADMITTED with no policy call, its row says `policy: "skipped"`, and no slot is held', async () => {
+  it('REGRESSION (round 6): a slow refusing policy and a file save every 250 ms while it would be answering: a normal watch run, no refused row, no exit', async () => {
+    const dir = freshQueueFixture({ opts, seam: true })
+    const q = join(dir, 'queue')
+    const w = start(dir, { watch: true, args: ['two/'], env: { DVT_POLICY: 'refuse-all', DVT_POLICY_DELAY_MS: '3000', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_SLEEP: '100' } })
+    // saves from the start until well past the policy's delay (the old design's wait)
+    for (const until = Date.now() + 5000; Date.now() < until && w.child.exitCode === null; ) {
+      appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
+      await sleep(250)
+    }
+    // then the watcher settles: no file ran for 1.5 s, twice
+    const until = Date.now() + 60_000
+    for (let stable = 0; stable < 2 && w.child.exitCode === null; ) {
+      if (Date.now() > until) throw new Error('timed out waiting for the watcher to settle')
+      const at = filesStarted(dir)
+      await sleep(1500)
+      stable = filesStarted(dir) === at ? stable + 1 : 0
+    }
+    expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
+    expect(refusedRows(q), 'no refused row').toEqual([])
+    expect(w.output()).not.toContain('this run is refused')
+    expect(policyCalls(dir), 'no policy call').toEqual([])
+    expect(watchRows(q).length, 'the watch runs wrote their rows').toBeGreaterThanOrEqual(1)
+    for (const r of watchRows(q)) expect(r).toMatchObject({ unqueued: true, policy: 'skipped' })
+    expect(filesStarted(dir), 'the test files ran').toBeGreaterThan(0)
+  }, 180_000)
+
+  it('`--standalone` with a refusing policy: a file edit runs with no policy call, every row says `policy: "skipped"`, and no slot is held', async () => {
     const dir = freshQueueFixture({ opts, seam: true })
     const q = join(dir, 'queue')
     const slots = anySlot(q)
@@ -298,9 +343,8 @@ describe('the policy at a watch start runs once, at the first run (round 4, P2-2
     }
     await waitFor(() => watchRows(q).length >= 1 || w.child.exitCode !== null, 30_000, 'the rerun\'s row')
     expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
-    // the first run of the start was not asked; a later rerun (a second edit) asks nothing either
-    expect(watchRows(q)[0]).toEqual(expect.objectContaining({ unqueued: true, specs: 1, policy: 'skipped' }))
-    for (const r of watchRows(q)) expect(r).toEqual(expect.objectContaining({ unqueued: true, specs: 1 }))
+    // no run of the watcher asks the policy: every row says so
+    for (const r of watchRows(q)) expect(r).toEqual(expect.objectContaining({ unqueued: true, specs: 1, policy: 'skipped' }))
     expect(readAdmits(q, 0).filter((r) => r.refused === true), 'no refused row').toEqual([])
     expect(filesStarted(dir), 'the edited file ran').toBeGreaterThanOrEqual(1)
     expect(policyCalls(dir), 'no policy call').toEqual([])

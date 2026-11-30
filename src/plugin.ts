@@ -24,19 +24,14 @@
 // WATCH MODE IS NOT QUEUED. A watch run takes no slot: it prints one line, gets at most
 // min(files, FAST_WORKERS) workers on EVERY run (a restart after a config edit makes a new
 // QueueRun, which caps again), and writes one journal row per run with its file count and how
-// long it ran, so its machine time can be counted. The policy runs ONCE per watch start, at the
-// FIRST run of the start (a restart after a config edit is a new start), with `watch: true` and
-// the files vitest resolved for that run: those come after every plugin's configureVitest, so a
-// later plugin that changes the include is seen. (A glob in configureVitest ran before later
-// plugins' hooks, and vitest cached it.) A refusal there throws before the globalSetup and before
-// any worker, and then ends vitest with a non-zero exit (`vitest.exit(true)`, what its own `q` key
-// does): a watcher keeps its server after a failed start, so a throw alone would leave a watcher
-// that runs nothing. No later run of the start asks again. `--standalone` runs no test at its
-// start, so its first run is a rerun a file edit started: a session already watching is never
-// ended, so that run is ADMITTED with no policy call, and its row says `policy: "skipped"`. (A
-// watcher that held a slot per rerun met three rounds of defects in one class: starts that overlap
-// in one process. Taking watch out of the queue removes the class.) A bare `vitest` whose stdin is
-// not a TTY resolves `watch` to false, so it is queued like `vitest run`.
+// long it ran, so its machine time can be counted. WATCH MODE MAKES NO POLICY CALL: not at the
+// first run, a rerun, a restart or a `--standalone` start; every watch row says
+// `policy: "skipped"`. So a session that types `vitest --watch` is not refused: it runs
+// unqueued, capped and journaled. (A watcher that held a slot per rerun met three rounds of
+// defects in one class, starts that overlap in one process; a watcher that asked the policy met
+// four more, all about timing between vitest's run starts. Taking watch out of the queue and out
+// of the policy removes both classes.) A bare `vitest` whose stdin is not a TTY resolves `watch`
+// to false, so it is queued, and asks the policy, like `vitest run`.
 //
 // SEVERAL STARTS IN RUN MODE. The public API (vitest.runTestSpecifications /
 // rerunTestSpecifications) and the UI's rerun button start a run while another runs or waits, and
@@ -52,17 +47,20 @@
 // also a vitest instance it starts in its own process (a globalSetup or a test that calls
 // startVitest): such a run is nested and takes no slot. Its value names the slot: `normal`, or
 // `fast` while a holder of this process is on the fast lane; a nested run under `fast` (or under
-// a value it does not know) gets the fast lane's worker cap, so a fast-lane run cannot spend more
-// of the machine through a run it starts. Only the QueueRun that is itself in the queue (it waits,
-// or holds) reads the marker as its own: another start of the same QueueRun is not nested. The
-// marker goes when the last holder of this process lets go. A vitest instance started through the
-// API in a process that holds, for its own reasons, is nested too: nothing tells it from one a
-// globalSetup started (a chosen trade; README).
+// a value it does not know) gets the fast lane's worker cap: each nested run under the fast lane
+// is capped at FAST_WORKERS workers. The cap holds no slot, so no release undoes it: the next run
+// of the same start that holds no slot gets the project's own count back first. Only the
+// QueueRun that is itself in the queue (it waits, or holds) reads the marker as its own: another
+// start of the same QueueRun is not nested. The marker goes when the last holder of this process
+// lets go. A vitest instance started through the API in a process that holds, for its own
+// reasons, is nested too: nothing tells it from one a globalSetup started (a chosen trade;
+// README).
 //
-// THE POLICY RUNS FIRST, whatever the queue's state: before the queue folder is checked, before
-// the queue module (which carries a native module) is loaded, and for a nested run. No setting
-// gets a run past a refusal; a refusal is journaled (ONE row, `refused: true`) whenever the queue
-// folder is usable. In watch mode "first" is the watcher's start (above).
+// THE POLICY RUNS FIRST in run mode, whatever the queue's state: before the queue's settings are
+// read (they can throw: no HOME and no passwd entry make os.homedir() throw), before the queue
+// folder is checked, before the queue module (which carries a native module) is loaded, and for a
+// nested run. No setting gets a run past a refusal; a refusal is journaled (ONE row,
+// `refused: true`) whenever the settings can be read and the queue folder is usable.
 //
 // A RUN OF NO TEST FILE (`--changed` with nothing changed, `related` with nothing related) runs
 // nothing: it takes no slot and waits for none. It is journaled (`unqueued: true`, `specs: 0`).
@@ -70,7 +68,7 @@ import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
-import { HELD_ENV, HELD_FAST, HELD_NORMAL, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
+import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
 import { recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields } from './queue/record.js'
 
 /** A run of at most this many test files is SMALL: it may take the fast lane. */
@@ -90,7 +88,6 @@ export interface SeamContext {
   files: number
   /** Whether the run is small (1 to SMALL_MAX files). */
   small: boolean
-  watch: boolean
   /**
    * The run is nested: an ancestor holds a slot for it (DVITEST_QUEUE_HELD) or dvitest started
    * it (DVITEST_CHILD=1). It takes no slot of its own. A policy that refuses big runs can let a
@@ -113,11 +110,9 @@ export interface QueueSeam {
    * Admit the run, or refuse it: a refused run does not run, prints the message, and is journaled
    * as refused. It runs for every run whatever the queue's state: also a nested run
    * (DVITEST_QUEUE_HELD or DVITEST_CHILD=1; `ctx.inherited`), a queue folder that is not usable
-   * and a queue that cannot load, so no setting gets past a refusal. In watch mode it runs ONCE
-   * per watch start, at its first run, with that run's files (`ctx.watch` is true): a refusal ends
-   * vitest before any test runs; the later runs do not ask again. With `--standalone` the first
-   * run is a rerun of a file edit: it is admitted with no call, and its row says
-   * `policy: "skipped"`. A policy that has not answered after SEAM_MS admits the run.
+   * and a queue that cannot load, so no setting gets past a refusal. It is never asked in watch
+   * mode: a watch run is unqueued and capped, and its row says `policy: "skipped"`. A policy that
+   * has not answered after SEAM_MS admits the run.
    */
   policy?: (specs: readonly TestSpecification[], ctx: SeamContext) => Decision | Promise<Decision>
 }
@@ -139,9 +134,7 @@ export interface WorkerTracker {
 }
 
 export interface RunHost {
-  config: { watch: boolean; standalone?: boolean }
-  /** Close the instance and end the process (vitest's own exit). */
-  exit?: (force?: boolean) => Promise<void>
+  config: { watch: boolean }
 }
 
 export type QueueModule = typeof import('./queue/index.js')
@@ -278,8 +271,6 @@ export class QueueRun {
   /** Watch runs that started and have not ended, in order (vitest runs them one after another). */
   private watchRuns: WatchRun[] = []
   private lastWatchEnd = 0
-  /** The policy of this watch start was asked (or skipped) at its first run. */
-  private watchAsked = false
 
   constructor(
     private readonly host: RunHost,
@@ -308,40 +299,32 @@ export class QueueRun {
 
   async onTestRunStart(specs: readonly TestSpecification[]): Promise<void> {
     if (this.closed) return
-    const watch = this.host.config.watch === true
-    // THE CAP ALWAYS APPLIES TO A WATCH RUN, before anything below can return
-    if (watch) this.cap(specs)
-    let cfg: QueueConfig
-    try {
-      cfg = queueConfig(this.opts.queue ?? {}, process.env)
-    } catch (e) {
-      this.unavailable(e)
-      if (watch) this.watchStarted(null, false, {})
-      return
-    }
+    if (this.host.config.watch === true) return this.watchRun(specs)
     const files = specs.length
     // the marker is a parent's, unless THIS QueueRun is in the queue (it set the marker for its
     // own workers, or it waits): another start of the same QueueRun is not nested in itself. A
     // different vitest instance that a holder started (a globalSetup or a test that calls
     // startVitest) IS nested, as a child process would be.
-    const inherited = cfg.inherited && !this.queued
-    const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch, inherited }
+    const held = heldState(process.env)
+    const inherited = held.inherited && !this.queued
+    const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, inherited }
     const fields = await this.annotated(specs, ctx)
-    // THE POLICY RUNS FIRST: before the queue folder, the queue module and the nested-run check,
-    // so no setting gets a run past a refusal. In watch mode it runs ONCE, at the first run of
-    // this start; no later run asks it again.
-    if (!watch) await this.decide(specs, ctx, cfg, fields)
-    else if (!this.watchAsked) {
-      this.watchAsked = true
-      await this.watchPolicy(specs, ctx, cfg, fields)
-    }
+    // THE POLICY RUNS FIRST: before the queue's settings (which can throw), the queue folder, the
+    // queue module and the nested-run check, so no setting gets a run past a refusal
+    await this.decide(specs, ctx, fields)
     if (this.closed) return
-    // a nested run under the fast lane (or under a marker it does not know) gets its cap
-    if (!watch && inherited && cfg.nestedCap) this.cap(specs)
-    if (watch) {
-      this.watchStarted(cfg, inherited, fields)
+    let cfg: QueueConfig
+    try {
+      cfg = queueConfig(this.opts.queue ?? {}, process.env)
+    } catch (e) {
+      this.unavailable(e)
       return
     }
+    // a nested cap holds no slot, so no release undoes it: a run that holds no slot starts from
+    // the projects' own worker counts
+    if (this.held === null) this.uncap()
+    // a nested run under the fast lane (or under a marker it does not know) gets its cap
+    if (inherited && held.nestedCap) this.cap(specs)
     if (!cfg.enabled) {
       this.sayOnce(`dvitest: admission bypassed (${cfg.offReason}) — running unqueued`)
       return
@@ -372,6 +355,25 @@ export class QueueRun {
     }
   }
 
+  /** A watch run: capped, unqueued, journaled at its end, and never asked to the policy. */
+  private async watchRun(specs: readonly TestSpecification[]): Promise<void> {
+    // THE CAP ALWAYS APPLIES TO A WATCH RUN, before anything below can return
+    this.cap(specs)
+    const files = specs.length
+    const inherited = heldState(process.env).inherited
+    const fields = await this.annotated(specs, { files, small: files >= 1 && files <= SMALL_MAX, inherited })
+    // WATCH MODE MAKES NO POLICY CALL, and its row says so
+    fields.policy = 'skipped'
+    if (this.closed) return
+    let cfg: QueueConfig | null = null
+    try {
+      cfg = queueConfig(this.opts.queue ?? {}, process.env)
+    } catch (e) {
+      this.unavailable(e)
+    }
+    this.watchStarted(cfg, inherited, fields)
+  }
+
   /** The journal fields of a run: annotate's (bounded; an error is named), and the file count. */
   private async annotated(specs: readonly TestSpecification[], ctx: SeamContext): Promise<Fields> {
     const fields: Fields = {}
@@ -387,9 +389,10 @@ export class QueueRun {
     return fields
   }
 
-  /** Ask the policy (bounded). A refusal is journaled (ONE row, whenever the folder is usable)
-   *  and thrown; anything else, a throw or no answer too, admits the run. */
-  private async decide(specs: readonly TestSpecification[], ctx: SeamContext, cfg: QueueConfig | null, fields: Fields): Promise<void> {
+  /** Ask the policy (bounded). A refusal is journaled (ONE row, whenever the queue's settings can
+   *  be read and its folder is usable) and thrown; anything else, a throw or no answer too, admits
+   *  the run. */
+  private async decide(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
     const { policy } = this.opts
     if (policy === undefined) return
     let d: Decision | undefined
@@ -400,37 +403,16 @@ export class QueueRun {
       if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
     }
     if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') {
-      // journaled whenever the folder is usable (recordRefused writes nothing to a relative one)
-      if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', d.refuse, fields, ctx.inherited, ctx.watch)
-      throw new Refusal(d.refuse)
-    }
-  }
-
-  /**
-   * THE POLICY OF A WATCH START, at its first run. A refusal is journaled (one row, `refused: true,
-   * watch: true`) and thrown before the globalSetup and any worker; then vitest is ended, as its
-   * own `q` key ends it: a watcher keeps its server after a failed start, and would run nothing.
-   * A standalone start's first run is a rerun of a file edit in a session already watching: it is
-   * admitted with no call, and its row says `policy: "skipped"`.
-   */
-  private async watchPolicy(specs: readonly TestSpecification[], ctx: SeamContext, cfg: QueueConfig, fields: Fields): Promise<void> {
-    if (this.opts.policy === undefined) return
-    if (this.host.config.standalone === true) {
-      fields.policy = 'skipped'
-      return
-    }
-    try {
-      await this.decide(specs, ctx, cfg, fields)
-    } catch (e) {
-      if (e instanceof Refusal && this.host.exit !== undefined) {
-        // after the throw has reached vitest, which prints it; the exit code is the refusal's
-        // whatever path the throw took
-        setTimeout(() => {
-          process.exitCode = 1
-          void this.host.exit?.(true)
-        }, 0)
+      // journaled whenever the settings can be read and the folder is usable: with no settings
+      // there is no folder to write the row to, and the refusal still stands
+      let cfg: QueueConfig | null = null
+      try {
+        cfg = queueConfig(this.opts.queue ?? {}, process.env)
+      } catch {
+        cfg = null
       }
-      throw e
+      if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', d.refuse, fields, ctx.inherited)
+      throw new Refusal(d.refuse)
     }
   }
 
@@ -578,7 +560,7 @@ export class QueueRun {
 }
 
 interface VitestLike extends RunHost {
-  config: { watch: boolean; standalone?: boolean; reporters: unknown[] }
+  config: { watch: boolean; reporters: unknown[] }
   onClose: (fn: () => void) => void
 }
 

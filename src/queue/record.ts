@@ -15,7 +15,8 @@
 //
 // A WATCH RUN is not queued and holds no slot. It writes ONE admits.jsonl row when it ends,
 // `watch: true, unqueued: true`, with its file count (`specs`) and how long it ran (`durationS`),
-// so the machine time of watch runs can be added up. A watch run that was killed writes no row.
+// so the machine time of watch runs can be added up, and `policy: "skipped"`: a watch run never
+// asks the policy, so it is never refused. A watch run that was killed writes no row.
 //
 // ONE ROW BUILDER. Every admission row (an admission, a bypass, an inherited run, a refusal) is
 // built by recordAdmit below, so the readers of the journal see one shape. A refusal is a row
@@ -51,7 +52,7 @@ export interface AdmitRecord {
   refused?: true
   /** The policy's message, on a refused run. */
   refusal?: string
-  /** Present on a watch run's row (and on a refused watch run's row). */
+  /** Present on a watch run's row. (An earlier build also wrote it on a refused watch run's row.) */
   watch?: true
   /** Present on a watch run's row and on a run of no test file: it took no slot. */
   unqueued?: true
@@ -131,8 +132,8 @@ export interface AdmitParts {
   forced?: 'wait'
   /** The policy's message: the run was REFUSED, did not run and held no slot. */
   refused?: string
-  /** A watch run: `{}` on a refused one; with how long it ran on one that ran unqueued. */
-  watch?: { durationMs?: number }
+  /** A watch run, with how long it ran: it ran unqueued. */
+  watch?: { durationMs: number }
   /** The run took no slot because it had nothing to run (no test file): `unqueued: true`. */
   unqueued?: true
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
@@ -207,10 +208,10 @@ export function recordNoFiles(dir: string, budget: number, kind: string, fields:
 
 /**
  * Journal a run its policy refused: ONE row, `refused: true` with the message, and no hold row
- * (it held no slot). `inherited` keeps the kind of a nested run; `watch` marks a watch run.
+ * (it held no slot). `inherited` keeps the kind of a nested run.
  */
-export function recordRefused(dir: string, budget: number, kind: string, message: string, fields: Fields = {}, inherited = false, watch = false): void {
-  recordAdmit(dir, { budget, kind: inherited ? `${kind}:inherited` : kind, bypassed: false, refused: message, ...(watch ? { watch: {} } : {}), fields })
+export function recordRefused(dir: string, budget: number, kind: string, message: string, fields: Fields = {}, inherited = false): void {
+  recordAdmit(dir, { budget, kind: inherited ? `${kind}:inherited` : kind, bypassed: false, refused: message, fields })
 }
 
 /**

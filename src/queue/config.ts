@@ -45,16 +45,10 @@ export interface QueueOptions {
   pollMs?: number
 }
 
-export interface QueueConfig {
+export interface QueueConfig extends HeldState {
   enabled: boolean
   /** Why the queue is off; null when it is on. */
   offReason: string | null
-  /** An ancestor holds a slot for this run (DVITEST_QUEUE_HELD set), or the run is nested
-   *  (DVITEST_CHILD=1). */
-  inherited: boolean
-  /** A nested run gets the fast lane's worker cap: an ancestor holds the fast lane, or a slot
-   *  the marker does not name as `normal`. */
-  nestedCap: boolean
   dir: string
   budget: number
   budgetSource: 'option' | 'env' | 'derived'
@@ -85,6 +79,27 @@ function pos(v: unknown): number | null {
   return Number.isFinite(n) && n > 0 ? n : null
 }
 
+/** What the nested-run markers say. It reads the environment only and never throws, so a run can
+ *  know it is nested before the queue's settings are read (they can throw: no HOME and no passwd
+ *  entry make os.homedir() throw). */
+export interface HeldState {
+  /** An ancestor holds a slot for this run (DVITEST_QUEUE_HELD set), or the run is nested
+   *  (DVITEST_CHILD=1). */
+  inherited: boolean
+  /** A nested run gets the fast lane's worker cap: an ancestor holds the fast lane, or a slot
+   *  the marker does not name as `normal`. */
+  nestedCap: boolean
+}
+
+export function heldState(env: Record<string, string | undefined> = process.env): HeldState {
+  const held = env[HELD_ENV]
+  return {
+    // an EMPTY value is not a held slot: `export VAR=` sets the empty string
+    inherited: (held !== undefined && held !== '') || env[CHILD_ENV] === '1',
+    nestedCap: held !== undefined && held !== '' && held !== HELD_NORMAL,
+  }
+}
+
 export function queueConfig(o: QueueOptions = {}, env: Record<string, string | undefined> = process.env, cpus: number = effectiveCpus()): QueueConfig {
   const home = env.HOME ?? homedir()
   const dirGiven = o.dir ?? (env[DIR_ENV] !== undefined && env[DIR_ENV] !== '' ? env[DIR_ENV] : undefined)
@@ -104,13 +119,10 @@ export function queueConfig(o: QueueOptions = {}, env: Record<string, string | u
   // FLOORED and clamped to the same ceiling as the derived budget: a budget of 1.5 would make a
   // `for (i < budget)` loop walk two slots.
   const budget = Math.floor(Math.min(CEILING, Math.max(1, set ?? slotBudget(cpus))))
-  const held = env[HELD_ENV]
   return {
     enabled: !placeless,
     offReason,
-    // an EMPTY value is not a held slot: `export VAR=` sets the empty string
-    inherited: (held !== undefined && held !== '') || env[CHILD_ENV] === '1',
-    nestedCap: held !== undefined && held !== '' && held !== HELD_NORMAL,
+    ...heldState(env),
     dir,
     budget,
     budgetSource: fromOption !== null ? 'option' : fromEnv !== null ? 'env' : 'derived',
