@@ -57,10 +57,11 @@
 // README).
 //
 // THE POLICY RUNS FIRST in run mode, whatever the queue's state: before the queue's settings are
-// read (they can throw: no HOME and no passwd entry make os.homedir() throw), before the queue
-// folder is checked, before the queue module (which carries a native module) is loaded, and for a
+// read, before the queue folder is checked, before the queue module (which carries a native module) is loaded, and for a
 // nested run. No setting gets a run past a refusal; a refusal is journaled (ONE row,
-// `refused: true`) whenever the settings can be read and the queue folder is usable.
+// `refused: true`) whenever the settings can be read and the queue folder is usable. A queue
+// folder that is given is used with no HOME too; with no HOME, no home folder and no queue folder
+// given, the queue is off and says so, and a refusal still stands.
 //
 // A RUN OF NO TEST FILE (`--changed` with nothing changed, `related` with nothing related) runs
 // nothing: it takes no slot and waits for none. It is journaled (`unqueued: true`, `specs: 0`).
@@ -313,6 +314,12 @@ export class QueueRun {
     // queue module and the nested-run check, so no setting gets a run past a refusal
     await this.decide(specs, ctx, fields)
     if (this.closed) return
+    // a nested cap holds no slot, so no release undoes it: a run that holds no slot starts from
+    // the projects' own worker counts
+    if (this.held === null) this.uncap()
+    // a nested run under the fast lane (or under a marker it does not know) gets its cap, before
+    // the queue's settings are read: neither a throw from them nor a queue that is off skips it
+    if (inherited && held.nestedCap) this.cap(specs)
     let cfg: QueueConfig
     try {
       cfg = queueConfig(this.opts.queue ?? {}, process.env)
@@ -320,11 +327,6 @@ export class QueueRun {
       this.unavailable(e)
       return
     }
-    // a nested cap holds no slot, so no release undoes it: a run that holds no slot starts from
-    // the projects' own worker counts
-    if (this.held === null) this.uncap()
-    // a nested run under the fast lane (or under a marker it does not know) gets its cap
-    if (inherited && held.nestedCap) this.cap(specs)
     if (!cfg.enabled) {
       this.sayOnce(`dvitest: admission bypassed (${cfg.offReason}) — running unqueued`)
       return

@@ -169,9 +169,10 @@ answer also prints one line.
 In run mode the policy runs FIRST for every run of the plugin, whatever the queue's state: before
 the queue's settings are read, for a nested run (`DVITEST_QUEUE_HELD` or `DVITEST_CHILD=1`), when
 the queue folder is not usable, and when the queue cannot load. So no setting gets a run past a
-refusal. A refusal is journaled when there is a queue folder to write to: when the settings
-cannot be read (no `HOME`, and a user with no home folder, so the system cannot name one) the run
-is still refused, but no row is written. `inherited` is `true` for a nested run: it takes no slot
+refusal. A refusal is journaled when there is a queue folder to write to: a folder that is
+given (`queue.dir` or `DVITEST_QUEUE_DIR`) is used also with no `HOME`. With no `HOME`, a user
+with no home folder (so the system cannot name one) and no folder given, the queue is off and
+says so; the run is still refused, but no row is written. `inherited` is `true` for a nested run: it takes no slot
 of its own, and a policy that refuses big runs can let it in, so a test that starts vitest is not
 failed by its own project's policy.
 

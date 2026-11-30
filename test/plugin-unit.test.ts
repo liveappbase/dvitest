@@ -10,7 +10,9 @@
 // refuses nothing there, and every watch row says `policy: "skipped"`. CONTROL: the same policy in
 // run mode is called once and its refusal throws. A nested run under a fast-lane marker (or one it
 // does not know) gets the
-// fast lane's cap; under `normal` it keeps its count (round 5, P2). The public
+// fast lane's cap; under `normal` it keeps its count (round 5, P2). The cap comes before the
+// queue's settings are read: a throw from them, or a queue that is off, does not skip it (round 7,
+// P3-1). The public
 // seam is bounded: an async annotate is awaited, and an annotate or a policy that never answers
 // is cut after the seam bound, the run admitted and the error kind journaled (review P3-2).
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
@@ -279,6 +281,22 @@ describe('a nested run under the fast lane is capped (round 5, P2)', () => {
     await h.run.onTestRunStart(p.spec(12))
     expect(p.project.config.maxWorkers, 'no marker, unqueued').toBe(8)
   })
+
+  // P3-1 (round 7): the cap comes before the queue's settings are read, so neither a throw from
+  // them nor a queue that is off gets a nested run past it
+  const throwing = { get dir(): string { throw new Error('the settings cannot be read') } }
+  for (const [name, queue] of [['the queue settings throw', throwing], ['a relative queue.dir (the queue is off)', { dir: 'relative/queue' }]] as const) {
+    for (const [marker, max] of [['fast', 2], ['normal', 8]] as const) {
+      it(`${name}: DVITEST_QUEUE_HELD=${marker}: a nested 12-file run of maxWorkers 8 gets ${max}${marker === 'normal' ? ' (CONTROL)' : ''}`, async () => {
+        process.env[HELD_ENV] = marker
+        const h = harness({}, { seam: { queue } })
+        const p = oneProject(8)
+        await h.run.onTestRunStart(p.spec(12))
+        expect(h.lines, 'the queue did not run').toEqual([expect.stringMatching(/queue unavailable|admission bypassed/)])
+        expect(p.project.config.maxWorkers).toBe(max)
+      })
+    }
+  }
 
   it('CONTROL: a later run of the same start under `fast` is still capped', async () => {
     const h = harness()

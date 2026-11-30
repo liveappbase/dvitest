@@ -80,8 +80,7 @@ function pos(v: unknown): number | null {
 }
 
 /** What the nested-run markers say. It reads the environment only and never throws, so a run can
- *  know it is nested before the queue's settings are read (they can throw: no HOME and no passwd
- *  entry make os.homedir() throw). */
+ *  know it is nested before the queue's settings are read. */
 export interface HeldState {
   /** An ancestor holds a slot for this run (DVITEST_QUEUE_HELD set), or the run is nested
    *  (DVITEST_CHILD=1). */
@@ -100,10 +99,24 @@ export function heldState(env: Record<string, string | undefined> = process.env)
   }
 }
 
+/** ~/.dvitest/queue, or '' when there is no home to put it in: no HOME, and os.homedir() throws
+ *  (a uid with no passwd entry) or names none. */
+function defaultDir(env: Record<string, string | undefined>): string {
+  let home = env.HOME
+  if (home === undefined) {
+    try {
+      home = homedir()
+    } catch {
+      home = ''
+    }
+  }
+  return home === '' ? '' : join(home, '.dvitest', 'queue')
+}
+
 export function queueConfig(o: QueueOptions = {}, env: Record<string, string | undefined> = process.env, cpus: number = effectiveCpus()): QueueConfig {
-  const home = env.HOME ?? homedir()
   const dirGiven = o.dir ?? (env[DIR_ENV] !== undefined && env[DIR_ENV] !== '' ? env[DIR_ENV] : undefined)
-  const dir = dirGiven ?? (home === '' ? '' : join(home, '.dvitest', 'queue'))
+  // HOME is read only when no folder is given: a given folder must work with no HOME too
+  const dir = dirGiven ?? defaultDir(env)
   // A RELATIVE folder would give every working directory its own private queue while all of
   // them believe they share one. Off, and said.
   const placeless = !isAbsolute(dir)
