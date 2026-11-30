@@ -205,7 +205,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     // THE SEND CHECK: the one list, staged and scanned; names and rules, never a value
     let set: SendSet
     try {
-      set = prepareSend(g.top, g.base?.sha ?? null, stage.dir)
+      set = prepareSend(g.top, g.base?.sha ?? null, stage.dir, cache)
     } catch (e) {
       say(`dvitest: this run stays here — the send check could not list the tree (${(e as Error).message.split('\n')[0]})`)
       return
@@ -216,12 +216,14 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       return
     }
     if (set.since !== 'merge-base') {
-      const why = set.since === 'no-remote' ? 'no remote branch to compare with' : 'no history in common with the remote branch'
+      const why = set.since === 'no-remote' ? 'no remote ref to compare with' : 'no history in common with the remote branch'
       say(`dvitest: ${why} — every file was scanned, and the target gets no history before this run's snapshot`)
     }
     if (set.findings.length > 0) {
       const list = set.findings.map((f) => `${f.file} (${f.rule})`).join(', ')
-      stayHere(`a file that is not on the remote branch looks like a credential: ${list}. Ignore it in .gitignore, or move it out of the tree.`, `send check: ${list}`)
+      // why a matched string counts as new: names the file and the rule, never the string
+      const why = set.remote === null ? ' (no remote ref to compare with: every match counts)' : set.knownError !== null ? ` (${set.knownError}: every match counts)` : ''
+      stayHere(`a file that is not on the remote branch looks like a credential: ${list}${why}. Ignore it in .gitignore, or move it out of the tree.`, `send check: ${list}`)
       return
     }
     const shown = internal ?? filters
@@ -247,7 +249,11 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       say(`dvitest: this run stays here — the send check made no snapshot to send`)
       return
     }
-    const history = { head, base: g.base }
+    if (set.store === null) {
+      say(`dvitest: this run stays here — the send check made no snapshot to send`)
+      return
+    }
+    const history = { head, base: g.base, repo: set.store }
     // CTRL-C WAITS FOR THE TARGET: vitest's own handlers would exit at once and leave the run going
     // on the target, so while the run is away they are set aside, and put back after it, on every
     // path

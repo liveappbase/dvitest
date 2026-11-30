@@ -84,8 +84,10 @@ export interface TransportRun {
   /** The bash script the target runs, from `cwd`'s place in its copy of the tree. */
   script: string
   /** What to push first (skipped when `target.history` is false): `head` is the run's snapshot
-   *  commit (never this tree's HEAD), `base` the default branch's remote ref. */
-  history: { head: string; base: { name: string; sha: string } | null } | null
+   *  commit (never this tree's HEAD), `base` the default branch's remote ref, both in `repo`: the
+   *  history store dvitest owns (store.ts). The push goes FROM `repo`, never from the user's
+   *  repository. */
+  history: { head: string; base: { name: string; sha: string } | null; repo: string } | null
   /** Where the history goes on the target. */
   gitDir: string
   /** THE ONE LIST (sendcheck.ts): the files the target gets, staged in `dir` (a link as a link).

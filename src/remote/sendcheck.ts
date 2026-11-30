@@ -14,17 +14,22 @@
 // WHAT IS SCANNED is decided FROM THE STAGED COPY (a file written after the list was made is
 // scanned as it was copied): every copy whose content differs from the blob at the same path in
 // the merge base of HEAD and the default branch's remote ref (a commit not pushed yet, what is
-// staged, changed, marked assume-unchanged or skip-worktree, and every untracked file). A file
-// with a credential-like NAME, or whose CONTENT matches a secret pattern, keeps the run here: the
-// line names the file and the rule, never the value. A copy equal to the blob on the remote
-// branch is shared already, and is not scanned. With NO remote ref, or no history in common with
-// it, EVERY file is scanned, committed ones too, and the snapshot has no parent.
+// staged, changed, marked assume-unchanged or skip-worktree, and every untracked file), compared
+// THE WAY GIT WOULD STORE IT (store.ts `storedIds`: the user's clean filters and eol rules apply,
+// so an unchanged LFS file or a CRLF checkout is not "changed"); when a filter changes the bytes,
+// the stored blob is scanned too. A file with a credential-like NAME keeps the run here. Its
+// CONTENT is read whole and EVERY match of every pattern is checked: a matched string that is
+// KNOWN (in some blob reachable from the remote ref: known.ts, sha256 hashes only) is shared
+// already; a NEW one keeps the run here. The line names the file and the rule, never the value.
+// With NO remote ref every match counts; with no history in common with it, every file is
+// scanned, committed ones too, and the snapshot has no parent.
 //
-// THE SNAPSHOT: the staged copies as a tree, written through an index file of its own (the
-// user's index, refs and work tree are not touched; blobs go into the repository's own object
-// store, and only blobs the scan read, or blobs that are on the remote branch already), committed
-// with the merge base as its parent by a FIXED identity (dvitest <dvitest@localhost>), its message
-// naming the base. A tree equal to the merge base's is sent as the merge base itself.
+// THE SNAPSHOT is made IN THE HISTORY STORE dvitest owns (store.ts), never in the user's
+// repository: the staged copies as a tree (written through an index of its own, in the store; the
+// blobs are the store's: the base's own, fetched from the remote ref, or written by `storedIds`),
+// committed with the merge base as its parent by a FIXED identity (dvitest <dvitest@localhost>),
+// its message naming the base. A tree equal to the merge base's is sent as the merge base itself.
+// The user's index, refs, objects and work tree are not touched.
 //
 // A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here too (v1): git
 // does not list the files inside one, so they could be neither scanned nor sent as listed. One
@@ -35,9 +40,10 @@
 // UTF-16 (a byte order mark, or NUL bytes) is scanned as UTF-16 text too.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { KnownCacheError, knownFile, knownSet, type KnownBuild } from './known.js'
+import { fetchRemote, objectFormat, openStore, ownEnv, ownGit, storedIds, userGit } from './store.js'
 
 export interface Finding {
   /** The file, relative to the top of the tree. */
@@ -62,6 +68,8 @@ export interface SendList {
   since: 'merge-base' | 'no-remote' | 'none'
   /** A `.rtestignore` at the top: the rtest transport sends less than the list. */
   rtestignore: boolean
+  /** The sha of the default branch's remote ref, or null when there is none. */
+  remote: string | null
 }
 
 /** The list, staged into `dir`, what the scan of the staged copies found, and the commit a target
@@ -74,6 +82,12 @@ export interface SendSet extends SendList {
   /** The commit a target gets as HEAD: the snapshot of the staged copies (or the merge base,
    *  when the tree is the same). Null when nothing may be sent (a finding, a nested repository). */
   snapshot: string | null
+  /** The history store (store.ts) that holds the snapshot: the history is pushed from it. */
+  store: string | null
+  /** How the known set was had, when a match had to be checked against it. */
+  known: KnownBuild | null
+  /** Why the known set could not be used (every match then counts as new), or null. */
+  knownError: string | null
 }
 
 /** File names that are credentials by their name. */
@@ -97,7 +111,8 @@ export const DENY_NAMES: readonly [string, RegExp][] = [
 
 /** Content that is a credential by its shape. */
 export const SECRET_PATTERNS: readonly [string, RegExp][] = [
-  ['private key block', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----/],
+  // the whole block, so that the matched string is the key and not only its first line
+  ['private key block', /-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|$)/],
   ['GitHub token', /\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
   ['GitLab token', /\bglpat-[A-Za-z0-9_-]{20,}\b/],
   ['AWS access key id', /\b(AKIA|ASIA)[0-9A-Z]{16}\b/],
@@ -116,9 +131,7 @@ export const SECRET_PATTERNS: readonly [string, RegExp][] = [
 /** A file is scanned up to this size; a bigger one is a finding. */
 export const SCAN_MAX_BYTES = 8 * 1024 * 1024
 
-function git(top: string, args: string[]): string {
-  return execFileSync('git', ['-C', top, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
-}
+const git = userGit
 
 const z = (out: string) => out.split('\0').filter((p) => p !== '')
 
@@ -180,7 +193,7 @@ export function listSend(top: string, remote: string | null): SendList {
       since = 'none'
     }
   }
-  return { top, files, nested: nested.sort(), base, since, rtestignore: existsSync(join(top, '.rtestignore')) }
+  return { top, files, nested: nested.sort(), base, since, rtestignore: existsSync(join(top, '.rtestignore')), remote }
 }
 
 /** Copy exactly the list into `dir`: a link as a link, a file with its mode and time. Returns the
@@ -241,12 +254,96 @@ function textsOf(buf: Buffer): string[] {
   return out
 }
 
-function bytesRule(buf: Buffer): string | null {
-  for (const text of textsOf(buf)) {
-    const rule = contentRule(text)
-    if (rule !== null) return rule
+const EVERY: readonly [string, RegExp][] = SECRET_PATTERNS.map(([n, re]) => [n, new RegExp(re.source, `${re.flags.replace('g', '')}g`)])
+
+/** TWO PATTERNS ARE SLOW over a long history (every position is a start they try): their matches
+ *  are found from a literal every match holds (`anchor`), walking back to where the match can start
+ *  (over `back` characters, then to the first `first` one), and running the pattern only there.
+ *  The matches are the same as `matchAll`'s (the cell in remote-known compares them), at a
+ *  fraction of the time. */
+const ANCHORED: Record<string, { anchor: RegExp; back: RegExp; first: RegExp | null }> = {
+  'credential in a URL': { anchor: /:\/\//g, back: /[a-z0-9+.-]/i, first: /[a-z]/i },
+  'assigned secret': { anchor: /SECRET|TOKEN|PASSW(?:OR)?D|API_?KEY|ACCESS_?KEY/gi, back: /[A-Za-z0-9_]/, first: null },
+}
+
+/** A text that holds none of a pattern's literals cannot match it: the pattern is not run. Each
+ *  literal list names text every match of that pattern holds (the cell in remote-known checks a
+ *  match of every pattern against `matchAll`). */
+const REQUIRED: Record<string, readonly string[]> = {
+  'private key block': ['PRIVATE KEY'],
+  'GitHub token': ['ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_'],
+  'GitLab token': ['glpat-'],
+  'AWS access key id': ['AKIA', 'ASIA'],
+  'Slack token': ['xox'],
+  'Slack webhook': ['hooks.slack.com/services/'],
+  'Google API key': ['AIza'],
+  'Stripe key': ['k_live_'],
+  'npm token': ['npm_'],
+  'API key (sk-)': ['sk-'],
+  'JSON web token': ['eyJ'],
+}
+
+/** Every literal of `REQUIRED`, found in ONE pass over a text (a lookahead, so that no literal
+ *  hides another that overlaps it). */
+const LITERALS = new RegExp(`(?=(${[...new Set(Object.values(REQUIRED).flat())].map((l) => l.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&')).join('|')}))`, 'g')
+
+/** The literals of `REQUIRED` that `text` holds. */
+export function literalsIn(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const m of text.matchAll(LITERALS)) out.add(m[1]!)
+  return out
+}
+
+/** Every match of the rule `name` (pattern `re`) in `text`, as `matchAll` finds them. `seen`: the
+ *  literals the text holds (`literalsIn`), when the caller has them. */
+export function allMatches(name: string, re: RegExp, text: string, seen: Set<string> = literalsIn(text)): string[] {
+  const need = REQUIRED[name]
+  if (need !== undefined && !need.some((l) => seen.has(l))) return []
+  const a = ANCHORED[name]
+  if (a === undefined) return [...text.matchAll(new RegExp(re.source, `${re.flags.replace('g', '')}g`))].map((m) => m[0])
+  const sticky = new RegExp(re.source, `${re.flags.replace(/[gy]/g, '')}y`)
+  const anchor = new RegExp(a.anchor.source, a.anchor.flags)
+  const out: string[] = []
+  let from = 0
+  for (let m = anchor.exec(text); m !== null; m = anchor.exec(text)) {
+    let s = m.index
+    while (s > from && a.back.test(text[s - 1]!)) s--
+    if (a.first !== null) {
+      while (s < m.index && !a.first.test(text[s]!)) s++
+      if (s === m.index) continue
+    }
+    sticky.lastIndex = s
+    const hit = sticky.exec(text)
+    if (hit !== null && hit[0].length > 0) {
+      out.push(hit[0])
+      from = sticky.lastIndex
+      anchor.lastIndex = from
+    }
   }
-  return null
+  return out
+}
+
+/** The sha256 of a matched string: what the known set holds, never the string. */
+const hashOf = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
+
+/** EVERY match of every pattern in every text of `buf`, as hashes, by rule (in pattern order). */
+export function matchesOf(buf: Buffer): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>()
+  for (const text of textsOf(buf)) {
+    const seen = literalsIn(text)
+    for (const [name, re] of EVERY) {
+      for (const m of allMatches(name, re, text, seen)) {
+        let set = out.get(name)
+        if (set === undefined) out.set(name, (set = new Set()))
+        set.add(hashOf(m))
+      }
+    }
+  }
+  return out
+}
+
+function* hashesOf(buf: Buffer): Generator<string> {
+  for (const set of matchesOf(buf).values()) yield* set
 }
 
 /** One staged copy as git keeps it: its mode, and the id of its blob. */
@@ -254,16 +351,6 @@ interface Entry {
   rel: string
   mode: '100644' | '100755' | '120000'
   sha: string
-}
-
-/** The object format of the repository at `top` (sha1 or sha256). */
-function objectFormat(top: string): string {
-  try {
-    // an old git prints the option back: only the two formats git has are taken
-    return git(top, ['rev-parse', '--show-object-format']).trim() === 'sha256' ? 'sha256' : 'sha1'
-  } catch {
-    return 'sha1'
-  }
 }
 
 const blobId = (format: string, bytes: Buffer) => createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
@@ -287,8 +374,8 @@ function fileBlobId(format: string, path: string, size: number): string {
   return h.digest('hex')
 }
 
-/** What the staged copies are as git blobs, read from `root` (no filter: the bytes as sent). */
-function entriesOf(list: Pick<SendList, 'top' | 'files'>, root: string): Entry[] {
+/** What the staged copies are as git blobs of their raw bytes, read from `root` (no filter). */
+function rawEntriesOf(list: Pick<SendList, 'top' | 'files'>, root: string): Entry[] {
   const format = objectFormat(list.top)
   const out: Entry[] = []
   for (const rel of list.files) {
@@ -305,10 +392,10 @@ function entriesOf(list: Pick<SendList, 'top' | 'files'>, root: string): Entry[]
   return out
 }
 
-/** The blobs of the tree of commit `base`, by path. */
-function treeOf(top: string, base: string): Map<string, string> {
+/** The blobs of the tree of commit `base` in the store, by path. */
+function treeOf(store: string, base: string): Map<string, string> {
   const out = new Map<string, string>()
-  for (const e of z(git(top, ['ls-tree', '-r', '-z', '--full-tree', base]))) {
+  for (const e of z(ownGit(store, ['ls-tree', '-r', '-z', '--full-tree', base]))) {
     const tab = e.indexOf('\t')
     const [, type, sha] = e.slice(0, tab).split(' ')
     if (type === 'blob') out.set(e.slice(tab + 1), sha!)
@@ -316,106 +403,151 @@ function treeOf(top: string, base: string): Map<string, string> {
   return out
 }
 
-/** The staged copies whose content is not on the remote branch: decided FROM THE COPIES. */
-function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string): { entries: Entry[]; scan: string[] } {
-  const entries = entriesOf(list, root)
-  const at = list.base === null ? new Map<string, string>() : treeOf(list.top, list.base)
-  return { entries, scan: entries.filter((e) => at.get(e.rel) !== e.sha).map((e) => e.rel) }
+/** The staged copies as the snapshot will hold them, and the ones not on the remote branch:
+ *  decided FROM THE COPIES, each compared THE WAY GIT WOULD STORE IT. A copy whose raw bytes are a
+ *  blob of the base is the base's; any other one goes through git (filters, eol rules) and its
+ *  blob is written into the store. `filtered`: the copies whose stored blob is not their raw
+ *  bytes (their stored form is scanned too). */
+function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string): { entries: Entry[]; scan: string[]; filtered: Map<string, string> } {
+  const raw = rawEntriesOf(list, root)
+  const at = list.base === null ? new Map<string, string>() : treeOf(store, list.base)
+  const differ = raw.filter((e) => at.get(e.rel) !== e.sha)
+  const stored = storedIds(
+    list.top,
+    root,
+    store,
+    differ.filter((e) => e.mode !== '120000').map((e) => e.rel),
+  )
+  // a link's blob is its text, with no filter
+  for (const e of differ.filter((x) => x.mode === '120000')) {
+    const id = ownGit(store, ['hash-object', '-w', '--no-filters', '--stdin'], { input: Buffer.from(readlinkSync(join(root, e.rel), 'buffer')) }).trim()
+    if (id !== e.sha) throw new Error(`the blob of ${e.rel} changed while it was written`)
+  }
+  const filtered = new Map<string, string>()
+  const entries = raw.map((e) => {
+    const id = stored.get(e.rel)
+    if (id === undefined || id === e.sha) return e
+    filtered.set(e.rel, id)
+    return { ...e, sha: id }
+  })
+  return { entries, scan: entries.filter((e) => at.get(e.rel) !== e.sha).map((e) => e.rel), filtered }
 }
 
-/** The findings of the files `scan`, read from `root` (the staged copy). */
-function scanFiles(scan: readonly string[], root: string): Finding[] {
+/** A file's rule: by name, unreadable or too big (never compared with the known set), or the
+ *  matches of its content (and of its stored blob, when a filter changed it). */
+type Scanned = { rel: string; rule: string } | { rel: string; matches: Map<string, Set<string>> }
+
+function scanOne(rel: string, root: string, store: string, storedId: string | undefined): Scanned {
+  const byName = DENY_NAMES.find(([, re]) => re.test(basename(rel)))
+  if (byName !== undefined) return { rel, rule: `name: ${byName[0]}` }
+  const path = join(root, rel)
+  try {
+    const st = lstatSync(path)
+    if (st.isSymbolicLink()) return { rel, matches: matchesOf(Buffer.from(readlinkSync(path, 'buffer'))) }
+    if (!st.isFile()) return { rel, matches: new Map() }
+    if (st.size > SCAN_MAX_BYTES) return { rel, rule: `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` }
+    const matches = matchesOf(readAll(path, st.size))
+    if (storedId !== undefined) {
+      // the blob that is sent as history is the stored form: it is read too
+      const size = Number(ownGit(store, ['cat-file', '-s', storedId]).trim())
+      if (size > SCAN_MAX_BYTES) return { rel, rule: `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` }
+      const blob = execFileSync('git', ['--git-dir', store, 'cat-file', 'blob', storedId], { env: ownEnv(), maxBuffer: SCAN_MAX_BYTES + 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+      for (const [rule, set] of matchesOf(blob)) {
+        const into = matches.get(rule)
+        if (into === undefined) matches.set(rule, set)
+        else for (const h of set) into.add(h)
+      }
+    }
+    return { rel, matches }
+  } catch {
+    return { rel, rule: 'content: could not be read' }
+  }
+}
+
+/** What a scan found, and what the known set was. */
+interface ScanResult {
+  findings: Finding[]
+  known: KnownBuild | null
+  knownError: string | null
+}
+
+/** The findings of the files `scan`, read from `root` (the staged copy): a name rule, an unreadable
+ *  or too big file, and a matched string that is NOT KNOWN on the remote ref (`remote`; none: every
+ *  match is new). The known set is read only when there is a match to check. */
+function scanFiles(scan: readonly string[], root: string, store: string, filtered: Map<string, string>, remote: string | null, cache: string): ScanResult {
+  const scanned = scan.map((rel) => scanOne(rel, root, store, filtered.get(rel)))
+  let known: Set<string> | null = null
+  let stats: KnownBuild | null = null
+  let knownError: string | null = null
+  if (remote !== null && scanned.some((s) => 'matches' in s && s.matches.size > 0)) {
+    try {
+      const k = knownSet(store, remote, knownFile(cache, store), SCAN_MAX_BYTES, hashesOf)
+      known = k.hashes
+      stats = k.stats
+    } catch (e) {
+      if (!(e instanceof KnownCacheError)) throw e
+      knownError = e.message
+    }
+  }
   const findings: Finding[] = []
-  for (const rel of scan) {
-    const byName = DENY_NAMES.find(([, re]) => re.test(basename(rel)))
-    if (byName !== undefined) {
-      findings.push({ file: rel, rule: `name: ${byName[0]}` })
+  for (const s of scanned) {
+    if ('rule' in s) {
+      findings.push({ file: s.rel, rule: s.rule })
       continue
     }
-    const path = join(root, rel)
-    let rule: string | null = null
-    try {
-      const st = lstatSync(path)
-      if (st.isSymbolicLink()) rule = bytesRule(Buffer.from(readlinkSync(path, 'buffer')))
-      else if (st.isFile()) rule = st.size > SCAN_MAX_BYTES ? `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` : bytesRule(readAll(path, st.size))
-    } catch {
-      rule = 'content: could not be read'
+    for (const [rule, set] of s.matches) {
+      if (known !== null && [...set].every((h) => known.has(h))) continue
+      findings.push({ file: s.rel, rule: `content: ${rule}` })
+      break
     }
-    if (rule !== null) findings.push({ file: rel, rule })
   }
-  return findings
+  return { findings, known: stats, knownError }
 }
 
 /** The findings of the staged copies in `root` whose content is not on the remote branch. */
-export function scanSend(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string): Finding[] {
-  return scanFiles(staged(list, root).scan, root)
+export function scanSend(list: Pick<SendList, 'top' | 'files' | 'base' | 'remote'>, root: string, cache: string): Finding[] {
+  const store = openStore(cache, list.top)
+  if (list.remote !== null) fetchRemote(store, list.top, list.remote)
+  const { scan, filtered } = staged(list, root, store)
+  return scanFiles(scan, root, store, filtered, list.remote, cache).findings
 }
 
 export const SNAPSHOT_NAME = 'dvitest'
 export const SNAPSHOT_EMAIL = 'dvitest@localhost'
 
-/** THE SNAPSHOT: the staged copies as one commit on top of the merge base (none: no parent).
- *  The blobs the scan read are written into the repository's object store first; every other
- *  blob is the merge base's own. Throws when git cannot make it. */
-export function snapshotOf(list: Pick<SendList, 'top' | 'base'>, root: string, entries: readonly Entry[], scan: readonly string[]): string {
-  const top = list.top
-  const changed = new Set(scan)
-  // the blobs that are not on the remote branch, from the copies, unfiltered: the bytes as sent
-  const files = entries.filter((e) => changed.has(e.rel) && e.mode !== '120000')
-  const plain = files.filter((e) => !e.rel.includes('\n'))
-  if (plain.length > 0) {
-    const ids = execFileSync('git', ['-C', top, 'hash-object', '-w', '--no-filters', '--stdin-paths'], {
-      input: plain.map((e) => join(root, e.rel)).join('\n') + '\n',
-      encoding: 'utf8',
-      maxBuffer: 256 * 1024 * 1024,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    })
-      .split('\n')
-      .filter(Boolean)
-    plain.forEach((e, i) => {
-      if (ids[i] !== e.sha) throw new Error(`the blob of ${e.rel} changed while it was written`)
-    })
-  }
-  for (const e of entries.filter((x) => changed.has(x.rel) && (x.mode === '120000' || x.rel.includes('\n')))) {
-    const bytes = e.mode === '120000' ? Buffer.from(readlinkSync(join(root, e.rel), 'buffer')) : readFileSync(join(root, e.rel))
-    const id = execFileSync('git', ['-C', top, 'hash-object', '-w', '--no-filters', '--stdin'], { input: bytes, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] }).trim()
-    if (id !== e.sha) throw new Error(`the blob of ${e.rel} changed while it was written`)
-  }
-  // the tree, through an index of its own: the user's index is not touched
-  const tmp = mkdtempSync(join(tmpdir(), 'dvitest-index-'))
+/** THE SNAPSHOT, IN THE STORE: the staged copies as one commit on top of the merge base (none: no
+ *  parent). Every blob is in the store already (written by `staged`, or the base's own). The tree
+ *  is written through an index of its own, in the store. Throws when git cannot make it. */
+export function snapshotOf(list: Pick<SendList, 'base'>, store: string, entries: readonly Entry[]): string {
+  const tmp = mkdtempSync(join(store, 'dvitest-index-'))
   try {
-    const env = { ...process.env, GIT_INDEX_FILE: join(tmp, 'index') }
-    execFileSync('git', ['-C', top, 'update-index', '--add', '-z', '--index-info'], {
-      env,
-      input: entries.map((e) => `${e.mode} ${e.sha}\t${e.rel}\0`).join(''),
-      stdio: ['pipe', 'ignore', 'ignore'],
-    })
-    const tree = execFileSync('git', ['-C', top, 'write-tree'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-    if (list.base !== null && git(top, ['rev-parse', `${list.base}^{tree}`]).trim() === tree) return list.base
+    const env = { GIT_INDEX_FILE: join(tmp, 'index') }
+    ownGit(store, ['update-index', '--add', '-z', '--index-info'], { env, input: entries.map((e) => `${e.mode} ${e.sha}\t${e.rel}\0`).join('') })
+    const tree = ownGit(store, ['write-tree'], { env }).trim()
+    if (list.base !== null && ownGit(store, ['rev-parse', `${list.base}^{tree}`]).trim() === tree) return list.base
     const who = { GIT_AUTHOR_NAME: SNAPSHOT_NAME, GIT_AUTHOR_EMAIL: SNAPSHOT_EMAIL, GIT_COMMITTER_NAME: SNAPSHOT_NAME, GIT_COMMITTER_EMAIL: SNAPSHOT_EMAIL }
     const message = `dvitest snapshot: the scanned tree this run sent\n\nbase: ${list.base ?? 'none (no remote branch in common)'}\n`
-    return execFileSync('git', ['-C', top, 'commit-tree', '--no-gpg-sign', tree, ...(list.base === null ? [] : ['-p', list.base]), '-m', message], {
-      env: { ...process.env, ...who },
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim()
+    return ownGit(store, ['commit-tree', '--no-gpg-sign', tree, ...(list.base === null ? [] : ['-p', list.base]), '-m', message], { env: who }).trim()
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
 }
 
-/** The one list of `top`, staged into `dir`, scanned there, and, when clean, its snapshot. With a
- *  nested repository nothing is staged or scanned: the run stays here. Throws only when git cannot
- *  list the tree or make the snapshot. */
-export function prepareSend(top: string, remote: string | null, dir: string): SendSet {
+/** The one list of `top`, staged into `dir`, scanned there, and, when clean, its snapshot in the
+ *  store (under `cache`). With a nested repository nothing is staged or scanned: the run stays
+ *  here. Throws only when git cannot list the tree or make the snapshot. */
+export function prepareSend(top: string, remote: string | null, dir: string, cache: string): SendSet {
   const list = listSend(top, remote)
-  if (list.nested.length > 0) return { ...list, dir, scan: [], findings: [], snapshot: null }
+  const none = { scan: [], findings: [], snapshot: null, store: null, known: null, knownError: null }
+  if (list.nested.length > 0) return { ...list, dir, ...none }
   const files = stageSend(list, dir)
   const sent = { ...list, files }
-  const { entries, scan } = staged(sent, dir)
-  const findings = scanFiles(scan, dir)
-  const snapshot = findings.length > 0 ? null : snapshotOf(sent, dir, entries, scan)
-  return { ...sent, dir, scan, findings, snapshot }
+  const store = openStore(cache, top)
+  if (remote !== null) fetchRemote(store, top, remote)
+  const { entries, scan, filtered } = staged(sent, dir, store)
+  const { findings, known, knownError } = scanFiles(scan, dir, store, filtered, remote, cache)
+  const snapshot = findings.length > 0 ? null : snapshotOf(sent, store, entries)
+  return { ...sent, dir, scan, findings, snapshot, store, known, knownError }
 }
 
 /** The variables whose VALUE looks like a credential: names and rules, never a value. */

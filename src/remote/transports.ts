@@ -37,12 +37,16 @@
 // history, never HEAD) and the default branch's remote ref are pushed with `git push` over the
 // same ssh, into a bare repository on the target (made on first use), as refs/dvitest/<run>/head
 // and .../base: no commit that is not pushed, and no blob the scan did not read, is in what goes.
+// The push goes FROM THE HISTORY STORE dvitest owns (store.ts), never from the user's repository,
+// with the user's global and system config shut out, no hook, explicit refspecs, no tags followed,
+// no signing and no push options: nothing the user's repository or config says decides what goes.
 // A repository of an OLDER LAYOUT (no `dvitest-layout` file, or an older one) is removed and made
 // again: an older dvitest pushed HEAD with its whole history.
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { shellQuote } from './script.js'
+import { OWN_CONFIG, ownEnv } from './store.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
 
 const sshWords = (t: Target): string[] => t.ssh ?? ['ssh']
@@ -151,6 +155,10 @@ const notReady = (r: TransportRun, why: string, code = 125): TransportResult => 
  *  layout file, or an older one) may hold commits that were never scanned, and is rebuilt. */
 export const HISTORY_LAYOUT = '2'
 
+/** What a push from the store never does, whatever a config says: follow tags, sign, send push
+ *  options, or push submodules. */
+const PUSH_CONFIG = ['-c', 'push.followTags=false', '-c', 'push.gpgSign=false', '-c', 'push.pushOption=', '-c', 'push.recurseSubmodules=no']
+
 /** Make the bare repository on the target (first use; rebuilt when its layout is older) and push
  *  the run's snapshot and the default branch. */
 async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResult | null> {
@@ -170,8 +178,12 @@ async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResu
   if (made.code !== 0) return notReady(r, `the target could not keep the history (${made.stderr.trim().split('\n').pop() ?? made.code})`, made.code === 255 ? 255 : 125)
   if (r.history === null) return null
   const refs = [`+${r.history.head}:refs/dvitest/${r.run}/head`, ...(r.history.base === null ? [] : [`+${r.history.base.sha}:refs/dvitest/${r.run}/base`])]
-  const env = { ...process.env, GIT_SSH_COMMAND: sshLine(t, r.answerMs).map(shellQuote).join(' ') }
-  const pushed = await exec('git', ['-C', r.top, 'push', '-q', '--no-verify', `${t.host!}:${r.gitDir}`, ...refs], { env, signal: r.signal })
+  // FROM THE STORE, never the user's repository; nothing of the user's config decides what goes
+  const env = ownEnv({ GIT_SSH_COMMAND: sshLine(t, r.answerMs).map(shellQuote).join(' ') })
+  const pushed = await exec('git', ['--git-dir', r.history.repo, ...OWN_CONFIG, ...PUSH_CONFIG, 'push', '-q', '--no-verify', '--no-follow-tags', '--no-signed', `${t.host!}:${r.gitDir}`, ...refs], {
+    env,
+    signal: r.signal,
+  })
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
   if (pushed.code !== 0) return notReady(r, `the history push failed (${pushed.stderr.trim().split('\n').pop() ?? pushed.code})`, pushed.code === 255 ? 255 : 125)
   return null
