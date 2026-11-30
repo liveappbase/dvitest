@@ -1,5 +1,5 @@
-// `dvitest run [vitest options] [filters]`: `vitest run` with the dvitest pool, for a project
-// whose config does not name it.
+// `dvitest run [vitest options] [filters]`: `vitest run` with the dvitest pool and the queue, for
+// a project whose config does not name them. `dvitest status`: what the queue holds now.
 //
 // The arguments are parsed by vitest's own CLI definition (createCLI), so unknown options,
 // `--help` and `--version` behave exactly as in `vitest run`.
@@ -16,17 +16,23 @@
 // resolving the config once before the run). A project that already sets `pool: dvitest()`
 // keeps its own dvitest pool. Around the run it does what vitest's own CLI
 // does: normalizeCliOptions, then ctx.exit() unless the server is kept (watch mode).
+//
+// The queue goes in as a plugin, in the vite overrides: it needs no config. A config that has
+// the dvitest plugin already keeps its own (the first dvitest plugin to see the run adds the
+// queue, and the config's plugins come first), so a run is admitted once.
 import { posix } from 'node:path'
 import { createCLI, resolveConfig, startVitest } from 'vitest/node'
 import type { CliOptions, PoolOptions, PoolRunnerInitializer, PoolWorker } from 'vitest/node'
 import { dvitest, POOL_NAME, type DvitestWorker } from './index.js'
+import { queuePlugin } from './plugin.js'
+import { CHILD_ENV } from './queue/config.js'
 
 export interface CliDeps {
   /** The pool factory. Tests pass a wrapped one to count createPoolWorker calls. */
   pool: typeof dvitest
 }
 
-export const USAGE = 'usage: dvitest run [vitest options] [filters]'
+export const USAGE = 'usage: dvitest run [vitest options] [filters]\n       dvitest status'
 
 type LooseOptions = CliOptions & Record<string, any>
 
@@ -103,9 +109,10 @@ async function poolOption(options: LooseOptions, deps: CliDeps): Promise<CliPool
   const asked = options.pool as string | undefined
   if (asked !== undefined && typeof asked !== 'string') throw new Error('dvitest run: --pool takes a name')
   if (asked !== undefined) deps.pool({ worker: asked as DvitestWorker }) // refuses vm and unknown pools
+  // under the recursion marker, the plain pools: run as vitest run would
+  if (process.env[CHILD_ENV] === '1') return asked as DvitestWorker | undefined
   const forks = deps.pool({ worker: 'forks' })
   const threads = deps.pool({ worker: 'threads' })
-  // under the recursion marker dvitest() gives plain pool names: run as vitest run would
   if (typeof forks === 'string' || typeof threads === 'string') return asked as DvitestWorker | undefined
   const pools = { forks, threads }
   if (asked !== undefined) {
@@ -133,7 +140,10 @@ async function start(filters: string[], options: LooseOptions, deps: CliDeps): P
     const pool = await poolOption(cliOptions, deps)
     if (pool === undefined) delete cliOptions.pool
     else cliOptions.pool = pool
-    const ctx = await startVitest(filters.map(normalizeFilter), cliOptions)
+    // under the recursion marker too: the queue then takes no slot (the run is nested) but
+    // journals the run, and a config's own dvitest plugin, first in line, runs its policy
+    const plugins = [queuePlugin()]
+    const ctx = await startVitest(filters.map(normalizeFilter), cliOptions, { plugins })
     if (!ctx.shouldKeepServer()) await ctx.exit()
   } catch (error) {
     console.error('\n dvitest run: Startup Error\n')
@@ -144,7 +154,25 @@ async function start(filters: string[], options: LooseOptions, deps: CliDeps): P
   }
 }
 
+/** `dvitest status`: the held slots, the waiting runs and 24 h of waits, from the queue folder
+ *  the run would use (DVITEST_QUEUE_DIR, else ~/.dvitest/queue). */
+async function status(argv: string[]): Promise<void> {
+  if (argv.length > 0) {
+    process.stderr.write(`${USAGE}\n`)
+    process.exitCode = 2
+    return
+  }
+  const q = await import('./queue/index.js')
+  const cfg = q.queueConfig({}, process.env)
+  if (!cfg.enabled) {
+    process.stdout.write(`the queue is off: ${cfg.offReason}\n`)
+    return
+  }
+  process.stdout.write(`${q.statusReport(cfg.dir, cfg.budget)}\n`)
+}
+
 export async function runCli(argv: string[], deps: CliDeps = { pool: dvitest }): Promise<void> {
+  if (argv[0] === 'status') return status(argv.slice(1))
   if (argv[0] !== 'run') {
     process.stderr.write(`${USAGE}\n`)
     process.exitCode = 2

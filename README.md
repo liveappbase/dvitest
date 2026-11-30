@@ -2,10 +2,10 @@
 
 A drop-in pool for [vitest](https://vitest.dev) 5.
 
-Status: early. This version is a pass-through: it hands every test file to vitest's own `forks`
-or `threads` worker, so results are the same as with vitest's default pool. A run queue, a
-fast lane, remote runs and split runs are planned; none of them is in this version yet. Nothing
-is published to npm yet.
+Status: early. It hands every test file to vitest's own `forks` or `threads` worker, so results
+are the same as with vitest's default pool. On top of that it has a machine-wide run queue with
+a fast lane for small runs. Remote runs and split runs are planned. Nothing is published to npm
+yet.
 
 ## Install
 
@@ -25,20 +25,27 @@ import { defineConfig } from 'vitest/config'
 import { dvitest } from 'dvitest'
 
 export default defineConfig({
-  test: {
-    pool: dvitest(),
-  },
+  plugins: [dvitest()],
 })
 ```
 
-The config line must be `pool: dvitest()`. vitest refuses a pool given as the string
-`'dvitest'`.
-
-To use vitest's `threads` worker instead of `forks`:
+The plugin sets the pool to dvitest and adds the run queue (below). It runs vitest's `forks`
+worker, or the worker your config names with `pool: 'forks'` or `pool: 'threads'`. To choose it
+in the plugin:
 
 ```js
-pool: dvitest({ worker: 'threads' }),
+plugins: [dvitest({ worker: 'threads' })],
 ```
+
+Any other `pool` in the config is refused with a message.
+
+To use the pool WITHOUT the queue, give it as the pool instead:
+
+```js
+test: { pool: dvitest() },
+```
+
+vitest refuses a pool given as the string `'dvitest'`.
 
 Or leave the config as it is and run:
 
@@ -46,11 +53,136 @@ Or leave the config as it is and run:
 npx dvitest run [vitest options] [filters]
 ```
 
-`dvitest run` takes the same options as `vitest run`, and refuses an unknown option as
-`vitest run` does. It runs every project in dvitest, also a project with its own config file.
+`dvitest run` adds the run queue too. It takes the same options as `vitest run`, and refuses
+an unknown option as `vitest run` does. It runs every project in dvitest, also a project with
+its own config file.
 The inner worker of each project is the one `vitest run` with the same arguments would use:
 `--pool forks|threads` if you give it, else the pool that project sets, else `forks`. A project
 that already sets `pool: dvitest()` keeps its own dvitest pool.
+
+## The run queue
+
+Many vitest runs at once on one machine (several terminals, several checkouts, agents) each
+size their workers as if they were alone, and every run gets slower. The queue lets a fixed
+number of runs use the machine at full speed and makes the next run wait.
+
+- A run takes a SLOT before any test code runs, and gives it back when the run has ended. A
+  slot is a kernel lock on a file in the queue folder, so a run that dies (Ctrl-C, a crash,
+  SIGKILL) frees its slot at once. There is no timeout.
+- The budget is one run per 8 effective CPUs (the CPUs this process may use, after an affinity
+  mask and a cgroup CPU quota), from 1 to 4.
+- A run that must wait says so on stderr at once, and again every 30 s. A run that does not
+  wait prints nothing.
+- Past a bounded wait (2 hours) a run takes the ONE overflow slot, so the machine runs at most
+  budget + 1 runs. A run never takes a slot from a live run: a run that hangs keeps its slot
+  until you end it. `dvitest status` names it.
+- THE FAST LANE: a small run (1 to 10 test files, counted from the files vitest resolved) takes
+  a free slot, or else its own fast-lane slot, so it does not wait behind big runs. A run on the
+  fast lane gets at most 2 workers. A run that is not small never takes the fast lane.
+- WATCH MODE IS NOT QUEUED. A watch run takes no slot and starts at once. It gets at most 2
+  workers on every run, also after a config edit restarts vitest, and it says so in one line.
+  Each watch run writes one `admits.jsonl` row when it ends: `watch: true, unqueued: true`, its
+  file count (`specs`) and how long it ran (`durationS`), so you can add up the machine time of
+  watch runs. A watch run never asks the policy (below), and its row says `policy: "skipped"`.
+  A bare `vitest` with no TTY (how an agent or CI starts it) runs in run mode, and is queued.
+- ACCEPTED: a session that types `vitest --watch` (or sets `watch: true` in its config) is not
+  refused by a policy. It runs with at most 2 workers and no slot, and each run is journaled.
+- A run of no test file (`vitest run --changed` with nothing changed, `vitest related` with
+  nothing related, `--passWithNoTests` with no match) takes no slot and does not wait. It writes
+  one `admits.jsonl` row, `unqueued: true` with `specs: 0`.
+- A run that cannot use the queue (for example, a queue folder it cannot write) goes on, and
+  says so once.
+- A test run started by an admitted run takes no slot of its own: `DVITEST_QUEUE_HELD` tells it
+  that an ancestor holds one, and which kind: `normal`, or `fast` for the fast lane. Each nested
+  run under `fast` is capped at 2 workers, as the fast-lane run is (so one fast-lane run whose 2
+  workers each start vitest uses about 6 workers); so is a nested run under a value it does not
+  know (`1`, set by an earlier dvitest, too). Under `normal` it keeps its own worker count, and a
+  later run of the same vitest that is not capped gets its own count back. This holds for a
+  child process (a test that runs vitest) and for a second vitest instance in the same process (a
+  globalSetup that calls `startVitest`): while one vitest instance of a process holds a slot,
+  another one that starts there is nested.
+- A CHOSEN TRADE: a vitest instance that you start through the API, in a process where another
+  instance holds a slot, is nested too, even when it is unrelated: nothing tells it from an
+  instance a globalSetup started. It runs unqueued, with the cap of the holder's kind of slot,
+  and it writes an `inherited` row, not a slot row. This concerns API callers only.
+- A project with its own config file is admitted with the run, but the plugin's pool does not
+  reach it: the 2-worker cap of the fast lane and of watch mode is not tested on it. Not yet run
+  with the queue: the threads worker in watch mode, browser mode, typecheck mode and
+  `vitest related`.
+
+Settings, each as an option or an environment variable (the option wins):
+
+| option | environment | default |
+|---|---|---|
+| `queue.dir` | `DVITEST_QUEUE_DIR` | `~/.dvitest/queue` |
+| `queue.budget` | `DVITEST_QUEUE_SLOTS` | one per 8 effective CPUs, 1 to 4 |
+| `queue.maxWaitMs` | | 2 hours |
+| `queue.heartbeatMs` | | 30 s |
+
+```js
+plugins: [dvitest({ queue: { budget: 2 } })],
+```
+
+Every run on the machine that should share one budget must use the same queue folder.
+
+See what the queue holds now, who waits, and the last 24 hours of waits:
+
+```sh
+npx dvitest status
+```
+
+A holder's pid is shown as `alive` when a process with that pid exists. Status does not check
+that it is the same process: a pid can be reused.
+
+The queue folder keeps two journals, one JSON line per row: `admits.jsonl` (when each run got
+its slot, how long it waited, which slot) and `holds.jsonl` (how long it held it). A run that
+was killed writes no `holds.jsonl` row. A run that a policy refused writes one `admits.jsonl` row
+with `refused: true` and the message in `refusal`, and no `holds.jsonl` row. A watch run writes
+one `admits.jsonl` row (see above) and no `holds.jsonl` row; `dvitest status` counts watch runs
+and their time on a line of their own.
+
+A vitest start holds at most one slot. Through the API or the UI's rerun button, a run can start
+while another runs or waits: a run that starts during a wait joins that wait, and a run that
+starts while a slot is held shares it. A run of more than 10 files never runs on the fast lane:
+if the fast lane is the slot held, it waits for a normal slot, and the fast lane is given back.
+The slot goes back when vitest closes. A config edit or `vitest.close()` during a wait stops the
+wait.
+
+### A project's own rules
+
+Two optional functions get the test files of each run before it is admitted:
+
+```js
+plugins: [dvitest({
+  // extra fields for both journal rows of the run
+  annotate: (specs, { files, small, inherited }) => ({ team: 'web' }),
+  // admit the run, or refuse it with a message: a refused run does not run
+  policy: (specs, { small, inherited }) => (small || inherited ? 'admit' : { refuse: 'run the whole suite in CI' }),
+})],
+```
+
+Either one may return a promise. The queue waits for each at most 5 s. If one of them throws or
+does not answer in time, the run is admitted and the journal row names the kind of error
+(`annotateError` or `policyError`; `TimeoutError` when it did not answer). A policy that did not
+answer also prints one line.
+
+In run mode the policy runs FIRST for every run of the plugin, whatever the queue's state: before
+the queue's settings are read, for a nested run (`DVITEST_QUEUE_HELD` or `DVITEST_CHILD=1`), when
+the queue folder is not usable, and when the queue cannot load. So no setting gets a run past a
+refusal. A refusal is journaled when there is a queue folder to write to: a folder that is
+given (`queue.dir` or `DVITEST_QUEUE_DIR`) is used also with no `HOME`. With no `HOME`, a user
+with no home folder (so the system cannot name one) and no folder given, the queue is off and
+says so; the run is still refused, but no row is written. `inherited` is `true` for a nested run: it takes no slot
+of its own, and a policy that refuses big runs can let it in, so a test that starts vitest is not
+failed by its own project's policy.
+
+The policy is never asked in watch mode (`vitest` in a terminal, `vitest watch`, `--watch`,
+`--standalone`, or `watch: true` in the config): a watch run is not refused. It runs unqueued
+with at most 2 workers, and its row says `policy: "skipped"`. `annotate` still runs for each
+watch run.
+
+The queue itself is also exported, for a tool that wants to hold a slot around other work:
+`import { admit, queueConfig } from 'dvitest/queue'`.
 
 ## Known differences from the default pool
 
@@ -58,6 +190,8 @@ that already sets `pool: dvitest()` keeps its own dvitest pool.
   `forks` or `threads`.
 - The default reporter's performance hints for `forks` and `threads` do not show.
 - A worker error says `Worker dvitest emitted error`.
+- The plugin adds a globalSetup of its own, first in the list. It only marks that globalSetup
+  has started, so the queue can check that it admitted the run before any globalSetup.
 - Without `--pool`, `dvitest run` resolves your config one extra time before the run starts,
   to find the pool of each project. So the config files, and the `config` and
   `configResolved` hooks of your plugins, run twice.
@@ -73,8 +207,11 @@ that already sets `pool: dvitest()` keeps its own dvitest pool.
 
 ## Recursion marker
 
-In a process with `DVITEST_CHILD=1`, `dvitest()` returns the plain built-in pool name (`'forks'`
-or `'threads'`), so a vitest process that dvitest starts never loads dvitest again.
+In a process with `DVITEST_CHILD=1`, `dvitest()` returns a pool named as the built-in worker
+(`'forks'` or `'threads'`). vitest runs its own worker for that name, so a vitest process that
+dvitest starts never loads dvitest's pool again. In `plugins: [...]` it changes no pool and adds
+the queue in its nested form: the run takes no slot of its own and is journaled as inherited,
+and a policy still runs for it.
 
 ## Licence
 

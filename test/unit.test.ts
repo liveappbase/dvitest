@@ -1,5 +1,6 @@
 // Pins dvitest()'s own contract, at function level: what it returns with and without the
-// recursion marker (cell 4), and that it refuses the vm pools (cell 7).
+// recursion marker (cell 4: under it a pool named as the built-in worker, which still adds the
+// queue as a plugin so a policy runs; review round 2, P2-2), and that it refuses the vm pools (cell 7).
 import { afterEach, describe, expect, it } from 'vitest'
 import { dvitest } from '../src/index.js'
 
@@ -10,11 +11,19 @@ afterEach(() => {
 })
 
 describe('cell 4: the recursion marker', () => {
-  it('under DVITEST_CHILD=1 returns the built-in pool name for the worker, and no dvitest pool', () => {
+  it('under DVITEST_CHILD=1 returns a pool NAMED as the built-in worker (vitest runs its own worker for that name), and no dvitest pool', () => {
     process.env.DVITEST_CHILD = '1'
-    expect(dvitest()).toBe('forks')
-    expect(dvitest({ worker: 'forks' })).toBe('forks')
-    expect(dvitest({ worker: 'threads' })).toBe('threads')
+    for (const [o, name] of [[{}, 'forks'], [{ worker: 'forks' }, 'forks'], [{ worker: 'threads' }, 'threads']] as const) {
+      const p = dvitest(o)
+      if (typeof p === 'string') throw new Error('a plugin is needed: the policy runs in a nested run too')
+      expect(p.name).toBe(name)
+      // as a plugin it still adds the queue (in its nested form), so a policy still runs
+      expect(typeof p.configureVitest).toBe('function')
+      // and it does not set the pool to dvitest
+      const config: { test?: Record<string, unknown> } = { test: { pool: 'threads' } }
+      p.config(config)
+      expect(config.test!.pool).toBe('threads')
+    }
   })
 
   it('CONTROL: without the marker returns a pool named dvitest that creates workers', () => {

@@ -141,3 +141,47 @@ describe('cell 3: THREADS', () => {
     }
   })
 })
+
+// Cell 10: the run itself is unchanged with the QUEUE ON, `plugins: [dvitest()]`. The same
+// EQUAL comparisons against the default pool, and each dvitest run shows it was admitted once.
+describe('cell 10: EQUAL with the queue on (the plugin form)', () => {
+  async function queued(test: Record<string, unknown>, args: string[] = []) {
+    const def = await runFixture(freshFixture({ test }), { args })
+    const dv = await runFixture(freshFixture({ test, plugin: { queue: { budget: 1 } } }), { args })
+    return { def, dv }
+  }
+
+  function expectAdmitted(dv: RunResult) {
+    expect(dv.admits, 'one admission').toHaveLength(1)
+    expect(dv.admits[0]).toMatchObject({ bypassed: false, slot: 'normal' })
+    expect(dv.holds, 'one hold row').toHaveLength(1)
+  }
+
+  const CASES: [string, Record<string, unknown>, string[]][] = [
+    ['full run', {}, []],
+    ['-t filtered run', {}, ['-t', 'passes']],
+    ['single-file run', {}, ['tests/b.test.mjs']],
+    ['snapshots, a failing import, an unhandled rejection', EXTRA, []],
+    ['isolate: false', { include: ['isolate/*.test.mjs'], isolate: false, maxWorkers: 2 }, []],
+  ]
+  for (const [name, test, args] of CASES) {
+    it(`${name}: same JSON and exit code; admitted once`, async () => {
+      const { def, dv } = await queued(test, args)
+      expectEqual(def, dv)
+      expectDvitestRan(dv)
+      expectAdmitted(dv)
+    })
+  }
+
+  it('a worker crash: same JSON and exit code; admitted once', async () => {
+    const { def, dv } = await queued({ include: ['crash/*.test.mjs'] })
+    expectEqual(def, dv)
+    expect(dv.output).toContain('Worker exited unexpectedly')
+    expectAdmitted(dv)
+  })
+
+  it('CONTROL: the default run took no slot', async () => {
+    const { def } = await queued({})
+    expect(def.admits).toHaveLength(0)
+  })
+})

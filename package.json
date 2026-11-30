@@ -21,6 +21,10 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
+    },
+    "./queue": {
+      "types": "./dist/src/queue/index.d.ts",
+      "default": "./dist/src/queue/index.js"
     }
   },
   "bin": {
@@ -47,5 +51,8 @@
     "oxlint": "^1.95.0",
     "typescript": "^5.9.3",
     "vitest": "~5.1.2"
+  },
+  "dependencies": {
+    "fs-native-extensions": "^1.5.1"
   }
 }

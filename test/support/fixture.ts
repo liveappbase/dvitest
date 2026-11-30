@@ -15,6 +15,7 @@ const DVITEST_BIN = join(REPO, 'dist', 'bin', 'dvitest.js')
 const CLI_WITNESS = join(REPO, 'test', 'support', 'cli-witness.mjs')
 const WITNESS = join(REPO, 'test', 'support', 'witness.mjs')
 const POOL_REPORTER = join(REPO, 'test', 'support', 'pool-reporter.mjs')
+const SEAM = join(REPO, 'test', 'support', 'seam.mjs')
 
 export type Worker = 'forks' | 'threads'
 
@@ -27,6 +28,8 @@ export interface ConfigSpec {
   test?: Record<string, unknown>
   /** Two inline projects that extend the root config: p1 runs a.test.mjs, p2 the other two. */
   projects?: boolean
+  /** `plugins: [dvitest(opts)]` (the queue on), wrapped by the witness. */
+  plugin?: Record<string, unknown>
 }
 
 /**
@@ -82,7 +85,7 @@ function writeMultiConfig(dir: string, root: MultiRoot): void {
   writeFileSync(join(dir, 'vitest.config.mjs'), lines.join('\n') + '\n')
 }
 
-function tempDir(): string {
+export function tempDir(): string {
   mkdirSync(TMP_ROOT, { recursive: true })
   const dir = realpathSync(mkdtempSync(join(TMP_ROOT, 'run-')))
   created.push(dir)
@@ -92,6 +95,58 @@ function tempDir(): string {
 const created: string[] = []
 
 /** A fresh copy of the fixture with its own vitest.config.mjs. */
+/**
+ * A fresh copy of the `queue` fixture: 12 files in many/, 2 in two/, each calling work.mjs.
+ * Its config uses the dvitest PLUGIN (`plugins: [dvitest(opts)]`, wrapped by the witness), the
+ * C1 pool form (`pool: dvitest(opts)`), or no dvitest at all.
+ */
+export interface QueueSpec {
+  form?: 'plugin' | 'pool' | 'none'
+  /** JSON-able options for dvitest(): worker, queue. */
+  opts?: Record<string, unknown>
+  /** Add the neutral fixture seam (annotate + policy, test/support/seam.mjs). */
+  seam?: boolean
+  test?: Record<string, unknown>
+  /** Two inline projects: p1 runs many/, p2 runs two/. */
+  projects?: boolean
+}
+
+export function freshQueueFixture(spec: QueueSpec = {}): string {
+  const dir = tempDir()
+  cpSync(join(FIXTURES, 'queue'), dir, { recursive: true })
+  writeQueueConfig(dir, spec)
+  return dir
+}
+
+export function writeQueueConfig(dir: string, spec: QueueSpec): void {
+  const form = spec.form ?? 'plugin'
+  const lines = [`import { defineConfig } from 'vitest/config'`]
+  lines.push(`import { witness, witnessPlugin } from ${JSON.stringify(pathToFileURL(WITNESS).href)}`)
+  lines.push(`import { seam } from ${JSON.stringify(pathToFileURL(SEAM).href)}`)
+  const opts = `{ ...${JSON.stringify(spec.opts ?? {})}${spec.seam ? ', ...seam' : ''} }`
+  const plugins = form === 'plugin' ? `plugins: [witnessPlugin(${opts})],` : ''
+  const pool = form === 'pool' ? `pool: witness(${opts}),` : ''
+  const projects = spec.projects
+    ? `projects: [
+      { extends: true, test: { name: 'p1', include: ['many/**/*.test.mjs'] } },
+      { extends: true, test: { name: 'p2', include: ['two/**/*.test.mjs'] } },
+    ],`
+    : ''
+  // projects that extend the root config CONCATENATE its include, so the root names none then
+  const include = spec.projects ? '' : `include: ['many/**/*.test.mjs', 'two/**/*.test.mjs'],`
+  lines.push(`export default defineConfig({
+  ${plugins}
+  test: {
+    ${include}
+    globalSetup: ['./global-setup.mjs'],
+    ...${JSON.stringify(spec.test ?? {})},
+    ${pool}
+    ${projects}
+  },
+})`)
+  writeFileSync(join(dir, 'vitest.config.mjs'), lines.join('\n') + '\n')
+}
+
 export function freshFixture(spec: ConfigSpec = {}): string {
   const dir = tempDir()
   cpSync(join(FIXTURES, 'basic'), dir, { recursive: true })
@@ -102,6 +157,11 @@ export function freshFixture(spec: ConfigSpec = {}): string {
 export function writeConfig(dir: string, spec: ConfigSpec): void {
   const lines = [`import { defineConfig } from 'vitest/config'`, `import { base } from './base.mjs'`]
   let pool = ''
+  let plugins = ''
+  if (spec.plugin) {
+    lines.push(`import { witnessPlugin } from ${JSON.stringify(pathToFileURL(WITNESS).href)}`)
+    plugins = `plugins: [witnessPlugin(${JSON.stringify(spec.plugin)})],`
+  }
   if (spec.dvitest) {
     lines.push(`import { witness } from ${JSON.stringify(pathToFileURL(WITNESS).href)}`)
     pool = `pool: witness(${JSON.stringify(spec.dvitest)}),`
@@ -115,7 +175,7 @@ export function writeConfig(dir: string, spec: ConfigSpec): void {
     ],`
     : ''
   lines.push(
-    `export default defineConfig({ test: { ...base, ...${JSON.stringify(spec.test ?? {})}, ${pool} ${projects} } })`,
+    `export default defineConfig({ ${plugins} test: { ...base, ...${JSON.stringify(spec.test ?? {})}, ${pool} ${projects} } })`,
   )
   writeFileSync(join(dir, 'vitest.config.mjs'), lines.join('\n') + '\n')
 }
@@ -132,6 +192,12 @@ export interface RunOptions {
   args?: string[]
   env?: Record<string, string>
   timeoutMs?: number
+  /** Replace the default reporters (default, json, pool-reporter); no JSON report then. */
+  reporters?: string[]
+  /** Start `vitest watch` instead of `vitest run`. */
+  watch?: boolean
+  /** Start `vitest` with NO command (stdin is never a TTY here), as an agent or CI starts it. */
+  bare?: boolean
 }
 
 export interface SetupRecord {
@@ -154,6 +220,17 @@ export interface RunResult {
   setupFiles: SetupRecord[]
   poolCalls: number
   filePools: string[]
+  /** The queue journal rows this run's queue dir holds. */
+  admits: any[]
+  holds: any[]
+  /** One per test file of the queue fixture: worker PID, start, end. */
+  intervals: [number, number, number][]
+  /** DVITEST_QUEUE_HELD as each worker saw it. */
+  heldEnv: string[]
+  /** "fork" or "thread", per test file of the queue fixture. */
+  kinds: string[]
+  /** When the user's globalSetup ran (epoch ms). */
+  globalSetupAt: number[]
 }
 
 function lines(file: string): string[] {
@@ -169,9 +246,18 @@ export function fixtureEnv(dir: string, extra: Record<string, string> = {}): Nod
   delete env.VITEST_POOL_ID
   delete env.VITEST_WORKER_ID
   delete env.TEST
+  delete env.DVITEST_QUEUE_HELD
+  delete env.DVITEST_QUEUE_DIR
+  delete env.DVITEST_QUEUE_SLOTS
   return {
     ...env,
     NO_COLOR: '1',
+    DVITEST_QUEUE_DIR: join(dir, 'queue'),
+    DVT_IV: join(dir, 'out.iv'),
+    DVT_HELDENV: join(dir, 'out.heldenv'),
+    DVT_KIND: join(dir, 'out.kind'),
+    DVT_STARTED: join(dir, 'out.started'),
+    DVT_GS_TS: join(dir, 'out.gsts'),
     DVT_GS: join(dir, 'out.globalsetup'),
     DVT_SF: join(dir, 'out.setupfile'),
     DVT_CALLS: join(dir, 'out.calls'),
@@ -185,23 +271,19 @@ export function commandFor(cli: Cli): string {
 }
 
 /** The argv after `node`: the CLI, `run`, root/config/reporters, then the cell's own args. */
-export function runArgs(dir: string, cli: Cli, args: string[]): string[] {
-  return [
-    commandFor(cli),
-    'run',
-    '--root', dir,
-    '--config', join(dir, 'vitest.config.mjs'),
+export function runArgs(dir: string, cli: Cli, args: string[], reporters?: string[], watch = false, bare = false): string[] {
+  const report = reporters ?? [
     '--reporter=default',
     '--reporter=json',
     `--reporter=${POOL_REPORTER}`,
     `--outputFile.json=${join(dir, 'report.json')}`,
-    ...args,
   ]
+  return [commandFor(cli), ...(bare ? [] : [watch ? 'watch' : 'run']), '--root', dir, '--config', join(dir, 'vitest.config.mjs'), ...report, ...args]
 }
 
 export function spawnRun(dir: string, opts: RunOptions = {}, detached = false): ChildProcess {
   const cli = opts.cli ?? 'vitest'
-  return spawn(process.execPath, runArgs(dir, cli, opts.args ?? []), {
+  return spawn(process.execPath, runArgs(dir, cli, opts.args ?? [], opts.reporters, opts.watch, opts.bare), {
     cwd: dir,
     env: fixtureEnv(dir, opts.env),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -209,24 +291,47 @@ export function spawnRun(dir: string, opts: RunOptions = {}, detached = false): 
   })
 }
 
-/** Run the fixture in `dir` once and collect everything a cell compares. */
-export async function runFixture(dir: string, opts: RunOptions = {}): Promise<RunResult> {
-  for (const f of ['out.globalsetup', 'out.setupfile', 'out.calls', 'out.filepool', 'report.json']) {
-    rmSync(join(dir, f), { force: true })
-  }
+const OUT_FILES = ['out.globalsetup', 'out.setupfile', 'out.calls', 'out.filepool', 'report.json', 'out.iv', 'out.heldenv', 'out.gsts', 'out.kind', 'out.started']
+
+function jsonLines(file: string): any[] {
+  return lines(file).map((l) => JSON.parse(l))
+}
+
+export interface StartedRun {
+  child: ChildProcess
+  /** Everything the run printed so far. */
+  output: () => string
+  done: Promise<RunResult>
+}
+
+/** Start the fixture in `dir`; `done` resolves with everything a cell compares. */
+export function startFixture(dir: string, opts: RunOptions = {}): StartedRun {
+  for (const f of OUT_FILES) rmSync(join(dir, f), { force: true })
   const child = spawnRun(dir, opts)
   let output = ''
   child.stdout!.on('data', (d) => { output += d })
   child.stderr!.on('data', (d) => { output += d })
+  return { child, output: () => output, done: collect(dir, child, opts, () => output) }
+}
+
+/** Run the fixture in `dir` once and collect everything a cell compares. */
+export async function runFixture(dir: string, opts: RunOptions = {}): Promise<RunResult> {
+  return startFixture(dir, opts).done
+}
+
+async function collect(dir: string, child: ChildProcess, opts: RunOptions, out: () => string): Promise<RunResult> {
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
     child.kill('SIGKILL')
   }, opts.timeoutMs ?? 60_000)
   const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((res) =>
-    child.on('exit', (c, s) => res({ code: c, signal: s })),
+    // 'close', not 'exit': the run's last lines are still in the pipe when it exits
+    child.on('close', (c, s) => res({ code: c, signal: s })),
   )
   clearTimeout(timer)
+  const output = out()
+  const queue = opts.env?.DVITEST_QUEUE_DIR ?? join(dir, 'queue')
   const reportFile = join(dir, 'report.json')
   const raw = existsSync(reportFile) ? JSON.parse(readFileSync(reportFile, 'utf8')) : null
   return {
@@ -240,7 +345,35 @@ export async function runFixture(dir: string, opts: RunOptions = {}): Promise<Ru
     setupFiles: lines(join(dir, 'out.setupfile')).map((l) => JSON.parse(l) as SetupRecord),
     poolCalls: lines(join(dir, 'out.calls')).length,
     filePools: lines(join(dir, 'out.filepool')),
+    admits: safeJsonLines(join(queue, 'admits.jsonl')),
+    holds: safeJsonLines(join(queue, 'holds.jsonl')),
+    intervals: lines(join(dir, 'out.iv')).map((l) => l.split(' ').map(Number) as [number, number, number]),
+    heldEnv: lines(join(dir, 'out.heldenv')),
+    kinds: lines(join(dir, 'out.kind')),
+    globalSetupAt: lines(join(dir, 'out.gsts')).map(Number),
   }
+}
+
+function safeJsonLines(file: string): any[] {
+  try {
+    return jsonLines(file)
+  } catch {
+    return []
+  }
+}
+
+/** How many test files of the queue fixture have started so far. */
+export function filesStarted(dir: string): number {
+  return lines(join(dir, 'out.started')).length
+}
+
+/** The most test files that ran at the same moment, from their recorded intervals. */
+export function maxConcurrent(intervals: [number, number, number][]): number {
+  let max = 0
+  for (const [, start] of intervals) {
+    max = Math.max(max, intervals.filter(([, s, e]) => s <= start && start < e).length)
+  }
+  return max
 }
 
 const DROP = new Set(['duration', 'startTime', 'endTime'])
