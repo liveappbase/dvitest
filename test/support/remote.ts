@@ -25,7 +25,7 @@ export interface RemoteSpec {
 export const git = (dir: string, ...a: string[]): string =>
   execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
 
-export const GITIGNORE = 'queue/\ntarget-*/\nout.*\nreport.json\n*.log\nignored/\nnode_modules/\n'
+export const GITIGNORE = 'queue/\ntarget-*/\ncache/\nout.*\nreport.json\n*.log\nignored/\nnode_modules/\n'
 
 /** The fake targets' config: written into the fixture, so the target's copy has it too. */
 export function writeRemoteConfig(dir: string, spec: RemoteSpec): void {

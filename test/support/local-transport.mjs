@@ -2,10 +2,12 @@
 // shipped code.
 //
 // It counts its calls (one line per call in DVT_TRANSPORT_LOG: `probe NAME` or `run NAME`), copies
-// what git would send (tracked files and untracked files that are not ignored; links as links)
-// into a fresh run folder under DVT_FAKE_ROOT, runs dvitest's target script there with bash in its
-// own process group, with only PATH and HOME from this environment, and removes the run folder at
-// the end. A Ctrl-C (the run's signal) stops the whole process group, as a real target does.
+// EXACTLY what a real transport sends (the run's `send`: the files of the one list, from the folder
+// they were staged in; links as links) into a fresh run folder under DVT_FAKE_ROOT, runs dvitest's
+// target script there with bash in its own process group, with only PATH and HOME from this
+// environment, and removes the run folder at the end. A Ctrl-C (the run's signal) stops the whole
+// process group, as a real target does. A build whose run has no `send` (before the one list) is
+// copied the way its real transports sent: the whole folder, minus `.git` and what git ignores.
 //
 // DVT_FAKE_<NAME> (NAME = the target's name, upper case) plays a part:
 //   hang         the probe never answers
@@ -17,6 +19,7 @@
 //   version      the report says another vitest version
 //   rc1-green    the target says exit code 1 with a report that has no failure
 //   drop-file    one of the report's test files is dropped (a report that lost a file)
+//   throw        the transport throws before it calls the target
 import { spawn, execFileSync } from 'node:child_process'
 import { appendFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
@@ -26,21 +29,38 @@ const log = (line) => {
 }
 const part = (name) => process.env[`DVT_FAKE_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`] ?? 'ok'
 
-function copyTree(top, dest) {
-  const out = execFileSync('git', ['-C', top, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { encoding: 'utf8' })
-  for (const rel of new Set(out.split('\0').filter(Boolean))) {
-    const from = join(top, rel)
-    const to = join(dest, rel)
-    let st
-    try {
-      st = lstatSync(from)
-    } catch {
-      continue // a tracked file deleted in the tree
-    }
-    mkdirSync(dirname(to), { recursive: true })
-    if (st.isSymbolicLink()) symlinkSync(readlinkSync(from), to)
-    else if (st.isFile()) cpSync(from, to)
+function copyFile(from, to) {
+  let st
+  try {
+    st = lstatSync(from)
+  } catch {
+    return
   }
+  mkdirSync(dirname(to), { recursive: true })
+  if (st.isSymbolicLink()) symlinkSync(readlinkSync(from), to)
+  else if (st.isFile()) cpSync(from, to)
+}
+
+/** What the transport was given: the files of the list, from the folder they were staged in. */
+function copySent(send, dest) {
+  for (const rel of send.files) copyFile(join(send.dir, rel), join(dest, rel))
+}
+
+/** A build with no `send`: the whole folder, minus `.git` (at any depth) and what git ignores
+ *  (as the rsync excludes of that build did). */
+function copyWhole(top, dest) {
+  const ignored = new Set(execFileSync('git', ['-C', top, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { encoding: 'utf8' }).split('\0').filter(Boolean))
+  const walk = (rel) => {
+    for (const name of readdirSync(join(top, rel))) {
+      if (name === '.git') continue
+      const r = rel === '' ? name : `${rel}/${name}`
+      const st = lstatSync(join(top, r))
+      if (ignored.has(st.isDirectory() ? `${r}/` : r)) continue
+      if (st.isDirectory() && !st.isSymbolicLink()) walk(r)
+      else copyFile(join(top, r), join(dest, r))
+    }
+  }
+  walk('')
 }
 
 function rewrite(tar, fn) {
@@ -72,11 +92,14 @@ export function localTransport() {
         r.onStderr(Buffer.from('dvitest: target not ready: the fake says so\n'))
         return { code: 125, stdout: Buffer.alloc(0) }
       }
+      if (p === 'throw') throw new Error('the fake transport throws')
       mkdirSync(process.env.DVT_FAKE_ROOT, { recursive: true })
       const runDir = join(process.env.DVT_FAKE_ROOT, `run-${r.run}`)
       mkdirSync(runDir)
-      copyTree(r.top, runDir)
+      if (r.send !== undefined) copySent(r.send, runDir)
+      else copyWhole(r.top, runDir)
       const cwd = join(runDir, relative(r.top, r.cwd))
+      mkdirSync(cwd, { recursive: true })
       const child = spawn('bash', ['-c', r.script], {
         cwd,
         env: { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, HOME: process.env.HOME },

@@ -137,6 +137,25 @@ export async function containerTarget(kind: 'rtest' | 'ssh-container', name = 'b
   }
 }
 
+/** Every process an sshd listener started, at any depth: the sessions and what runs in them. */
+function sessions(pid: number): number[] {
+  let kids: number[] = []
+  try {
+    kids = run('pgrep', ['-P', String(pid)]).split('\n').filter(Boolean).map(Number)
+  } catch {
+    return []
+  }
+  return kids.flatMap((k) => [k, ...sessions(k)])
+}
+
+function signal(pid: number, sig: NodeJS.Signals): void {
+  try {
+    process.kill(pid, sig)
+  } catch {
+    /* gone */
+  }
+}
+
 /** An sshd on 127.0.0.1 as this user, for the ssh transport: the local machine as a target. */
 export async function localSshTarget(name = 'box'): Promise<E2ETarget> {
   const dir = tempDir()
@@ -197,8 +216,16 @@ export async function localSshTarget(name = 'box'): Promise<E2ETarget> {
     sh: (cmd) => run('bash', ['-c', cmd]),
     scratch,
     queue,
-    pause: () => child.kill('SIGSTOP'),
-    unpause: () => child.kill('SIGCONT'),
+    // the listener AND everything it started: an open session goes quiet too, as everything in a
+    // paused container does
+    pause: () => {
+      child.kill('SIGSTOP')
+      for (const pid of sessions(child.pid!)) signal(pid, 'SIGSTOP')
+    },
+    unpause: () => {
+      for (const pid of sessions(child.pid!)) signal(pid, 'SIGCONT')
+      child.kill('SIGCONT')
+    },
     stop: () => {
       child.kill('SIGCONT')
       child.kill('SIGTERM')

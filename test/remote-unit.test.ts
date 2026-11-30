@@ -18,7 +18,7 @@
 // - cell 4, EXIT RULES (the result half): a missing report, a garbled one, one from another vitest
 //   version, a missing exit code -> not usable, naming what is missing; CONTROL: an intact one is.
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { checkRemoteOptions, targetEnv } from '../src/remote/config.js'
@@ -26,7 +26,7 @@ import { cacheDir, park, parkedUntil } from '../src/remote/health.js'
 import { readResult } from '../src/remote/result.js'
 import { chooseRoute, type RouteDeps, type RunShape } from '../src/remote/route.js'
 import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
-import { sendCheck } from '../src/remote/sendcheck.js'
+import { prepareSend } from '../src/remote/sendcheck.js'
 import type { RemoteOptions, Target, Transport, TransportRun } from '../src/remote/types.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { tarOf } from './support/tar.js'
@@ -178,6 +178,9 @@ describe('cell 9: the env allowlist', () => {
   })
 })
 
+/** The send check of a tree: the one list, staged into a fresh folder and scanned there. */
+const sendCheck = (dir: string) => prepareSend(dir, null, tempDir())
+
 function gitRepo(): string {
   const dir = tempDir()
   const git = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...a], { cwd: dir, stdio: 'ignore' })
@@ -310,6 +313,7 @@ function input(targets: Target[], into: string): RemoteInput {
     gitDir: () => '/g',
     localVersion: VERSION,
     into,
+    send: { dir: '/local/stage', files: [] },
   }
 }
 
@@ -322,6 +326,7 @@ function rdeps(t: Transport, o: { parked?: Set<string>; parkLog?: [string, numbe
     park: (n, until) => o.parkLog?.push([n, until]),
     now: () => 1000,
     signal: new AbortController().signal,
+    ask: async () => ({ fields: {} }),
   }
 }
 
@@ -436,12 +441,12 @@ describe('the forwarded command line', () => {
 })
 
 describe('the target script', () => {
-  it('a ref name or sha that cannot be passed on is refused, not quoted into the script', async () => {
+  it('a sha that cannot be passed on is refused; a branch name is quoted, whatever it holds', async () => {
     const { targetScript } = await import('../src/remote/script.js')
     const parts = { run: 'r', up: '.', requires: {}, install: undefined, env: [] as [string, string][], localTop: '/t', command: ['node', 'v'] }
     const sha = 'a'.repeat(40)
-    expect(() => targetScript({ ...parts, history: { gitDir: '/g', branch: 'x;rm -rf /', head: sha, base: null } })).toThrow(/ref/)
-    expect(() => targetScript({ ...parts, history: { gitDir: '/g', branch: 'main', head: 'HEAD; true', base: null } })).toThrow(/ref/)
+    expect(() => targetScript({ ...parts, history: { gitDir: '/g', branch: 'main', head: 'HEAD; true', base: null } })).toThrow(/sha/)
+    expect(targetScript({ ...parts, history: { gitDir: '/g', branch: 'x;rm -rf /', head: sha, base: null } })).toContain(`'refs/heads/x;rm -rf /'`)
     // CONTROL
     expect(targetScript({ ...parts, history: { gitDir: '/g', branch: 'feat/x', head: sha, base: { name: 'main', sha } } })).toContain('refs/heads/feat/x')
   })
@@ -449,5 +454,237 @@ describe('the target script', () => {
     const { targetScript } = await import('../src/remote/script.js')
     const s = targetScript({ run: 'r', up: '.', history: null, requires: {}, install: undefined, env: [['TZ', '$(touch /tmp/pwned)']], localTop: '/t', command: ['node', 'v'] })
     expect(s).toContain(`export TZ='$(touch /tmp/pwned)'`)
+  })
+})
+
+// REVIEW ROUND 1 (function level, with a fake ssh that runs the command here: test/support/fake-ssh.sh)
+const SUPPORT = join(import.meta.dirname, 'support')
+const FAKE_SSH = join(SUPPORT, 'fake-ssh.sh')
+
+/** Run `fn` with these variables set in this process (the transports pass process.env on). */
+async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+  const old = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]))
+  Object.assign(process.env, vars)
+  try {
+    return await fn()
+  } finally {
+    for (const [k, v] of Object.entries(old)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+}
+
+/** A run request for the real ssh/rtest transports: a tree of one file, staged as sent. */
+function sshRequest(o: { run: string; script?: string; answerMs?: number; transport?: 'ssh' | 'rtest'; rtest?: string }): TransportRun {
+  const top = tempDir()
+  execFileSync('git', ['init', '-q'], { cwd: top })
+  writeFileSync(join(top, 'notes.txt'), 'work in progress\n')
+  return {
+    target: { name: 'box', transport: o.transport ?? 'ssh', host: 'h', ssh: [FAKE_SSH], rtest: o.rtest },
+    run: o.run,
+    top,
+    cwd: top,
+    script: o.script ?? 'true',
+    history: null,
+    gitDir: '.dvitest/git/k.git',
+    signal: new AbortController().signal,
+    onStderr: () => {},
+    answerMs: o.answerMs ?? 30_000,
+    send: { dir: top, files: ['notes.txt'] },
+  } as TransportRun
+}
+
+describe('round 1, P1-3: every ssh call carries a keepalive bound by answerMs', () => {
+  it('the ssh transport: the probe, the history, the tree and the run', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const log = join(home, 'ssh.log')
+    await withEnv({ FAKE_HOME: home, FAKE_SSH_LOG: log }, async () => {
+      const r = sshRequest({ run: `${Date.now()}-1-ka`, answerMs: 6_000 })
+      await sshTransport().probe(r.target, { answerMs: 6_000, signal: new AbortController().signal })
+      const res = await sshTransport().run(r)
+      expect(res.code).toBe(0)
+    })
+    const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean)
+    expect(calls.length).toBeGreaterThanOrEqual(4)
+    for (const c of calls) {
+      expect(c).toContain('ServerAliveInterval=2')
+      expect(c).toContain('ServerAliveCountMax=3')
+    }
+  })
+
+  it('the rtest transport hands the same options to rtest (RTEST_SSH), with its connection sharing off', async () => {
+    const { rtestTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const log = join(home, 'rtest.log')
+    await withEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: log }, async () => {
+      await rtestTransport().run(sshRequest({ run: `${Date.now()}-1-kr`, answerMs: 30_000, transport: 'rtest', rtest: join(SUPPORT, 'fake-rtest.sh') }))
+    })
+    const text = readFileSync(log, 'utf8')
+    expect(text).toMatch(/RTEST_SSH=.*ServerAliveInterval=10/)
+    expect(text).toMatch(/RTEST_SSH=.*ServerAliveCountMax=3/)
+    expect(text).toContain('RTEST_NO_MUX=1')
+  })
+})
+
+describe('round 1, P2-2: the ssh transport leaves no tree behind', () => {
+  it('a run folder left by a connection lost after the sync is gone after the next start; CONTROL: a live run and a young one are kept', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const runs = join(home, '.dvitest', 'runs')
+    // a live run (its pid file names this process) and a young one (still syncing) of other starts
+    mkdirSync(join(runs, '1500-9-live'), { recursive: true })
+    writeFileSync(join(runs, '1500-9-live.pid'), `${process.pid}\n`)
+    const young = `${Date.now()}-9-young`
+    mkdirSync(join(runs, young))
+    await withEnv({ FAKE_HOME: home }, async () => {
+      // the connection is lost on the run's own call, after the tree arrived
+      const lost = await withEnv({ FAKE_SSH_DROP: '"$D.pid"' }, () => sshTransport().run(sshRequest({ run: '1000-1-aaa' })))
+      expect(lost.code).toBe(255)
+      expect(readdirSync(runs)).toContain('1000-1-aaa')
+      const next = await sshTransport().run(sshRequest({ run: `${Date.now()}-2-bbb` }))
+      expect(next.code).toBe(0)
+    })
+    const left = readdirSync(runs).sort()
+    expect(left).not.toContain('1000-1-aaa')
+    expect(left).toEqual(['1500-9-live', '1500-9-live.pid', young].sort())
+  })
+})
+
+describe('round 1, P3-a: a target script killed by SIGKILL prints no value', () => {
+  it('the ssh transport: no variable value on stderr', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const { targetScript } = await import('../src/remote/script.js')
+    const home = tempDir()
+    const top = tempDir()
+    const script = targetScript({
+      run: '1-2-a',
+      up: '.',
+      history: null,
+      requires: {},
+      install: undefined,
+      env: [['C4_PLAIN', 'CANARY-plain-123']],
+      localTop: top,
+      command: ['bash', '-c', 'kill -KILL $PPID; sleep 1'],
+    })
+    let err = ''
+    await withEnv({ FAKE_HOME: home }, async () => {
+      const r = sshRequest({ run: '1-2-a', script })
+      await sshTransport().run({ ...r, onStderr: (b) => (err += b.toString()) })
+    })
+    expect(err).not.toContain('CANARY-plain-123')
+  })
+})
+
+describe('round 1, P2-4: the result tar never writes outside its folder', () => {
+  /** A ustar header (and body) of one entry. */
+  function entry(name: string, body: string, type: string, link = ''): Buffer {
+    const h = Buffer.alloc(512)
+    h.write(name, 0, 100, 'utf8')
+    h.write('0000644\0', 100)
+    h.write('0000000\0', 108)
+    h.write('0000000\0', 116)
+    h.write(`${Buffer.byteLength(body).toString(8).padStart(11, '0')}\0`, 124)
+    h.write('00000000000\0', 136)
+    h.write('        ', 148)
+    h.write(type, 156)
+    h.write(link, 157, 100, 'utf8')
+    h.write('ustar\0', 257)
+    h.write('00', 263)
+    let sum = 0
+    for (const b of h) sum += b
+    h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148)
+    const pad = Buffer.alloc(Math.ceil(Buffer.byteLength(body) / 512) * 512)
+    pad.write(body)
+    return Buffer.concat([h, pad])
+  }
+  it('`blob/../../escape.json` (a valid report), a link and a hard link write nothing outside; CONTROL: blob/blob.json is written', () => {
+    const parent = tempDir()
+    const into = join(parent, 'into')
+    mkdirSync(into)
+    const tar = Buffer.concat([
+      entry('blob/../../escape.json', goodBlob(), '0'),
+      entry('blob/link.json', '', '2', join(parent, 'linked.json')),
+      entry('blob/hard.json', '', '1', '../../hard.json'),
+      entry('blob/blob.json', goodBlob(), '0'),
+      entry('rc', '0\n', '0'),
+      entry('top', '/target/top\n', '0'),
+      Buffer.alloc(1024),
+    ])
+    const r = readResult(tar, into, VERSION, '/local/top')
+    expect(r).toMatchObject({ ok: true })
+    expect(readdirSync(parent).sort()).toEqual(['into'])
+    expect(readdirSync(join(into, 'blob'))).toEqual(['blob.json'])
+  })
+})
+
+describe('round 1, P2-3: a branch name is quoted, never run', () => {
+  it('executing the script built for branch `x;touch CANARY` creates no CANARY', async () => {
+    const { targetScript } = await import('../src/remote/script.js')
+    const work = tempDir()
+    const g = join(work, 'g.git')
+    execFileSync('git', ['init', '-q', '--bare', g])
+    const tree = join(work, 'tree')
+    mkdirSync(tree)
+    const sha = 'a'.repeat(40)
+    let script = ''
+    try {
+      script = targetScript({ run: 'r', up: '.', requires: {}, install: undefined, env: [], localTop: '/t', command: ['true'], history: { gitDir: g, branch: 'x;touch CANARY', head: sha, base: null } })
+    } catch {
+      script = ''
+    }
+    if (script !== '') {
+      try {
+        execFileSync('bash', ['-c', script], { cwd: tree, stdio: 'ignore' })
+      } catch {
+        /* the history cannot be set up: not ready */
+      }
+    }
+    expect(readdirSync(tree).filter((f) => f.includes('CANARY'))).toEqual([])
+    expect(readdirSync(work).filter((f) => f.includes('CANARY'))).toEqual([])
+  })
+})
+
+describe('round 1: the target is asked, and parked, by the run loop', () => {
+  it('P2-1: each target is asked before any call to it; a refused one is skipped; CONTROL: an admitted first target is the only one asked', async () => {
+    const log: string[] = []
+    const asked: string[] = []
+    const ask = (refuse: string[]) => async (t: Target) => {
+      asked.push(t.name)
+      log.push(`ask ${t.name}`)
+      return refuse.includes(t.name) ? { fields: {}, refuse: `no run goes to ${t.name}` } : { fields: {} }
+    }
+    const r = await remoteRun(input([A, B], tempDir()), { ...rdeps(fake({ a: 'ok', b: 'ok' }, log, intact())), ask: ask(['a']) } as RemoteDeps)
+    expect(r).toMatchObject({ kind: 'merged', target: 'b' })
+    expect(log).toEqual(['ask a', 'ask b', 'probe b', 'run b'])
+    const all: string[] = []
+    const refused = await remoteRun(input([A, B], tempDir()), { ...rdeps(fake({ a: 'ok', b: 'ok' }, all, intact())), ask: async () => ({ fields: {}, refuse: 'no' }) } as RemoteDeps)
+    expect(refused).toMatchObject({ kind: 'refused' })
+    expect(all).toEqual([])
+    asked.length = 0
+    const ok = await remoteRun(input([A, B], tempDir()), { ...rdeps(fake({ a: 'ok', b: 'ok' }, [], intact())), ask: ask([]) } as RemoteDeps)
+    expect(ok).toMatchObject({ kind: 'merged', target: 'a' })
+    expect(asked).toEqual(['a'])
+  })
+
+  it('P1-3: a connection lost after the start is RED and parks the target; CONTROL: a whole result parks nothing', async () => {
+    const parkLog: [string, number][] = []
+    const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: 'die-after-start' }, [], intact()), { parkLog }))
+    expect(r).toMatchObject({ kind: 'red', target: 'a' })
+    expect(parkLog).toEqual([['a', 1000 + 60_000]])
+    const none: [string, number][] = []
+    await remoteRun(input([A], tempDir()), rdeps(fake({ a: 'ok' }, [], intact()), { parkLog: none }))
+    expect(none).toEqual([])
+  })
+})
+
+describe('round 1, A-1: variable values go through the content scan', () => {
+  it('a value shaped like a credential is found, naming the variable and the rule, never the value; CONTROL: a plain one is not', async () => {
+    const { scanValues } = await import('../src/remote/sendcheck.js')
+    const found = scanValues([['C4_URL', 'postgres://app:c4-secret-pw@db/x'], ['C4_PLAIN', 'plain']])
+    expect(found).toEqual([{ name: 'C4_URL', rule: 'content: credential in a URL' }])
+    expect(JSON.stringify(found)).not.toContain('c4-secret-pw')
+    expect(scanValues([['C4_PLAIN', 'plain'], ['TZ', 'UTC']])).toEqual([])
   })
 })
