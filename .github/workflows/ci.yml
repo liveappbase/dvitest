@@ -36,9 +36,10 @@ jobs:
   # how vitest hands CLI options to projects. The queue relies on an order vitest does not
   # document: a reporter's onTestRunStart before globalSetup and the pool, configureVitest before
   # the reporters are built, a project's maxWorkers read at each run, and close() ending the
-  # global teardown and the workers before its onClose hooks run, configureVitest awaited while
-  # the instance is created and `config._cliFilters` (the policy at a watch start), and the API's overlapping run starts
-  # (overlap.test.ts). This leg runs those
+  # global teardown and the workers before its onClose hooks run, a throw from onTestRunStart in
+  # watch mode leaving the watcher alive (so a refusal ends it with vitest.exit),
+  # `config.standalone` (the policy is skipped at a standalone start), and the API's overlapping
+  # run starts (overlap.test.ts). This leg runs those
   # cells on the newest vitest 5; when it is green on a newer minor, widen the peer range.
   latest-vitest-5:
     name: cells on the latest vitest 5

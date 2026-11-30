@@ -8,14 +8,21 @@
 // it) resolves to run mode, and IS queued. CONTROL: `vitest --watch` is not queued. A config file
 // with `watch: true` in such a shell is a watch run: capped and journaled like any other.
 //
-// The policy runs ONCE in watch mode, when the watcher starts (round 4, P2-2): a refusal there ends
-// the process with a non-zero code before any test runs, and writes one refused row. CONTROL: an
-// admitting policy lets watching start, and no run of the watcher calls the policy again.
-import { appendFileSync, readFileSync } from 'node:fs'
+// The policy runs ONCE per watch start, at the watcher's FIRST run (round 5, P1), with the files
+// vitest resolved after every plugin's configureVitest: a plugin after dvitest() that sets the
+// include changes what a watcher with a policy runs exactly as it changes a watcher without one
+// (narrowed: a file the final config excludes does not run; widened: every file it adds runs).
+// A refusal at the first run ends the process BY ITSELF with a non-zero code before any test
+// module loads, writes one refused row, and leaves no slot held. CONTROL: an admitting policy lets
+// watching go on, and no rerun calls the policy again. `--standalone` runs no test at the start:
+// its first run is a rerun of a file edit, which is ADMITTED with no policy call, and its row says
+// `policy: "skipped"`.
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { readAdmits, readHolds } from '../src/queue/index.js'
-import { cleanupFixtures, filesStarted, freshQueueFixture, maxConcurrent, runFixture, startFixture, type RunOptions, type StartedRun } from './support/fixture.js'
+import { cleanupFixtures, filesStarted, freshQueueFixture, maxConcurrent, REPO, runFixture, startFixture, type RunOptions, type StartedRun } from './support/fixture.js'
 import { killChildren, probe, sleep, slotFile, waitFor } from './support/queue.js'
 
 afterEach(killChildren)
@@ -158,25 +165,99 @@ describe('the cap on every watch run, also after a config restart; one row per r
   }, 120_000)
 })
 
-describe('the policy at a watch start runs once (round 4, P2-2)', () => {
-  const policyCalls = (dir: string) => {
-    try {
-      return readFileSync(join(dir, 'policy.log'), 'utf8').trim().split('\n').filter(Boolean)
-    } catch {
-      return []
-    }
+const fileLines = (file: string) => {
+  try {
+    return readFileSync(file, 'utf8').trim().split('\n').filter(Boolean)
+  } catch {
+    return []
+  }
+}
+const policyCalls = (dir: string) => fileLines(join(dir, 'policy.log'))
+
+describe('the policy at a watch start sees the files of the FINAL config (round 5, P1)', () => {
+  const url = (f: string) => JSON.stringify(pathToFileURL(join(REPO, 'test', 'support', f)).href)
+  const BOTH = ['many/**/*.test.mjs', 'two/**/*.test.mjs']
+  const TWO = ['two/**/*.test.mjs']
+  const ALL = [...Array.from({ length: 12 }, (_, i) => `many/f${String(i + 1).padStart(2, '0')}.test.mjs`), 'two/g1.test.mjs', 'two/g2.test.mjs']
+
+  /** The queue fixture with a plugin AFTER dvitest() that sets the include in its own
+   *  configureVitest: `narrow` (config: both folders, final: two/) or `widen` (the reverse). A
+   *  reporter writes the name of every test file that ran to names.log. */
+  function laterFixture(mode: 'narrow' | 'widen', policy: boolean): string {
+    const dir = freshQueueFixture({ opts })
+    const [config, final] = mode === 'narrow' ? [BOTH, TWO] : [TWO, BOTH]
+    writeFileSync(join(dir, 'names.mjs'), [
+      `import { appendFileSync } from 'node:fs'`,
+      `import { relative } from 'node:path'`,
+      `export default class Names { onTestModuleEnd(m) { appendFileSync(${JSON.stringify(join(dir, 'names.log'))}, relative(${JSON.stringify(dir)}, m.moduleId) + '\\n') } }`,
+    ].join('\n'))
+    writeFileSync(join(dir, 'vitest.config.mjs'), [
+      `import { defineConfig } from 'vitest/config'`,
+      `import { witnessPlugin } from ${url('witness.mjs')}`,
+      `import { seam } from ${url('seam.mjs')}`,
+      `const later = { name: 'later', configureVitest({ project }) { project.config.include = ${JSON.stringify(final)} } }`,
+      `export default defineConfig({`,
+      `  plugins: [witnessPlugin({ ...${JSON.stringify(opts)}${policy ? ', ...seam' : ''} }), later],`,
+      `  test: { include: ${JSON.stringify(config)}, globalSetup: ['./global-setup.mjs'] },`,
+      `})`,
+    ].join('\n'))
+    return dir
   }
 
-  it('a refusing policy at the watch start: the process exits non-zero before the first run, with one refused row', async () => {
+  const reporters = (dir: string) => ['--reporter=default', `--reporter=${join(dir, 'names.mjs')}`]
+  const env = (dir: string) => ({ DVT_POLICY_LOG: join(dir, 'policy.log') })
+  const names = (dir: string) => fileLines(join(dir, 'names.log')).sort()
+
+  /** The files the watcher's FIRST run ran. */
+  async function firstWatchRun(policy: boolean, mode: 'narrow' | 'widen'): Promise<{ dir: string; files: string[] }> {
+    const dir = laterFixture(mode, policy)
+    const w = start(dir, { watch: true, reporters: reporters(dir), env: env(dir) })
+    await waitFor(() => watchRows(join(dir, 'queue')).length === 1, 60_000, `the first watch run's row (${mode}, policy ${policy})`)
+    expect(w.child.exitCode, 'the watcher is still running').toBeNull()
+    return { dir, files: names(dir) }
+  }
+
+  async function runMode(mode: 'narrow' | 'widen'): Promise<string[]> {
+    const dir = laterFixture(mode, true)
+    const r = await runFixture(dir, { reporters: reporters(dir), env: env(dir) })
+    expect(r.code, r.output).toBe(0)
+    return names(dir)
+  }
+
+  it('narrowed by the later plugin: a watcher with a policy runs exactly the files of one without; a file the final config excludes does not run', async () => {
+    const without = await firstWatchRun(false, 'narrow')
+    expect(without.files, 'CONTROL: watch with no policy').toEqual(['two/g1.test.mjs', 'two/g2.test.mjs'])
+    expect(await runMode('narrow'), 'CONTROL: run mode').toEqual(['two/g1.test.mjs', 'two/g2.test.mjs'])
+    const withPolicy = await firstWatchRun(true, 'narrow')
+    expect(withPolicy.files, 'watch with a policy').toEqual(without.files)
+    expect(policyCalls(withPolicy.dir), 'one policy call, with the final file count').toEqual(['watch 2'])
+  }, 180_000)
+
+  it('widened by the later plugin: a watcher with a policy runs every file the final config adds', async () => {
+    const without = await firstWatchRun(false, 'widen')
+    expect(without.files, 'CONTROL: watch with no policy').toEqual(ALL)
+    expect(await runMode('widen'), 'CONTROL: run mode').toEqual(ALL)
+    const withPolicy = await firstWatchRun(true, 'widen')
+    expect(withPolicy.files, 'watch with a policy').toEqual(without.files)
+    expect(policyCalls(withPolicy.dir), 'one policy call, with the final file count').toEqual(['watch 14'])
+  }, 180_000)
+})
+
+describe('the policy at a watch start runs once, at the first run (round 4, P2-2; round 5, P1)', () => {
+
+  it('a refusing policy at the first watch run: the process ends by itself, non-zero, before any test module loads, with one refused row and no slot held', async () => {
     const dir = freshQueueFixture({ opts, seam: true })
     const q = join(dir, 'queue')
     // on a watcher that does not exit, the fixture kills it after 30 s (code null)
-    const w = start(dir, { watch: true, timeoutMs: 30_000, env: { DVT_POLICY: 'refuse-big', DVT_POLICY_LOG: join(dir, 'policy.log') } })
+    const w = start(dir, { watch: true, timeoutMs: 30_000, env: { DVT_POLICY: 'refuse-big', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_LOADED: join(dir, 'loaded.log') } })
     const r = await w.done
+    expect(r.timedOut, 'the process ended by itself').toBe(false)
     expect(r.code, r.output).not.toBe(0)
     expect(r.code).not.toBeNull()
     expect(r.output).toContain('this run is refused — a big run goes to CI')
     expect(filesStarted(dir), 'no test file started').toBe(0)
+    expect(fileLines(join(dir, 'loaded.log')), 'no test module loaded').toEqual([])
+    for (const n of NAMES) expect(probe(slotFile(q, n)), `${n} after the exit`).not.toBe('held')
     expect(readAdmits(q, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'a big run goes to CI', watch: true, specs: 14 })])
     expect(readHolds(q, 0)).toEqual([])
     expect(policyCalls(dir)).toEqual(['watch 14'])
@@ -197,5 +278,23 @@ describe('the policy at a watch start runs once (round 4, P2-2)', () => {
     ])
     expect(policyCalls(dir), 'no policy call for a run of the watcher').toEqual(['watch 2'])
     expect(w.child.exitCode, 'the watcher is still running').toBeNull()
+  }, 120_000)
+
+  it('`--standalone` with a refusing policy: a file edit runs ADMITTED with no policy call, its row says `policy: "skipped"`, and no slot is held', async () => {
+    const dir = freshQueueFixture({ opts, seam: true })
+    const q = join(dir, 'queue')
+    const slots = anySlot(q)
+    const w = start(dir, { watch: true, args: ['--standalone'], env: { DVT_POLICY: 'refuse-all', DVT_POLICY_LOG: join(dir, 'policy.log'), DVT_SLEEP: '200' } })
+    await waitFor(() => /Waiting for file changes/.test(w.output()) || w.child.exitCode !== null, 30_000, 'the standalone watcher to wait')
+    expect(w.child.exitCode, w.output()).toBeNull()
+    expect(filesStarted(dir), 'standalone runs no test at the start').toBe(0)
+    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
+    await waitFor(() => watchRows(q).length === 1 || w.child.exitCode !== null, 30_000, 'the rerun\'s row')
+    expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
+    expect(watchRows(q)).toEqual([expect.objectContaining({ unqueued: true, specs: 1, policy: 'skipped' })])
+    expect(readAdmits(q, 0).filter((r) => r.refused === true), 'no refused row').toEqual([])
+    expect(filesStarted(dir), 'the edited file ran').toBe(1)
+    expect(policyCalls(dir), 'no policy call').toEqual([])
+    expect(await slots.stop(), 'a slot held by the standalone watcher').toBe(false)
   }, 120_000)
 })

@@ -3,6 +3,13 @@
 // slot, else the separate slot file `fast-0`; a run that is not small never takes fast-0; and a
 // run on the fast lane gets at most 2 workers, counted from the test files that ran at once. A run
 // of NO test file takes no slot at all (round 4): it waits for nothing, and its row says specs 0.
+//
+// A NESTED run under a fast-lane holder is capped too (round 5, P2): the marker says which kind of
+// slot the ancestor holds (DVITEST_QUEUE_HELD=fast or =normal), and a nested run under `fast`, or
+// under any value it does not know (the old `1` too), gets at most 2 workers, in-process (a
+// globalSetup that starts vitest) and in a child process (the marker in its env). CONTROL: under
+// `normal` the nested run keeps its own worker count.
+import { writeFileSync } from 'node:fs'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { cleanupFixtures, freshQueueFixture, maxConcurrent, runFixture, startFixture } from './support/fixture.js'
 import { holder, kill, killChildren, probe, sleep, slotFile, waitFor } from './support/queue.js'
@@ -131,6 +138,7 @@ describe('cell 4b: the fast lane worker cap', () => {
     const r = await runFixture(dir, { args: SIX, env: { DVT_SLEEP: '800' } })
     expect(r.code).toBe(0)
     expect(r.admits[0]).toMatchObject({ slot: 'fast', specs: 6 })
+    expect(r.heldEnv, 'the marker says the fast lane').toEqual(Array(6).fill('fast'))
     expect(r.intervals).toHaveLength(6)
     expect(maxConcurrent(r.intervals)).toBeLessThanOrEqual(2)
     expect(maxConcurrent(r.intervals)).toBeGreaterThanOrEqual(1)
@@ -144,3 +152,65 @@ describe('cell 4b: the fast lane worker cap', () => {
     expect(maxConcurrent(r.intervals)).toBeGreaterThanOrEqual(3)
   })
 })
+
+describe('a nested run under a fast-lane holder is capped (round 5, P2)', () => {
+  /** An outer run of ONE file whose globalSetup starts vitest in-process on a 12-file fixture of
+   *  maxWorkers 8. With `busy`, slot-0 is held elsewhere, so the outer run takes fast-0. */
+  async function nested(busy: boolean) {
+    const o = { queue: { budget: 1, pollMs: 50, maxWaitMs: 4000 } }
+    const inner = freshQueueFixture({ opts: o, test: { maxWorkers: 8 } })
+    const outer = freshQueueFixture({ opts: o, test: { globalSetup: ['./nested-gs.mjs'] } })
+    writeFileSync(join(outer, 'nested-gs.mjs'), [
+      `import { startVitest } from 'vitest/node'`,
+      `export default async function () {`,
+      `  const v = await startVitest('test', ['many/'], { root: ${JSON.stringify(inner)}, config: ${JSON.stringify(join(inner, 'vitest.config.mjs'))}, watch: false, reporters: ['dot'] })`,
+      `  await v.close()`,
+      `}`,
+    ].join('\n'))
+    const q = join(outer, 'queue')
+    const big = busy ? await holder('dvitest', q, { budget: 1, label: 'a big run' }) : null
+    if (big !== null) expect(big.answer).toMatchObject({ held: true, index: 0 })
+    const r = await runFixture(outer, { args: ['many/f07.test.mjs'], env: { DVT_SLEEP: '800' }, timeoutMs: 90_000 })
+    expect(r.code, r.output).toBe(0)
+    // the nested run's 12 files and the outer run's one (after the globalSetup: they never overlap)
+    expect(r.intervals).toHaveLength(13)
+    return r
+  }
+
+  it('in-process: under a fast-0 holder a nested 12-file run runs at most 2 files at once', async () => {
+    const r = await nested(true)
+    expect(r.admits.map((a) => [a.kind, a.slot])).toEqual([['vitest', 'fast'], ['vitest:inherited', undefined]])
+    expect(new Set(r.heldEnv), 'the marker the nested workers saw').toEqual(new Set(['fast']))
+    expect(maxConcurrent(r.intervals)).toBeLessThanOrEqual(2)
+  }, 120_000)
+
+  it('CONTROL, in-process: under a normal-slot holder the nested run keeps its configured count', async () => {
+    const r = await nested(false)
+    expect(r.admits.map((a) => [a.kind, a.slot])).toEqual([['vitest', 'normal'], ['vitest:inherited', undefined]])
+    expect(new Set(r.heldEnv)).toEqual(new Set(['normal']))
+    expect(maxConcurrent(r.intervals)).toBeGreaterThan(2)
+  }, 120_000)
+
+  /** A run of 12 files, maxWorkers 8, in a child process whose env carries the marker. */
+  async function child(marker: string) {
+    const dir = freshQueueFixture({ opts: { queue: { budget: 1, pollMs: 50 } }, test: { maxWorkers: 8 } })
+    const r = await runFixture(dir, { args: ['many/'], env: { DVITEST_QUEUE_HELD: marker, DVT_SLEEP: '800' } })
+    expect(r.code, r.output).toBe(0)
+    expect(r.intervals).toHaveLength(12)
+    expect(r.admits).toEqual([expect.objectContaining({ kind: 'vitest:inherited', specs: 12 })])
+    return r
+  }
+
+  it('a child process with DVITEST_QUEUE_HELD=fast runs at most 2 files at once', async () => {
+    expect(maxConcurrent((await child('fast')).intervals)).toBeLessThanOrEqual(2)
+  })
+
+  it('a marker value it does not know (the old `1`) is capped the same way', async () => {
+    expect(maxConcurrent((await child('1')).intervals)).toBeLessThanOrEqual(2)
+  })
+
+  it('CONTROL: a child process with DVITEST_QUEUE_HELD=normal keeps its configured count', async () => {
+    expect(maxConcurrent((await child('normal')).intervals)).toBeGreaterThan(2)
+  })
+})
+

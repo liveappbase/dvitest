@@ -172,7 +172,7 @@ describe('P1-1: a start while this process holds a slot is not nested', () => {
     const seen: SeamContext[] = []
     const h = harness({ seam: { policy: (_s, ctx) => { seen.push(ctx); return 'admit' } } })
     await h.run.onTestRunStart(spec(12))
-    expect(process.env[HELD_ENV], 'the marker for this process\'s own workers').toBe('1')
+    expect(process.env[HELD_ENV], 'the marker for this process\'s own workers').toBe('normal')
     await h.run.onTestRunStart(spec(12))
     expect(seen.map((c) => c.inherited), 'neither start is nested').toEqual([false, false])
     expect(readAdmits(h.dir, 0).filter((r) => String(r.kind).includes('inherited')), 'no inherited row').toEqual([])
@@ -208,11 +208,13 @@ describe('P1-1: a start while this process holds a slot is not nested', () => {
     const normal = hold(h.dir, { budget: 1 })
     await h.run.onTestRunStart(spec(2))
     expect(heldNow(h.dir), 'the small run is on the fast lane').toEqual(['slot-0', 'fast-0'])
+    expect(process.env[HELD_ENV], 'the marker says the fast lane (round 5, P2)').toBe('fast')
     const big = h.run.onTestRunStart(spec(12))
     expect(await settled(big, 400), 'the big run does not run on fast-0').toBe('pending')
     normal.release()
     expect(await settled(big, 3000)).toBe('settled')
     expect(heldNow(h.dir), 'a normal slot, and fast-0 given back').toEqual(['slot-0'])
+    expect(process.env[HELD_ENV], 'the marker follows the slot now held').toBe('normal')
     const admits = readAdmits(h.dir, 0)
     expect(admits.map((r) => r.slot)).toEqual(['fast', 'normal'])
     expect(readHolds(h.dir, 0).map((r) => r.slot), 'the fast lane\'s hold row').toEqual(['fast'])
@@ -223,7 +225,7 @@ describe('P1-1: a start while this process holds a slot is not nested', () => {
   it('a DIFFERENT QueueRun that starts while another of this process holds is nested: inherited, no slot, no wait (round 4, P1-1)', async () => {
     const older = harness()
     await older.run.onTestRunStart(spec(12))
-    expect(process.env[HELD_ENV]).toBe('1')
+    expect(process.env[HELD_ENV]).toBe('normal')
     const seen: SeamContext[] = []
     const newer = harness({ seam: { policy: (_s, ctx) => { seen.push(ctx); return 'admit' } } })
     // its own queue folder: the older run holds slot-0 of another one, so a newer run that queued
@@ -242,7 +244,7 @@ describe('P1-1: a start while this process holds a slot is not nested', () => {
     await waitFor(() => waiting(h.lines) > 0, 5000, 'the first start to wait')
     const sibling = harness()
     await sibling.run.onTestRunStart(spec(2))
-    expect(process.env[HELD_ENV], 'the sibling holds, and set the marker').toBe('1')
+    expect(process.env[HELD_ENV], 'the sibling holds, and set the marker').toBe('normal')
     const second = h.run.onTestRunStart(spec(12))
     expect(await settled(second, 400), 'it joins the wait').toBe('pending')
     normal.release()
@@ -257,9 +259,9 @@ describe('P1-1: a start while this process holds a slot is not nested', () => {
     await Promise.all([older.run.onTestRunStart(spec(2)), newer.run.onTestRunStart(spec(2))])
     expect(heldNow(older.dir)).toEqual(['slot-0'])
     expect(heldNow(newer.dir)).toEqual(['slot-0'])
-    expect(process.env[HELD_ENV]).toBe('1')
+    expect(process.env[HELD_ENV]).toBe('normal')
     older.run.close()
-    expect(process.env[HELD_ENV], 'the newer run still holds its slot').toBe('1')
+    expect(process.env[HELD_ENV], 'the newer run still holds its slot').toBe('normal')
     // CONTROL: the last holder's release removes it
     newer.run.close()
     expect(process.env[HELD_ENV]).toBeUndefined()

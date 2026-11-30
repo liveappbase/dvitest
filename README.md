@@ -90,10 +90,18 @@ number of runs use the machine at full speed and makes the next run wait.
   one `admits.jsonl` row, `unqueued: true` with `specs: 0`.
 - A run that cannot use the queue (for example, a queue folder it cannot write) goes on, and
   says so once.
-- A test run started by an admitted run takes no slot of its own: `DVITEST_QUEUE_HELD=1` tells
-  it that an ancestor holds one. This holds for a child process (a test that runs vitest) and for
-  a second vitest instance in the same process (a globalSetup that calls `startVitest`): while
-  one vitest instance of a process holds a slot, another one that starts there is nested.
+- A test run started by an admitted run takes no slot of its own: `DVITEST_QUEUE_HELD` tells it
+  that an ancestor holds one, and which kind: `normal`, or `fast` for the fast lane. A nested run
+  under `fast` gets the fast lane's cap of 2 workers too, so a small run cannot use more of the
+  machine through a run it starts; so does a nested run under a value it does not know (`1`, set
+  by an earlier dvitest, too). Under `normal` it keeps its own worker count. This holds for a
+  child process (a test that runs vitest) and for a second vitest instance in the same process (a
+  globalSetup that calls `startVitest`): while one vitest instance of a process holds a slot,
+  another one that starts there is nested.
+- A CHOSEN TRADE: a vitest instance that you start through the API, in a process where another
+  instance holds a slot, is nested too, even when it is unrelated: nothing tells it from an
+  instance a globalSetup started. It runs unqueued, with the cap of the holder's kind of slot,
+  and it writes an `inherited` row, not a slot row. This concerns API callers only.
 - A project with its own config file is admitted with the run, but the plugin's pool does not
   reach it: the 2-worker cap of the fast lane and of watch mode is not tested on it. Not yet run
   with the queue: the threads worker in watch mode, browser mode, typecheck mode and
@@ -156,10 +164,15 @@ does not answer in time, the run is admitted and the journal row names the kind 
 answer also prints one line.
 
 The policy runs for every run of the plugin, whatever the queue's state: for a nested run
-(`DVITEST_QUEUE_HELD=1` or `DVITEST_CHILD=1`), when the queue folder is not usable, and when the
-queue cannot load. In watch mode it runs ONCE, when the watcher starts, with `watch: true` and the
-test files the command line names: a refusal prints the message and ends vitest with a non-zero
-exit before any test runs. The runs of a watcher that started do not ask the policy again. So no setting gets a run past a refusal. `inherited` is `true` for a nested
+(`DVITEST_QUEUE_HELD` or `DVITEST_CHILD=1`), when the queue folder is not usable, and when the
+queue cannot load. In watch mode it runs ONCE per watch start, at the watcher's first run, with
+`watch: true` and the test files of that run (after every plugin has changed the config): a
+refusal prints the message and ends vitest with a non-zero exit before any test file loads. The
+later runs of the watcher do not ask the policy again; a restart after a config edit is a new
+start and asks again. So no setting gets a run past a refusal. One exception: `vitest
+--standalone` runs no test when it starts, so its first run is a rerun that a file edit started.
+That run is admitted with no policy call (a session already watching is never ended), and its
+row says `policy: "skipped"`. `inherited` is `true` for a nested
 run: it takes no slot of its own, and a policy that refuses big runs can let it in, so a test
 that starts vitest is not failed by its own project's policy.
 

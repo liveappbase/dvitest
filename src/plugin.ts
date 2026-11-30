@@ -24,12 +24,19 @@
 // WATCH MODE IS NOT QUEUED. A watch run takes no slot: it prints one line, gets at most
 // min(files, FAST_WORKERS) workers on EVERY run (a restart after a config edit makes a new
 // QueueRun, which caps again), and writes one journal row per run with its file count and how
-// long it ran, so its machine time can be counted. The policy runs ONCE, when the watcher starts
-// (in configureVitest, which vitest awaits while it creates the instance), and sees `watch: true`:
-// a refusal ends vitest before it watches, with a non-zero exit. No run of the watcher asks it
-// again, so no vitest internals are needed to keep a watcher alive past a refusal. (A watcher that held a slot per rerun met three rounds of defects in one class: starts that
-// overlap in one process. Taking watch out of the queue removes the class.) A bare `vitest` whose
-// stdin is not a TTY resolves `watch` to false, so it is queued like `vitest run`.
+// long it ran, so its machine time can be counted. The policy runs ONCE per watch start, at the
+// FIRST run of the start (a restart after a config edit is a new start), with `watch: true` and
+// the files vitest resolved for that run: those come after every plugin's configureVitest, so a
+// later plugin that changes the include is seen. (A glob in configureVitest ran before later
+// plugins' hooks, and vitest cached it.) A refusal there throws before the globalSetup and before
+// any worker, and then ends vitest with a non-zero exit (`vitest.exit(true)`, what its own `q` key
+// does): a watcher keeps its server after a failed start, so a throw alone would leave a watcher
+// that runs nothing. No later run of the start asks again. `--standalone` runs no test at its
+// start, so its first run is a rerun a file edit started: a session already watching is never
+// ended, so that run is ADMITTED with no policy call, and its row says `policy: "skipped"`. (A
+// watcher that held a slot per rerun met three rounds of defects in one class: starts that overlap
+// in one process. Taking watch out of the queue removes the class.) A bare `vitest` whose stdin is
+// not a TTY resolves `watch` to false, so it is queued like `vitest run`.
 //
 // SEVERAL STARTS IN RUN MODE. The public API (vitest.runTestSpecifications /
 // rerunTestSpecifications) and the UI's rerun button start a run while another runs or waits, and
@@ -41,11 +48,16 @@
 // the runs did (a refused run, too). close() aborts the wait (admit's signal), and a start that
 // finds its QueueRun closed after any await gives back what it got at once.
 //
-// THE MARKER. An admitted run sets DVITEST_QUEUE_HELD=1 for its workers and the runs they start,
+// THE MARKER. An admitted run sets DVITEST_QUEUE_HELD for its workers and the runs they start,
 // also a vitest instance it starts in its own process (a globalSetup or a test that calls
-// startVitest): such a run is nested and takes no slot. Only the QueueRun that is itself in the
-// queue (it waits, or holds) reads the marker as its own: another start of the same QueueRun is
-// not nested. The marker goes when the last holder of this process lets go.
+// startVitest): such a run is nested and takes no slot. Its value names the slot: `normal`, or
+// `fast` while a holder of this process is on the fast lane; a nested run under `fast` (or under
+// a value it does not know) gets the fast lane's worker cap, so a fast-lane run cannot spend more
+// of the machine through a run it starts. Only the QueueRun that is itself in the queue (it waits,
+// or holds) reads the marker as its own: another start of the same QueueRun is not nested. The
+// marker goes when the last holder of this process lets go. A vitest instance started through the
+// API in a process that holds, for its own reasons, is nested too: nothing tells it from one a
+// globalSetup started (a chosen trade; README).
 //
 // THE POLICY RUNS FIRST, whatever the queue's state: before the queue folder is checked, before
 // the queue module (which carries a native module) is loaded, and for a nested run. No setting
@@ -58,7 +70,7 @@ import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
-import { HELD_ENV, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
+import { HELD_ENV, HELD_FAST, HELD_NORMAL, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
 import { recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields } from './queue/record.js'
 
 /** A run of at most this many test files is SMALL: it may take the fast lane. */
@@ -80,7 +92,7 @@ export interface SeamContext {
   small: boolean
   watch: boolean
   /**
-   * The run is nested: an ancestor holds a slot for it (DVITEST_QUEUE_HELD=1) or dvitest started
+   * The run is nested: an ancestor holds a slot for it (DVITEST_QUEUE_HELD) or dvitest started
    * it (DVITEST_CHILD=1). It takes no slot of its own. A policy that refuses big runs can let a
    * nested run in, so a parent's test that starts vitest does not fail.
    */
@@ -100,11 +112,12 @@ export interface QueueSeam {
   /**
    * Admit the run, or refuse it: a refused run does not run, prints the message, and is journaled
    * as refused. It runs for every run whatever the queue's state: also a nested run
-   * (DVITEST_QUEUE_HELD=1 or DVITEST_CHILD=1; `ctx.inherited`), a queue folder that is not usable
-   * and a queue that cannot load, so no setting gets past a refusal. In watch mode it runs ONCE,
-   * when the watcher starts, with the files of the command line (`ctx.watch` is true): a refusal
-   * ends vitest before it watches; the watcher's runs do not ask again. A policy that has not
-   * answered after SEAM_MS admits the run.
+   * (DVITEST_QUEUE_HELD or DVITEST_CHILD=1; `ctx.inherited`), a queue folder that is not usable
+   * and a queue that cannot load, so no setting gets past a refusal. In watch mode it runs ONCE
+   * per watch start, at its first run, with that run's files (`ctx.watch` is true): a refusal ends
+   * vitest before any test runs; the later runs do not ask again. With `--standalone` the first
+   * run is a rerun of a file edit: it is admitted with no call, and its row says
+   * `policy: "skipped"`. A policy that has not answered after SEAM_MS admits the run.
    */
   policy?: (specs: readonly TestSpecification[], ctx: SeamContext) => Decision | Promise<Decision>
 }
@@ -126,7 +139,9 @@ export interface WorkerTracker {
 }
 
 export interface RunHost {
-  config: { watch: boolean }
+  config: { watch: boolean; standalone?: boolean }
+  /** Close the instance and end the process (vitest's own exit). */
+  exit?: (force?: boolean) => Promise<void>
 }
 
 export type QueueModule = typeof import('./queue/index.js')
@@ -143,7 +158,8 @@ export interface RunDeps {
 }
 
 const TRACKER = Symbol.for('dvitest.workers')
-/** The QueueRuns of this process that hold a slot, and so set DVITEST_QUEUE_HELD. */
+/** The QueueRuns of this process that hold a slot, and so set DVITEST_QUEUE_HELD. (Several copies
+ *  of this module share the set, so a member is read through `heldSlot`, never a private field.) */
 const HOLDERS = Symbol.for('dvitest.heldMarkerHolders')
 /** Set by dvitest's first globalSetup (global-setup.ts). */
 export const GLOBAL_SETUP_MARK = Symbol.for('dvitest.globalSetupRan')
@@ -158,10 +174,23 @@ export function tracker(): WorkerTracker {
   return g[TRACKER] as WorkerTracker
 }
 
-function holders(): Set<object> {
+interface Holder {
+  heldSlot: () => string | null
+}
+
+function holders(): Set<Holder> {
   const g = globalThis as unknown as Globals
-  g[HOLDERS] ??= new Set<object>()
-  return g[HOLDERS] as Set<object>
+  g[HOLDERS] ??= new Set<Holder>()
+  return g[HOLDERS] as Set<Holder>
+}
+
+/** The marker for what the holders of this process hold: `fast` while any of them is on the fast
+ *  lane (the capped side), else `normal`; none when nothing is held. */
+function setMarker(): void {
+  const hs = holders()
+  if (hs.size === 0) delete process.env[HELD_ENV]
+  // a holder of another dvitest copy that cannot say what it holds counts as the fast lane
+  else process.env[HELD_ENV] = [...hs].some((h) => typeof h.heldSlot !== 'function' || h.heldSlot() === 'fast') ? HELD_FAST : HELD_NORMAL
 }
 
 function globalSetupRan(): boolean {
@@ -249,6 +278,8 @@ export class QueueRun {
   /** Watch runs that started and have not ended, in order (vitest runs them one after another). */
   private watchRuns: WatchRun[] = []
   private lastWatchEnd = 0
+  /** The policy of this watch start was asked (or skipped) at its first run. */
+  private watchAsked = false
 
   constructor(
     private readonly host: RunHost,
@@ -297,10 +328,16 @@ export class QueueRun {
     const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch, inherited }
     const fields = await this.annotated(specs, ctx)
     // THE POLICY RUNS FIRST: before the queue folder, the queue module and the nested-run check,
-    // so no setting gets a run past a refusal. In watch mode it ran ONCE, when the watcher
-    // started (watchStart); no run of the watcher asks it again.
+    // so no setting gets a run past a refusal. In watch mode it runs ONCE, at the first run of
+    // this start; no later run asks it again.
     if (!watch) await this.decide(specs, ctx, cfg, fields)
+    else if (!this.watchAsked) {
+      this.watchAsked = true
+      await this.watchPolicy(specs, ctx, cfg, fields)
+    }
     if (this.closed) return
+    // a nested run under the fast lane (or under a marker it does not know) gets its cap
+    if (!watch && inherited && cfg.nestedCap) this.cap(specs)
     if (watch) {
       this.watchStarted(cfg, inherited, fields)
       return
@@ -370,21 +407,31 @@ export class QueueRun {
   }
 
   /**
-   * THE POLICY OF A WATCH RUN, once: when the watcher starts, before its first run. A refusal is
-   * journaled (one row, `refused: true, watch: true`) and thrown, so vitest ends before it
-   * watches. The runs of the watcher do not ask the policy again.
+   * THE POLICY OF A WATCH START, at its first run. A refusal is journaled (one row, `refused: true,
+   * watch: true`) and thrown before the globalSetup and any worker; then vitest is ended, as its
+   * own `q` key ends it: a watcher keeps its server after a failed start, and would run nothing.
+   * A standalone start's first run is a rerun of a file edit in a session already watching: it is
+   * admitted with no call, and its row says `policy: "skipped"`.
    */
-  async watchStart(specs: readonly TestSpecification[]): Promise<void> {
+  private async watchPolicy(specs: readonly TestSpecification[], ctx: SeamContext, cfg: QueueConfig, fields: Fields): Promise<void> {
     if (this.opts.policy === undefined) return
-    let cfg: QueueConfig | null = null
-    try {
-      cfg = queueConfig(this.opts.queue ?? {}, process.env)
-    } catch {
-      /* the policy still runs; the refusal is not journaled */
+    if (this.host.config.standalone === true) {
+      fields.policy = 'skipped'
+      return
     }
-    const files = specs.length
-    const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch: true, inherited: cfg?.inherited === true }
-    await this.decide(specs, ctx, cfg, await this.annotated(specs, ctx))
+    try {
+      await this.decide(specs, ctx, cfg, fields)
+    } catch (e) {
+      if (e instanceof Refusal && this.host.exit !== undefined) {
+        // after the throw has reached vitest, which prints it; the exit code is the refusal's
+        // whatever path the throw took
+        setTimeout(() => {
+          process.exitCode = 1
+          void this.host.exit?.(true)
+        }, 0)
+      }
+      throw e
+    }
   }
 
   /** A watch run goes on unqueued; its row is written at its end, with how long it ran. */
@@ -470,14 +517,16 @@ export class QueueRun {
     const fast = this.held
     this.held = a
     if (a.slot !== 'fast') this.uncap()
-    if (fast !== null) {
-      // a run that is not small has its normal slot: the fast lane goes back now
-      fast.release()
-      return
-    }
-    // the workers, and any run they start, see that a slot is held for them
+    // the workers, and any run they start, see that a slot is held for them, and which kind
     holders().add(this)
-    process.env[HELD_ENV] = '1'
+    setMarker()
+    // a run that is not small has its normal slot: the fast lane goes back now
+    if (fast !== null) fast.release()
+  }
+
+  /** The kind of slot this QueueRun holds; null when none. */
+  heldSlot(): string | null {
+    return this.held?.slot ?? null
   }
 
   /** At most FAST_WORKERS workers (and no more than the run has files) for each project of the
@@ -521,33 +570,16 @@ export class QueueRun {
     if (held === null) return
     this.held = null
     this.uncap()
-    const hs = holders()
-    hs.delete(this)
-    // the marker goes with the last holder of this process
-    if (hs.size === 0) delete process.env[HELD_ENV]
+    holders().delete(this)
+    // the marker goes with the last holder of this process, and follows what the others hold
+    setMarker()
     held.release()
   }
 }
 
 interface VitestLike extends RunHost {
-  config: { watch: boolean; reporters: unknown[] }
+  config: { watch: boolean; standalone?: boolean; reporters: unknown[] }
   onClose: (fn: () => void) => void
-  getRelevantTestSpecifications: (filters?: string[]) => Promise<TestSpecification[]>
-}
-
-/**
- * The test files a watcher's first run would get: the files of the command line's filters. The
- * filters are read from `config._cliFilters`, which is not public API: on a vitest without it the
- * policy at a watch start gets every test file of the config. Files that cannot be listed: none.
- */
-async function watchSpecs(vitest: VitestLike): Promise<readonly TestSpecification[]> {
-  const raw = (vitest.config as { _cliFilters?: unknown })._cliFilters
-  const filters = Array.isArray(raw) && raw.every((f) => typeof f === 'string') ? (raw as string[]) : []
-  try {
-    return await vitest.getRelevantTestSpecifications(filters)
-  } catch {
-    return []
-  }
 }
 
 /** What the plugin added to one vitest instance: the config of the start it hooked, and its run. */
@@ -567,10 +599,10 @@ interface Hooked {
  * and a new reporter. The onClose and exit hooks are registered once per instance and close the
  * CURRENT run; closing a run twice is harmless.
  */
-export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; configureVitest: (ctx: { vitest: any }) => Promise<void> } {
+export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; configureVitest: (ctx: { vitest: any }) => void } {
   return {
     name: 'dvitest:queue',
-    async configureVitest({ vitest }: { vitest: VitestLike }) {
+    configureVitest({ vitest }: { vitest: VitestLike }) {
       const g = globalThis as unknown as Globals
       g[HOOKED] ??= new WeakMap<object, Hooked>()
       const hooked = g[HOOKED] as WeakMap<object, Hooked>
@@ -588,10 +620,6 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
       if (prior !== undefined) return
       vitest.onClose(() => hooked.get(vitest)?.run.close())
       process.once('exit', () => hooked.get(vitest)?.run.close())
-      // WATCH MODE: the policy runs once, here, before the watcher's first run. vitest awaits this
-      // hook while it creates the instance, so a refusal (thrown) ends it before it watches, with
-      // a non-zero exit. A restart after a config edit (prior above) does not ask again.
-      if (vitest.config.watch === true && opts.policy !== undefined) await run.watchStart(await watchSpecs(vitest))
     },
   }
 }

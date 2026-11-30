@@ -132,7 +132,7 @@ describe('the public seam: annotate and policy', () => {
 describe('an ancestor holds the slot (DVITEST_QUEUE_HELD)', () => {
   it('an admitted run hands the marker to its workers', async () => {
     const r = await runFixture(freshQueueFixture({ opts }), { args: ['two/'] })
-    expect(r.heldEnv).toEqual(['1', '1'])
+    expect(r.heldEnv, 'the marker names the kind of slot held').toEqual(['normal', 'normal'])
   })
 
   it('with the marker set the run takes no slot of its own, and is journaled as inherited', async () => {

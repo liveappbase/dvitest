@@ -4,8 +4,11 @@
 // DVT_HELDENV  the value of DVITEST_QUEUE_HELD the worker saw
 // DVT_KIND     "thread" or "fork": what kind of worker ran the file
 // DVT_SLEEP    keeps the test busy this many ms, so a cell can look at the queue during a run
+// DVT_LOADED   one line per test file that LOADED (this module is imported), before any test runs
 import { appendFileSync } from 'node:fs'
 import { isMainThread } from 'node:worker_threads'
+
+if (process.env.DVT_LOADED) appendFileSync(process.env.DVT_LOADED, `${process.pid}\n`)
 
 export async function work() {
   const start = Date.now()

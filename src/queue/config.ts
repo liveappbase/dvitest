@@ -5,9 +5,13 @@
 //                        that should share one budget must use the same folder.
 //   DVITEST_QUEUE_SLOTS  the budget: how many runs may hold a normal slot at once (1 to 4).
 //                        Default: one per 8 effective cpus.
-//   DVITEST_QUEUE_HELD   set to 1 by an admitted run for its children: an ancestor already holds
-//                        a slot, so a nested run takes none of its own (it would otherwise queue
-//                        behind its own parent).
+//   DVITEST_QUEUE_HELD   set by an admitted run for its children: an ancestor already holds a
+//                        slot, so a nested run takes none of its own (it would otherwise queue
+//                        behind its own parent). Its value names the kind of slot: `normal`, or
+//                        `fast` (the fast lane). A nested run under `fast`, or under a value it
+//                        does not know (`1`, from an earlier build, too), gets the fast lane's
+//                        worker cap: a cap too many is safe, an uncapped run on the fast lane is
+//                        not.
 //   DVITEST_CHILD        set to 1 for a vitest process that dvitest starts: it is nested, so it
 //                        takes no slot of its own either (as with DVITEST_QUEUE_HELD). Its run is
 //                        still journaled, and a policy still runs for it.
@@ -45,9 +49,12 @@ export interface QueueConfig {
   enabled: boolean
   /** Why the queue is off; null when it is on. */
   offReason: string | null
-  /** An ancestor holds a slot for this run (DVITEST_QUEUE_HELD=1), or the run is nested
+  /** An ancestor holds a slot for this run (DVITEST_QUEUE_HELD set), or the run is nested
    *  (DVITEST_CHILD=1). */
   inherited: boolean
+  /** A nested run gets the fast lane's worker cap: an ancestor holds the fast lane, or a slot
+   *  the marker does not name as `normal`. */
+  nestedCap: boolean
   dir: string
   budget: number
   budgetSource: 'option' | 'env' | 'derived'
@@ -61,6 +68,9 @@ export interface QueueConfig {
 export const DIR_ENV = 'DVITEST_QUEUE_DIR'
 export const SLOTS_ENV = 'DVITEST_QUEUE_SLOTS'
 export const HELD_ENV = 'DVITEST_QUEUE_HELD'
+/** The marker's values: the kind of slot an ancestor holds. */
+export const HELD_NORMAL = 'normal'
+export const HELD_FAST = 'fast'
 /** The recursion marker: a vitest process started BY dvitest. */
 export const CHILD_ENV = 'DVITEST_CHILD'
 export const DEFAULT_MAX_WAIT_MS = 2 * 3600_000
@@ -100,6 +110,7 @@ export function queueConfig(o: QueueOptions = {}, env: Record<string, string | u
     offReason,
     // an EMPTY value is not a held slot: `export VAR=` sets the empty string
     inherited: (held !== undefined && held !== '') || env[CHILD_ENV] === '1',
+    nestedCap: held !== undefined && held !== '' && held !== HELD_NORMAL,
     dir,
     budget,
     budgetSource: fromOption !== null ? 'option' : fromEnv !== null ? 'env' : 'derived',

@@ -81,4 +81,17 @@ describe('cell 7: budget', () => {
     expect(queueConfig({}, { HOME: '/h', DVITEST_QUEUE_HELD: '' }, 8).inherited).toBe(false)
     expect(queueConfig({}, { HOME: '/h' }, 8).inherited).toBe(false)
   })
+
+  it('queueConfig: a nested run is capped unless the marker says a NORMAL slot is held (round 5, P2)', () => {
+    const cap = (env: Record<string, string>) => queueConfig({}, { HOME: '/h', ...env }, 8).nestedCap
+    expect(cap({ DVITEST_QUEUE_HELD: 'fast' })).toBe(true)
+    // a value it does not know, the old `1` too: capped, the safe side
+    expect(cap({ DVITEST_QUEUE_HELD: '1' })).toBe(true)
+    expect(cap({ DVITEST_QUEUE_HELD: 'other' })).toBe(true)
+    // CONTROL
+    expect(cap({ DVITEST_QUEUE_HELD: 'normal' })).toBe(false)
+    expect(cap({})).toBe(false)
+    expect(cap({ DVITEST_QUEUE_HELD: '' })).toBe(false)
+    expect(cap({ DVITEST_CHILD: '1' }), 'a dvitest child with no holder above it').toBe(false)
+  })
 })
