@@ -25,6 +25,7 @@ import { createCLI, resolveConfig, startVitest } from 'vitest/node'
 import type { CliOptions, PoolOptions, PoolRunnerInitializer, PoolWorker } from 'vitest/node'
 import { dvitest, POOL_NAME, type DvitestWorker } from './index.js'
 import { queuePlugin } from './plugin.js'
+import { CHILD_ENV } from './queue/config.js'
 
 export interface CliDeps {
   /** The pool factory. Tests pass a wrapped one to count createPoolWorker calls. */
@@ -108,9 +109,10 @@ async function poolOption(options: LooseOptions, deps: CliDeps): Promise<CliPool
   const asked = options.pool as string | undefined
   if (asked !== undefined && typeof asked !== 'string') throw new Error('dvitest run: --pool takes a name')
   if (asked !== undefined) deps.pool({ worker: asked as DvitestWorker }) // refuses vm and unknown pools
+  // under the recursion marker, the plain pools: run as vitest run would
+  if (process.env[CHILD_ENV] === '1') return asked as DvitestWorker | undefined
   const forks = deps.pool({ worker: 'forks' })
   const threads = deps.pool({ worker: 'threads' })
-  // under the recursion marker dvitest() gives plain pool names: run as vitest run would
   if (typeof forks === 'string' || typeof threads === 'string') return asked as DvitestWorker | undefined
   const pools = { forks, threads }
   if (asked !== undefined) {
@@ -138,8 +140,9 @@ async function start(filters: string[], options: LooseOptions, deps: CliDeps): P
     const pool = await poolOption(cliOptions, deps)
     if (pool === undefined) delete cliOptions.pool
     else cliOptions.pool = pool
-    // under the recursion marker, no queue: the process that started this one decides
-    const plugins = typeof pool === 'string' || process.env.DVITEST_CHILD === '1' ? [] : [queuePlugin()]
+    // under the recursion marker too: the queue then takes no slot (the run is nested) but
+    // journals the run, and a config's own dvitest plugin, first in line, runs its policy
+    const plugins = [queuePlugin()]
     const ctx = await startVitest(filters.map(normalizeFilter), cliOptions, { plugins })
     if (!ctx.shouldKeepServer()) await ctx.exit()
   } catch (error) {

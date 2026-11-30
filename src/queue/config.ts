@@ -8,6 +8,9 @@
 //   DVITEST_QUEUE_HELD   set to 1 by an admitted run for its children: an ancestor already holds
 //                        a slot, so a nested run takes none of its own (it would otherwise queue
 //                        behind its own parent).
+//   DVITEST_CHILD        set to 1 for a vitest process that dvitest starts: it is nested, so it
+//                        takes no slot of its own either (as with DVITEST_QUEUE_HELD). Its run is
+//                        still journaled, and a policy still runs for it.
 //
 // THERE IS NO SWITCH TO TURN THE QUEUE OFF. A queue with an off switch that waiters learn about
 // decays into a queue nobody is in. What replaces it is the BOUNDED WAIT (admit.ts): past
@@ -42,7 +45,8 @@ export interface QueueConfig {
   enabled: boolean
   /** Why the queue is off; null when it is on. */
   offReason: string | null
-  /** An ancestor holds a slot for this run (DVITEST_QUEUE_HELD=1). */
+  /** An ancestor holds a slot for this run (DVITEST_QUEUE_HELD=1), or the run is nested
+   *  (DVITEST_CHILD=1). */
   inherited: boolean
   dir: string
   budget: number
@@ -57,6 +61,8 @@ export interface QueueConfig {
 export const DIR_ENV = 'DVITEST_QUEUE_DIR'
 export const SLOTS_ENV = 'DVITEST_QUEUE_SLOTS'
 export const HELD_ENV = 'DVITEST_QUEUE_HELD'
+/** The recursion marker: a vitest process started BY dvitest. */
+export const CHILD_ENV = 'DVITEST_CHILD'
 export const DEFAULT_MAX_WAIT_MS = 2 * 3600_000
 const DEFAULT_HEARTBEAT_MS = 30_000
 const DEFAULT_POLL_MS = 1000
@@ -93,7 +99,7 @@ export function queueConfig(o: QueueOptions = {}, env: Record<string, string | u
     enabled: !placeless,
     offReason,
     // an EMPTY value is not a held slot: `export VAR=` sets the empty string
-    inherited: held !== undefined && held !== '',
+    inherited: (held !== undefined && held !== '') || env[CHILD_ENV] === '1',
     dir,
     budget,
     budgetSource: fromOption !== null ? 'option' : fromEnv !== null ? 'env' : 'derived',

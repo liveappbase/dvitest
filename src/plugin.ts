@@ -22,11 +22,27 @@
 //
 // THE HOLDER is the vitest main process: the lock lives as long as it does, and its death (a
 // Ctrl-C, a SIGKILL) frees the slot at once.
+//
+// ONE SLOT PER PROCESS, ONE WAIT PER PROCESS. vitest calls a run's onTestRunStart BEFORE it marks
+// the run as running, so in watch mode a key or a file save starts a second run while the first
+// one still waits for a slot (and a config edit closes the start while it waits). So the wait
+// belongs to the QueueRun, not to a run: a run that starts while another waits JOINS that wait (a
+// run that is not small turns it into a wait for a normal slot, since it must never take the fast
+// lane), and the slot goes back when the LAST run that started has ended. close() aborts the wait
+// (admit's signal); a start that finds its QueueRun closed after any await gives back what it got
+// at once and never sets the held marker; and a release removes the marker only when this run
+// set it, never one a newer run set.
+//
+// THE POLICY RUNS FIRST, whatever the queue's state: before the queue folder is checked, before
+// the queue module (which carries a native module) is loaded, and for a nested run. No setting
+// gets a run past a refusal; a refusal is journaled (ONE row, `refused: true`) whenever the queue
+// folder is usable.
 import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
-// config.ts loads no native module, so it is safe to import before the queue is loaded
-import { HELD_ENV, type QueueOptions } from './queue/config.js'
-import type { Fields } from './queue/record.js'
+// config.ts and record.ts load no native module, so they are safe to import before the queue is
+// loaded
+import { HELD_ENV, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
+import { recordInherited, recordRefused, type Fields } from './queue/record.js'
 
 /** A run of at most this many test files is SMALL: it may take the fast lane. */
 export const SMALL_MAX = 10
@@ -46,6 +62,12 @@ export interface SeamContext {
   /** Whether the run is small (1 to SMALL_MAX files). */
   small: boolean
   watch: boolean
+  /**
+   * The run is nested: an ancestor holds a slot for it (DVITEST_QUEUE_HELD=1) or dvitest started
+   * it (DVITEST_CHILD=1). It takes no slot of its own. A policy that refuses big runs can let a
+   * nested run in, so a parent's test that starts vitest does not fail.
+   */
+  inherited: boolean
 }
 
 /**
@@ -59,9 +81,11 @@ export interface QueueSeam {
    */
   annotate?: (specs: readonly TestSpecification[], ctx: SeamContext) => Fields | undefined | Promise<Fields | undefined>
   /**
-   * Admit the run, or refuse it: a refused run does not run, and prints the message. It runs for
-   * every run, also one whose ancestor holds a slot (DVITEST_QUEUE_HELD=1), so setting that marker
-   * by hand does not get past a refusal. A policy that has not answered after SEAM_MS admits the run.
+   * Admit the run, or refuse it: a refused run does not run, prints the message, and is journaled
+   * as refused. It runs for every run whatever the queue's state: also a nested run
+   * (DVITEST_QUEUE_HELD=1 or DVITEST_CHILD=1; `ctx.inherited`), a queue folder that is not usable
+   * and a queue that cannot load, so no setting gets past a refusal. A policy that has not
+   * answered after SEAM_MS admits the run.
    */
   policy?: (specs: readonly TestSpecification[], ctx: SeamContext) => Decision | Promise<Decision>
 }
@@ -101,6 +125,8 @@ export interface RunDeps {
 }
 
 const TRACKER = Symbol.for('dvitest.workers')
+/** Which QueueRun set the held marker (DVITEST_QUEUE_HELD) in this process. */
+const MARKER_OWNER = Symbol.for('dvitest.heldMarkerOwner')
 /** Set by dvitest's first globalSetup (global-setup.ts). */
 export const GLOBAL_SETUP_MARK = Symbol.for('dvitest.globalSetupRan')
 const HOOKED = Symbol.for('dvitest.hooked')
@@ -161,10 +187,23 @@ function plainFields(v: unknown): Fields {
   return out
 }
 
-/** The admission of one vitest instance: one per run, and one per watch rerun. */
+/** The one wait of a QueueRun. `small` is what it waits for; `done` settles when it ends. */
+interface Wait {
+  ctl: AbortController
+  small: boolean
+  done: Promise<void>
+}
+
+/** The admission of one START of a vitest instance: its runs, and its watch reruns. */
 export class QueueRun {
   private readonly deps: RunDeps
   private held: Admission | null = null
+  /** The one wait in flight; a run that starts while it waits joins it. */
+  private pending: Wait | null = null
+  /** Watch mode: runs that started (and were not refused) and have not ended. The slot goes
+   *  back at the end of the last one. */
+  private active = 0
+  private closed = false
   private said = new Set<string>()
   private firstRun = true
   /** The tracker's count at the end of the last run (or at the start of this vitest start): a
@@ -196,84 +235,160 @@ export class QueueRun {
     this.deps.out(line)
   }
 
+  private unavailable(e: unknown): void {
+    this.sayOnce(`dvitest: queue unavailable (${e instanceof Error ? e.message : String(e)}) — running unqueued`)
+  }
+
   async onTestRunStart(specs: readonly TestSpecification[]): Promise<void> {
     const first = this.firstRun
     this.firstRun = false
-    if (this.held !== null) return
+    if (this.closed) return
+    this.active++
+    try {
+      await this.start(specs, first)
+    } catch (e) {
+      // a refused run does not run, so vitest calls no onTestRunEnd for it
+      this.active = Math.max(0, this.active - 1)
+      throw e
+    }
+  }
+
+  private async start(specs: readonly TestSpecification[], first: boolean): Promise<void> {
+    let cfg: QueueConfig
+    try {
+      cfg = queueConfig(this.opts.queue ?? {}, process.env)
+    } catch (e) {
+      this.unavailable(e)
+      return
+    }
+    const files = specs.length
+    const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch: this.host.config.watch === true, inherited: cfg.inherited }
+    const fields: Fields = {}
+    const { annotate, policy } = this.opts
+    if (annotate !== undefined) {
+      try {
+        Object.assign(fields, plainFields(await bounded(() => annotate(specs, ctx), this.deps.seamMs)))
+      } catch (e) {
+        fields.annotateError = errorKind(e)
+      }
+    }
+    fields.specs = files
+    // THE POLICY RUNS FIRST: before the queue folder, the queue module and the nested-run check,
+    // so no setting gets a run past a refusal
+    if (policy !== undefined) {
+      let d: Decision | undefined
+      try {
+        d = await bounded(() => policy(specs, ctx), this.deps.seamMs)
+      } catch (e) {
+        fields.policyError = errorKind(e)
+        if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
+      }
+      if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') {
+        // journaled whenever the folder is usable (recordRefused writes nothing to a relative one)
+        if (cfg.enabled) recordRefused(cfg.dir, cfg.budget, 'vitest', d.refuse, fields, cfg.inherited)
+        throw new Refusal(d.refuse)
+      }
+    }
+    if (this.closed) return
+    if (!cfg.enabled) {
+      this.sayOnce(`dvitest: admission bypassed (${cfg.offReason}) — running unqueued`)
+      return
+    }
+    if (cfg.inherited) {
+      // an ancestor holds a slot for this run, or it is nested: take none, but be counted
+      recordInherited(cfg.dir, cfg.budget, 'vitest', fields)
+      return
+    }
     let q: QueueModule
     try {
       q = await this.deps.loadQueue()
     } catch (e) {
-      this.sayOnce(`dvitest: queue unavailable (${e instanceof Error ? e.message : String(e)}) — running unqueued`)
+      this.unavailable(e)
       return
     }
     try {
-      const cfg = q.queueConfig(this.opts.queue ?? {}, process.env)
-      if (!cfg.enabled) {
-        this.sayOnce(`dvitest: admission bypassed (${cfg.offReason}) — running unqueued`)
-        return
-      }
-      const files = specs.length
-      const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch: this.host.config.watch === true }
-      const fields: Fields = {}
-      const { annotate, policy } = this.opts
-      if (annotate !== undefined) {
-        try {
-          Object.assign(fields, plainFields(await bounded(() => annotate(specs, ctx), this.deps.seamMs)))
-        } catch (e) {
-          fields.annotateError = errorKind(e)
-        }
-      }
-      fields.specs = files
-      // the policy runs before the inherited check: a marker set by hand must not skip a refusal
-      if (policy !== undefined) {
-        let d: Decision | undefined
-        try {
-          d = await bounded(() => policy(specs, ctx), this.deps.seamMs)
-        } catch (e) {
-          fields.policyError = errorKind(e)
-          if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
-        }
-        if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') throw new Refusal(d.refuse)
-      }
-      if (cfg.inherited) {
-        // an ancestor holds a slot for this run: take none, but be counted
-        q.recordInherited(cfg.dir, cfg.budget, 'vitest', fields)
-        return
-      }
-      const late = (first && this.deps.globalSetupRan()) || this.deps.tracker.started > this.startedBase
-      if (late) {
-        fields.late = true
-        this.deps.out(
-          'dvitest: admitted late — a globalSetup or a test worker started before the queue admitted this run. The run goes on; please report it with your vitest version.',
-        )
-      }
-      const a = await q.admit({
-        dir: cfg.dir,
-        budget: cfg.budget,
-        heartbeatMs: cfg.heartbeatMs,
-        maxWaitMs: cfg.maxWaitMs,
-        pollMs: cfg.pollMs,
-        small: ctx.small,
-        fields,
-        label: `vitest ${process.argv.slice(2).join(' ')}`.trim(),
-        onLine: (l) => this.deps.out(l),
-      })
-      if (a.bypassed || a.aborted) return
-      this.held = a
-      // the workers, and any run they start, see that a slot is held for them
-      process.env[HELD_ENV] = '1'
-      this.markerSet = true
-      if (a.slot === 'fast') this.cap(specs, files)
+      await this.admitOnce(q, cfg, specs, ctx, fields, first)
     } catch (e) {
-      if (e instanceof Refusal) throw e
-      this.sayOnce(`dvitest: queue unavailable (${e instanceof Error ? e.message : String(e)}) — running unqueued`)
+      this.unavailable(e)
     }
   }
 
+  /** Hold the process's one slot for this run: share the held one, join the wait in flight, or
+   *  start the wait. Returns when a slot is held, or when no slot will be (bypassed, closed). */
+  private async admitOnce(q: QueueModule, cfg: QueueConfig, specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields, first: boolean): Promise<void> {
+    let waited = false
+    for (;;) {
+      if (this.closed) return
+      if (this.held !== null) {
+        if (this.held.slot === 'fast') this.cap(specs)
+        return
+      }
+      let w = this.pending
+      if (w === null) {
+        // a wait this run was in has ended with no slot (bypassed, the queue failed): go on
+        if (waited) return
+        w = this.startWait(null, q, cfg, ctx, fields, first)
+      } else if (w.small && !ctx.small) {
+        // a run that is not small never takes the fast lane: the wait becomes a wait for a
+        // normal slot, and the runs already in it wait on with it
+        w.ctl.abort()
+        w = this.startWait(w, q, cfg, ctx, fields, first)
+      }
+      await w.done
+      waited = true
+    }
+  }
+
+  /** Start THE wait, after `prior` (a wait it replaces) has settled. */
+  private startWait(prior: Wait | null, q: QueueModule, cfg: QueueConfig, ctx: SeamContext, fields: Fields, first: boolean): Wait {
+    const ctl = new AbortController()
+    const w: Wait = { ctl, small: ctx.small, done: Promise.resolve() }
+    const after = prior === null ? Promise.resolve() : prior.done
+    w.done = after
+      .then(() => (ctl.signal.aborted || this.closed ? undefined : this.wait(q, cfg, ctx, fields, first, ctl.signal)))
+      .finally(() => {
+        if (this.pending === w) this.pending = null
+      })
+    this.pending = w
+    return w
+  }
+
+  private async wait(q: QueueModule, cfg: QueueConfig, ctx: SeamContext, fields: Fields, first: boolean, signal: AbortSignal): Promise<void> {
+    const late = (first && this.deps.globalSetupRan()) || this.deps.tracker.started > this.startedBase
+    if (late) {
+      fields.late = true
+      this.deps.out(
+        'dvitest: admitted late — a globalSetup or a test worker started before the queue admitted this run. The run goes on; please report it with your vitest version.',
+      )
+    }
+    const a = await q.admit({
+      dir: cfg.dir,
+      budget: cfg.budget,
+      heartbeatMs: cfg.heartbeatMs,
+      maxWaitMs: cfg.maxWaitMs,
+      pollMs: cfg.pollMs,
+      small: ctx.small,
+      fields,
+      label: `vitest ${process.argv.slice(2).join(' ')}`.trim(),
+      onLine: (l) => this.deps.out(l),
+      signal,
+    })
+    if (a.bypassed || a.aborted) return
+    // won after it was replaced or closed: give it back at once, and set nothing
+    if (signal.aborted || this.closed) {
+      a.release()
+      return
+    }
+    this.held = a
+    // the workers, and any run they start, see that a slot is held for them
+    process.env[HELD_ENV] = '1'
+    ;(globalThis as unknown as Globals)[MARKER_OWNER] = this
+    this.markerSet = true
+  }
+
   /** A fast-lane run gets at most FAST_WORKERS workers (and no more than it has files). */
-  private cap(specs: readonly TestSpecification[], files: number): void {
-    const n = Math.max(1, Math.min(files, FAST_WORKERS))
+  private cap(specs: readonly TestSpecification[]): void {
+    const n = Math.max(1, Math.min(specs.length, FAST_WORKERS))
     for (const project of new Set(specs.map((s) => s.project))) {
       const config = project.config as { maxWorkers: number }
       if (typeof config.maxWorkers === 'number' && config.maxWorkers > n) {
@@ -285,6 +400,10 @@ export class QueueRun {
 
   async onTestRunEnd(): Promise<void> {
     if (this.host.config.watch !== true) return
+    this.active = Math.max(0, this.active - 1)
+    // a run that started while this one ran (or waited) shares the slot: it goes back at the end
+    // of the last one
+    if (this.active > 0) return
     if (this.held === null) {
       // a run that held no slot (bypassed, inherited, queue unavailable): its workers are not
       // workers of the next run
@@ -294,10 +413,14 @@ export class QueueRun {
     // the pool starts the stops of this run's workers but does not await them; wait for them
     await new Promise((r) => setImmediate(r))
     await Promise.allSettled(this.deps.tracker.stops)
+    if (this.active > 0) return
     this.release()
   }
 
+  /** The end of this start: the wait in flight is aborted, and the slot given back. */
   close(): void {
+    this.closed = true
+    this.pending?.ctl.abort()
     this.release()
   }
 
@@ -307,7 +430,12 @@ export class QueueRun {
     this.held = null
     for (const c of this.capped.splice(0)) c.config.maxWorkers = c.was
     if (this.markerSet) {
-      delete process.env[HELD_ENV]
+      // never a marker a newer run set
+      const g = globalThis as unknown as Globals
+      if (g[MARKER_OWNER] === this) {
+        delete process.env[HELD_ENV]
+        g[MARKER_OWNER] = undefined
+      }
       this.markerSet = false
     }
     this.startedBase = this.deps.tracker.started

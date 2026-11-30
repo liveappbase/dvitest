@@ -8,9 +8,15 @@
 //
 // A KILLED run (SIGKILL, a crash) gives nothing back by hand (the kernel frees its lock), so it
 // writes NO hold row. A reader sees an admission with no hold row: its hold time is UNKNOWN, not
-// zero. A bypass and an inherited run held no slot and write no hold row either.
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+// zero. A bypass, an inherited run and a refused run held no slot and write no hold row either.
+//
+// ONE ROW BUILDER. Every admission row (an admission, a bypass, an inherited run, a refusal) is
+// built by recordAdmit below, so the readers of the journal see one shape. A refusal is a row
+// with `refused: true` and the policy's message in `refusal`: a refused run did not run.
+// (This module loads no native code, so a run whose queue cannot load can still journal.)
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { loadavg } from 'node:os'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import type { SlotKind } from './lock.js'
 
 /** Extra journal fields a caller adds (dvitest's `annotate`): plain values only. */
@@ -34,6 +40,10 @@ export interface AdmitRecord {
   specs?: number
   /** Present only when the admission came after a globalSetup or a worker had already started. */
   late?: true
+  /** Present only on a run its policy refused: the run did not run, and held no slot. */
+  refused?: true
+  /** The policy's message, on a refused run. */
+  refusal?: string
   [extra: string]: unknown
 }
 
@@ -70,13 +80,108 @@ function append(file: string, dir: string, r: AdmitRecord | HoldRecord): void {
   }
 }
 
-export function recordAdmit(dir: string, r: AdmitRecord): void {
+/** Which tree this run came from, as a folder NAME, never a path: the nearest folder with a
+ *  `.git`, else the working directory's own name. */
+export function treeName(cwd: string): string {
+  let d = cwd
+  for (let up = 0; up < 40; up++) {
+    if (existsSync(join(d, '.git'))) return basename(d)
+    const parent = dirname(d)
+    if (parent === d) break
+    d = parent
+  }
+  return basename(cwd)
+}
+
+/** The journal's own fields. A caller's extra field of the same name is dropped, never written
+ *  over one of these: the readers of the journal key on them. */
+const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS', 'refused', 'refusal'])
+
+/** A caller's extra fields, without the journal's own. */
+export function extraFields(fields: Fields | undefined): Fields {
+  if (fields === undefined) return {}
+  return Object.fromEntries(Object.entries(fields).filter(([k]) => !RESERVED.has(k)))
+}
+
+/** What one admission row says; recordAdmit adds the time, the tree and the pid. */
+export interface AdmitParts {
+  budget: number
+  kind: string
+  bypassed: boolean
+  /** When the row is written (epoch ms). Default: now. */
+  at?: number
+  /** How long the run waited. Default: 0. */
+  waitedMs?: number
+  /** The 1-minute load. Default: read now (NaN when it cannot be read). */
+  load1?: number
+  slot?: SlotKind
+  forced?: 'wait'
+  /** The policy's message: the run was REFUSED, did not run and held no slot. */
+  refused?: string
+  /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
+  fields?: Fields
+}
+
+/**
+ * THE one admission row builder: every row of admits.jsonl is written here. Returns the row's
+ * `ts` and time, so a hold row can join on it. Never throws.
+ */
+export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: number } {
+  const at = p.at ?? Date.now()
+  const ts = new Date(at).toISOString()
+  let load1 = p.load1
+  if (load1 === undefined) {
+    try {
+      load1 = loadavg()[0] ?? Number.NaN
+    } catch {
+      load1 = Number.NaN
+    }
+  }
+  let tree = ''
+  try {
+    tree = treeName(process.cwd())
+  } catch {
+    /* a working directory that is gone: no tree name */
+  }
+  const r: AdmitRecord = {
+    ts,
+    waitedS: Math.round((p.waitedMs ?? 0) / 1000),
+    budget: p.budget,
+    load1,
+    kind: p.kind,
+    bypassed: p.bypassed,
+    tree,
+    pid: process.pid,
+    ...(p.slot === undefined ? {} : { slot: p.slot }),
+    ...(p.forced === undefined ? {} : { forced: p.forced }),
+    ...(p.refused === undefined ? {} : { refused: true as const, refusal: p.refused }),
+    ...extraFields(p.fields),
+  }
   append(admitsFile(dir), dir, r)
+  return { ts, at }
 }
 
 /** Called by a release, AFTER the slot is given back. Never throws. */
 export function recordHold(dir: string, r: HoldRecord): void {
   append(holdsFile(dir), dir, r)
+}
+
+/**
+ * Journal a run that took no slot because an ancestor holds one (DVITEST_QUEUE_HELD or
+ * DVITEST_CHILD). It prints nothing, but it is COUNTED: otherwise the marker, set by hand, would
+ * be a silent way out of the queue. Not a bypass: a bypass is the queue failing, and this is the
+ * queue working.
+ */
+export function recordInherited(dir: string, budget: number, kind: string, fields: Fields = {}): void {
+  recordAdmit(dir, { budget, kind: `${kind}:inherited`, bypassed: false, fields })
+}
+
+/**
+ * Journal a run its policy refused: ONE row, `refused: true` with the message, and no hold row
+ * (it held no slot). `inherited` keeps the kind of a nested run.
+ */
+export function recordRefused(dir: string, budget: number, kind: string, message: string, fields: Fields = {}, inherited = false): void {
+  recordAdmit(dir, { budget, kind: inherited ? `${kind}:inherited` : kind, bypassed: false, refused: message, fields })
 }
 
 function readRows<T extends { ts: string }>(file: string, sinceMs: number): T[] {
@@ -127,23 +232,26 @@ const pct = (xs: number[], p: number): number => {
 /**
  * The last 24 hours of waits, for `dvitest status`.
  *
- * A BYPASS and an INHERITED run are not admissions: each has `waitedS: 0` by construction, and
+ * A BYPASS, an INHERITED run and a REFUSED run are not admissions: each has `waitedS: 0` by construction, and
  * counting them would show healthy zero waits for runs that never entered the queue. They are
  * counted on lines of their own, because a queue quietly decaying to nothing is the failure this
  * journal exists to show.
  */
 export function statsReport(dir: string, nowMs: number = Date.now()): string {
   const all = readAdmits(dir, nowMs - 24 * 3600_000)
-  const bypassed = all.filter((r) => r.bypassed)
-  const inherited = all.filter((r) => !r.bypassed && String(r.kind).includes('inherited'))
-  const rows = all.filter((r) => !r.bypassed && !String(r.kind).includes('inherited'))
+  const refused = all.filter((r) => r.refused === true)
+  const ran = all.filter((r) => r.refused !== true)
+  const bypassed = ran.filter((r) => r.bypassed)
+  const inherited = ran.filter((r) => !r.bypassed && String(r.kind).includes('inherited'))
+  const rows = ran.filter((r) => !r.bypassed && !String(r.kind).includes('inherited'))
   const bypassLine = `bypassed: ${bypassed.length}${bypassed.length > 0 ? '  (the queue could not be used; these took no slot)' : ''}`
   const inheritedLine = inherited.length > 0 ? `inherited: ${inherited.length}  (an ancestor held the slot; these took none of their own)` : null
+  const refusedLine = refused.length > 0 ? `refused:  ${refused.length}  (a policy refused these; they did not run)` : null
   if (rows.length === 0) {
     const unreadable = admitsUnreadable(dir)
     if (unreadable !== null) return `last 24h: the admission journal cannot be read (${unreadable}); this is NOT "no admissions"`
     if (all.length === 0) return 'last 24h: no admissions recorded yet'
-    return ['last 24h: no run took a slot of its own', ...(inheritedLine === null ? [] : [inheritedLine]), bypassLine].join('\n')
+    return ['last 24h: no run took a slot of its own', ...(inheritedLine === null ? [] : [inheritedLine]), ...(refusedLine === null ? [] : [refusedLine]), bypassLine].join('\n')
   }
   const waits = rows.map((r) => r.waitedS)
   const waited = rows.filter((r) => r.waitedS > 0).length
@@ -161,6 +269,7 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
     ...(kinds === '' ? [] : [`slots:    ${kinds}`]),
     ...(forced > 0 ? [`forced:   ${forced}  (waited past the bound and took the overflow slot: something held a slot too long)`] : []),
     ...(inheritedLine === null ? [] : [inheritedLine]),
+    ...(refusedLine === null ? [] : [refusedLine]),
     bypassLine,
   ].join('\n')
 }

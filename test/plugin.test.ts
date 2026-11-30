@@ -4,8 +4,10 @@
 // reporters on the command line do not drop it (P3-1); the public seam annotate/policy works and
 // never fails a run; an ancestor's slot (DVITEST_QUEUE_HELD) is honoured and handed to the
 // workers, and the policy still runs for such a run (a refusal is not bypassed by setting the
-// marker by hand, review P3-2c); the plugin picks the worker from the config's pool; and the forms that run no queue
-// (the recursion marker, `pool: dvitest()`) admit nothing. `dvitest run` admits once.
+// marker by hand, review P3-2c); a refused run is journaled once, marked refused; DVITEST_CHILD=1
+// and a relative DVITEST_QUEUE_DIR do not get a run past a refusal (review round 2, P2-1 and P2-2);
+// the plugin picks the worker from the config's pool; the pass-through form `pool: dvitest()`
+// admits nothing. `dvitest run` admits once.
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -100,13 +102,17 @@ describe('the public seam: annotate and policy', () => {
     expect(r.code).not.toBe(0)
     expect(r.output).toContain('a big run goes to CI')
     expect(r.intervals).toHaveLength(0)
-    expect(r.admits).toHaveLength(0)
+    // ONE row, marked refused, with the annotate fields and the spec count; no hold row
+    expect(r.admits).toEqual([expect.objectContaining({ refused: true, refusal: 'a big run goes to CI', kind: 'vitest', origin: 'fixture', specs: 14 })])
+    expect(r.admits[0].slot).toBeUndefined()
+    expect(r.holds).toHaveLength(0)
   })
 
   it('CONTROL: the same policy admits a small run', async () => {
     const r = await runFixture(freshQueueFixture({ opts, seam: true }), { args: ['two/'], env: { DVT_POLICY: 'refuse-big' } })
     expect(r.code).toBe(0)
     expect(r.admits[0]).toMatchObject({ slot: 'normal' })
+    expect(r.admits[0].refused).toBeUndefined()
   })
 
   it('a policy that throws: the run is admitted, and the row names the error kind', async () => {
@@ -142,12 +148,13 @@ describe('an ancestor holds the slot (DVITEST_QUEUE_HELD)', () => {
     expect(r.holds).toHaveLength(0)
   })
 
-  it('with the marker set the policy still runs: a big run is refused', async () => {
+  it('with the marker set the policy still runs: a big run is refused, and journaled as refused', async () => {
     const r = await runFixture(freshQueueFixture({ opts, seam: true }), { env: { DVITEST_QUEUE_HELD: '1', DVT_POLICY: 'refuse-big' } })
     expect(r.code).not.toBe(0)
     expect(r.output).toContain('a big run goes to CI')
     expect(r.intervals).toHaveLength(0)
-    expect(r.admits).toHaveLength(0)
+    expect(r.admits).toEqual([expect.objectContaining({ refused: true, kind: 'vitest:inherited', specs: 14 })])
+    expect(r.holds).toHaveLength(0)
   })
 
   it('CONTROL: with the marker set the same policy lets a small run in, journaled as inherited', async () => {
@@ -186,14 +193,52 @@ describe('the pool the plugin sets', () => {
   })
 })
 
-describe('the forms without a queue', () => {
-  it('under DVITEST_CHILD=1 the plugin form runs the built-in pool and admits nothing', async () => {
-    const r = await runFixture(freshQueueFixture({ opts }), { args: ['two/'], env: { DVITEST_CHILD: '1' } })
+describe('a hand-set env does not get past a refusal (review round 2, P2-2)', () => {
+  it('under DVITEST_CHILD=1 the plugin form runs the built-in pool, takes no slot, and is journaled as inherited', async () => {
+    const dir = freshQueueFixture({ opts })
+    const q = join(dir, 'queue')
+    const run = startFixture(dir, { args: ['two/'], env: { DVITEST_CHILD: '1', DVT_SLEEP: '1500' } })
+    await waitFor(() => filesStarted(dir) > 0, 20_000, 'the run to start its files')
+    expect(probe(slotFile(q, 'slot-0'))).not.toBe('held')
+    expect(probe(slotFile(q, 'fast-0'))).not.toBe('held')
+    const r = await run.done
     expect(r.code).toBe(0)
     expect(r.intervals).toHaveLength(2)
     expect(r.poolCalls).toBe(0)
-    expect(r.admits).toHaveLength(0)
+    expect(r.admits).toEqual([expect.objectContaining({ kind: 'vitest:inherited', bypassed: false, specs: 2 })])
+    expect(r.holds).toHaveLength(0)
   })
+
+  it('under DVITEST_CHILD=1 a refusing policy still stops the run, and the refusal is journaled', async () => {
+    const r = await runFixture(freshQueueFixture({ opts, seam: true }), { env: { DVITEST_CHILD: '1', DVT_POLICY: 'refuse-big' } })
+    expect(r.code).not.toBe(0)
+    expect(r.output).toContain('a big run goes to CI')
+    expect(r.intervals).toHaveLength(0)
+    expect(r.admits).toEqual([expect.objectContaining({ refused: true, specs: 14 })])
+  })
+
+  it('CONTROL: under DVITEST_CHILD=1 the same policy lets a small run in', async () => {
+    const r = await runFixture(freshQueueFixture({ opts, seam: true }), { args: ['two/'], env: { DVITEST_CHILD: '1', DVT_POLICY: 'refuse-big' } })
+    expect(r.code).toBe(0)
+    expect(r.intervals).toHaveLength(2)
+  })
+
+  it('with DVITEST_QUEUE_DIR relative a refusing policy still stops the run', async () => {
+    const r = await runFixture(freshQueueFixture({ opts, seam: true }), { env: { DVITEST_QUEUE_DIR: 'rel/q', DVT_POLICY: 'refuse-big' } })
+    expect(r.code).not.toBe(0)
+    expect(r.output).toContain('a big run goes to CI')
+    expect(r.intervals).toHaveLength(0)
+  })
+
+  it('CONTROL: with DVITEST_QUEUE_DIR relative the same policy lets a small run in, unqueued', async () => {
+    const r = await runFixture(freshQueueFixture({ opts, seam: true }), { args: ['two/'], env: { DVITEST_QUEUE_DIR: 'rel/q', DVT_POLICY: 'refuse-big' } })
+    expect(r.code).toBe(0)
+    expect(r.intervals).toHaveLength(2)
+    expect(r.output).toContain('running unqueued')
+  })
+})
+
+describe('the forms without a queue', () => {
 
   it('pool: dvitest() is the pass-through pool: it admits nothing', async () => {
     const r = await runFixture(freshQueueFixture({ form: 'pool', opts }), { args: ['two/'] })

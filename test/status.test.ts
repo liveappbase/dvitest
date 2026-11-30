@@ -1,7 +1,7 @@
 // Pins `dvitest status` (cell 9) on a queue dir with known contents: the held slots with their
 // kind (normal, overflow, fast), each holder's pid and label; the runs waiting; and the last 24 h
-// of waits from the journal. A live holder's pid is shown as alive and NOT checked for reuse (a
-// pid can be reused by another process; status does not tell them apart); a holder whose pid is
+// of waits from the journal; a refused run is counted on its own line, never as an admission.
+// A live holder's pid is shown as alive and NOT checked for reuse (a pid can be reused by another process; status does not tell them apart); a holder whose pid is
 // gone says so. CONTROL: an empty queue dir says that nothing is held, nobody waits
 // and nothing was admitted.
 import { spawnSync } from 'node:child_process'
@@ -24,8 +24,8 @@ function status(dir: string): { code: number | null; out: string } {
 }
 
 const row = (agoMs: number, waitedS: number) => ({
-  ts: new Date(Date.now() - agoMs).toISOString(),
-  waitedS,
+  at: Date.now() - agoMs,
+  waitedMs: waitedS * 1000,
   budget: 1,
   load1: 1,
   kind: 'vitest',
@@ -61,6 +61,22 @@ describe('cell 9: dvitest status', () => {
     expect(s.out).toContain('last 24h: 3 admissions, 2 of them waited')
     expect(s.out).toMatch(/p50 10s/)
     expect(s.out).not.toContain('999')
+  })
+
+  it('a refused run is counted on a line of its own, never as an admission', () => {
+    const dir = queueDir()
+    recordAdmit(dir, row(60_000, 5))
+    recordAdmit(dir, row(120_000, 0))
+    recordAdmit(dir, { budget: 1, kind: 'vitest', bypassed: false, refused: 'a big run goes to CI' })
+    const s = status(dir)
+    expect(s.out).toContain('last 24h: 2 admissions, 1 of them waited')
+    expect(s.out).toMatch(/refused:\s+1\s/)
+  })
+
+  it('CONTROL: with no refusal there is no refused line', () => {
+    const dir = queueDir()
+    recordAdmit(dir, row(60_000, 5))
+    expect(status(dir).out).not.toMatch(/refused/)
   })
 
   it('a live holder pid is shown as alive, not checked for reuse', async () => {

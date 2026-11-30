@@ -2,6 +2,7 @@ import { ForksPoolWorker, ThreadsPoolWorker } from 'vitest/node'
 import type { PoolOptions, PoolRunnerInitializer, PoolWorker } from 'vitest/node'
 import { fileURLToPath } from 'node:url'
 import { queuePlugin, tracker, type QueuePluginOptions } from './plugin.js'
+import { CHILD_ENV } from './queue/config.js'
 export type { QueuePluginOptions, QueueSeam, Decision, SeamContext } from './plugin.js'
 export type { QueueOptions } from './queue/config.js'
 
@@ -24,11 +25,14 @@ export interface DvitestPlugin extends PoolRunnerInitializer {
 export const POOL_NAME = 'dvitest'
 
 /**
- * The recursion marker. A vitest process started BY dvitest sets `DVITEST_CHILD=1`, and in
- * such a process `dvitest()` returns the plain built-in pool name, so dvitest never loads
- * itself again.
+ * The recursion marker. A vitest process started BY dvitest sets `DVITEST_CHILD=1`. In such a
+ * process `dvitest()` returns a pool NAMED as the built-in worker (`forks` or `threads`): vitest
+ * runs its own worker for a built-in name, so dvitest's pool never loads itself again. As a
+ * plugin it changes no pool and adds the queue in its nested form: the run takes no slot of its
+ * own and is journaled as inherited, and a policy still runs for it, so the marker set by hand
+ * does not get a run past a refusal.
  */
-export const CHILD_ENV = 'DVITEST_CHILD'
+export { CHILD_ENV }
 
 const WORKERS: Record<DvitestWorker, new (options: PoolOptions) => PoolWorker> = {
   forks: ForksPoolWorker,
@@ -89,9 +93,18 @@ export function dvitest(opts: DvitestOptions = {}): DvitestPlugin | DvitestWorke
   if (worker !== 'forks' && worker !== 'threads') {
     throw new Error(`dvitest: unknown worker "${worker}". Use "forks" or "threads".`)
   }
-  // Under the marker, a plain pool name. In `plugins: [...]` vite skips it as a plugin with no
-  // hooks, so the run uses vitest's own pool and no queue.
-  if (process.env[CHILD_ENV] === '1') return worker
+  // Under the marker: a pool named as the built-in worker (vitest runs its own worker for that
+  // name, so the pool form is the plain pool), and, as a plugin, the queue alone (nested: it
+  // takes no slot, and the policy runs).
+  if (process.env[CHILD_ENV] === '1') {
+    const kind = worker as DvitestWorker
+    return {
+      name: kind,
+      config() {},
+      configureVitest: queuePlugin(opts).configureVitest,
+      createPoolWorker: (options: PoolOptions): PoolWorker => new WORKERS[kind](options),
+    }
+  }
 
   /** The worker of each project, by project name, as the plugin's config hook found it. */
   const byProject = new Map<string, DvitestWorker>()

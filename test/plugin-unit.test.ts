@@ -154,7 +154,7 @@ describe('P3-2: the seam is bounded', () => {
       seam: { policy: async () => { await new Promise((r) => setTimeout(r, 20)); return { refuse: 'not now' } } },
     })
     await expect(h.run.onTestRunStart(spec(2))).rejects.toThrow('not now')
-    expect(readAdmits(h.dir, 0)).toEqual([])
+    expect(readAdmits(h.dir, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'not now' })])
   })
 
   it('CONTROL: a fast policy that admits: no error kind, no line', async () => {

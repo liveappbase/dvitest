@@ -25,12 +25,10 @@
 // read sat at the head of the queue for ever. The trade: a waiter can be overtaken. The goal is
 // per-run latency, holds are minutes, and the journal records every wait, so starvation would
 // show as a fact.
-import { existsSync } from 'node:fs'
 import { loadavg } from 'node:os'
-import { basename, dirname, join } from 'node:path'
 import { DEFAULT_MAX_WAIT_MS } from './config.js'
 import { acquireSlot, FAST_SLOT, type Slot, type SlotKind } from './lock.js'
-import { recordAdmit, recordHold, type Fields } from './record.js'
+import { extraFields, recordAdmit, recordHold, treeName, type Fields } from './record.js'
 import { enterWaiting, type WaiterTicket } from './waiters.js'
 
 export interface AdmitOptions {
@@ -78,48 +76,6 @@ export interface Admission {
    * must never keep a slot that every waiter is behind. A second call writes no second row.
    */
   release: () => void
-}
-
-/** Which tree this run came from, as a folder NAME, never a path: the nearest folder with a
- *  `.git`, else the working directory's own name. */
-export function treeName(cwd: string): string {
-  let d = cwd
-  for (let up = 0; up < 40; up++) {
-    if (existsSync(join(d, '.git'))) return basename(d)
-    const parent = dirname(d)
-    if (parent === d) break
-    d = parent
-  }
-  return basename(cwd)
-}
-
-/**
- * Journal a run that took no slot because an ancestor holds one (DVITEST_QUEUE_HELD). It prints
- * nothing, but it is COUNTED: otherwise the marker, set by hand, would be a silent way out of
- * the queue.
- */
-export function recordInherited(dir: string, budget: number, kind: string, fields: Fields = {}): void {
-  recordAdmit(dir, {
-    ts: new Date().toISOString(),
-    waitedS: 0,
-    budget,
-    load1: loadavg()[0] ?? Number.NaN,
-    kind: `${kind}:inherited`,
-    // not a bypass: a bypass is the queue failing, and this is the queue working
-    bypassed: false,
-    tree: treeName(process.cwd()),
-    pid: process.pid,
-    ...extraFields(fields),
-  })
-}
-
-/** The journal's own fields. A caller's extra field of the same name is dropped, never written
- *  over one of these: the readers of the journal key on them. */
-const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS'])
-
-function extraFields(fields: Fields | undefined): Fields {
-  if (fields === undefined) return {}
-  return Object.fromEntries(Object.entries(fields).filter(([k]) => !RESERVED.has(k)))
 }
 
 const POLL_MS = 1000
@@ -194,22 +150,17 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   const journal = (bypassed: boolean, waitedMs: number, slot: SlotKind | null, forced?: 'wait'): { ts: string; at: number } | null => {
     const load1 = guarded(probeLoad, Number.NaN)
     if (cancelled()) return null
-    const at = now()
-    const ts = new Date(at).toISOString()
-    recordAdmit(opts.dir, {
-      ts,
-      waitedS: Math.round(waitedMs / 1000),
+    return recordAdmit(opts.dir, {
+      at: now(),
+      waitedMs,
       budget: opts.budget,
       load1,
       kind,
       bypassed,
-      tree,
-      pid: process.pid,
       ...(slot === null ? {} : { slot }),
       ...(forced === undefined ? {} : { forced }),
-      ...extra,
+      fields: opts.fields,
     })
-    return { ts, at }
   }
 
   // ONE LINE PER BYPASSED RUN; when a slot FILE is the cause it names the file and the fix.

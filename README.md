@@ -117,7 +117,13 @@ that it is the same process: a pid can be reused.
 
 The queue folder keeps two journals, one JSON line per row: `admits.jsonl` (when each run got
 its slot, how long it waited, which slot) and `holds.jsonl` (how long it held it). A run that
-was killed writes no `holds.jsonl` row.
+was killed writes no `holds.jsonl` row. A run that a policy refused writes one `admits.jsonl` row
+with `refused: true` and the message in `refusal`, and no `holds.jsonl` row.
+
+A vitest process holds at most one slot. In watch mode, a run that starts while another one
+still waits for a slot (a key, or a file saved during the wait) joins that wait, and the slot is
+given back when the last of them has ended. A config edit or `vitest.close()` during a wait
+stops the wait.
 
 ### A project's own rules
 
@@ -126,9 +132,9 @@ Two optional functions get the test files of each run before it is admitted:
 ```js
 plugins: [dvitest({
   // extra fields for both journal rows of the run
-  annotate: (specs, { files, small, watch }) => ({ team: 'web' }),
+  annotate: (specs, { files, small, watch, inherited }) => ({ team: 'web' }),
   // admit the run, or refuse it with a message: a refused run does not run
-  policy: (specs, { small }) => (small ? 'admit' : { refuse: 'run the whole suite in CI' }),
+  policy: (specs, { small, inherited }) => (small || inherited ? 'admit' : { refuse: 'run the whole suite in CI' }),
 })],
 ```
 
@@ -137,8 +143,11 @@ does not answer in time, the run is admitted and the journal row names the kind 
 (`annotateError` or `policyError`; `TimeoutError` when it did not answer). A policy that did not
 answer also prints one line.
 
-The policy runs for every run, also for a run whose ancestor holds a slot
-(`DVITEST_QUEUE_HELD=1`): setting that variable by hand does not get a run past a refusal.
+The policy runs for every run of the plugin, whatever the queue's state: also for a nested run
+(`DVITEST_QUEUE_HELD=1` or `DVITEST_CHILD=1`), when the queue folder is not usable, and when the
+queue cannot load. So no setting gets a run past a refusal. `inherited` is `true` for a nested
+run: it takes no slot of its own, and a policy that refuses big runs can let it in, so a test
+that starts vitest is not failed by its own project's policy.
 
 The queue itself is also exported, for a tool that wants to hold a slot around other work:
 `import { admit, queueConfig } from 'dvitest/queue'`.
@@ -166,9 +175,11 @@ The queue itself is also exported, for a tool that wants to hold a slot around o
 
 ## Recursion marker
 
-In a process with `DVITEST_CHILD=1`, `dvitest()` returns the plain built-in pool name (`'forks'`
-or `'threads'`), so a vitest process that dvitest starts never loads dvitest again. In
-`plugins: [...]` that name is ignored, so such a process runs vitest's own pool, with no queue.
+In a process with `DVITEST_CHILD=1`, `dvitest()` returns a pool named as the built-in worker
+(`'forks'` or `'threads'`). vitest runs its own worker for that name, so a vitest process that
+dvitest starts never loads dvitest's pool again. In `plugins: [...]` it changes no pool and adds
+the queue in its nested form: the run takes no slot of its own and is journaled as inherited,
+and a policy still runs for it.
 
 ## Licence
 
