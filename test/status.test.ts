@@ -1,13 +1,16 @@
 // Pins `dvitest status` (cell 9) on a queue dir with known contents: the held slots with their
 // kind (normal, overflow, fast), each holder's pid and label; the runs waiting; and the last 24 h
-// of waits from the journal. CONTROL: an empty queue dir says that nothing is held, nobody waits
+// of waits from the journal. A live holder's pid is shown as alive and NOT checked for reuse (a
+// pid can be reused by another process; status does not tell them apart); a holder whose pid is
+// gone says so. CONTROL: an empty queue dir says that nothing is held, nobody waits
 // and nothing was admitted.
 import { spawnSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { recordAdmit } from '../src/queue/index.js'
 import { cleanupFixtures, REPO } from './support/fixture.js'
-import { holder, killChildren, queueDir, waiter, waitFor } from './support/queue.js'
+import { holder, killChildren, queueDir, slotFile, waiter, waitFor } from './support/queue.js'
 
 afterEach(killChildren)
 afterAll(cleanupFixtures)
@@ -58,6 +61,24 @@ describe('cell 9: dvitest status', () => {
     expect(s.out).toContain('last 24h: 3 admissions, 2 of them waited')
     expect(s.out).toMatch(/p50 10s/)
     expect(s.out).not.toContain('999')
+  })
+
+  it('a live holder pid is shown as alive, not checked for reuse', async () => {
+    const dir = queueDir()
+    const h = await holder('dvitest', dir, { budget: 1, label: 'a big run' })
+    const line = status(dir).out.split('\n').find((l) => l.includes('slot-0')) ?? ''
+    expect(line).toContain(`pid ${h.pid} alive (not checked for reuse)`)
+  })
+
+  it('CONTROL: a holder stamp that names a pid that is gone says gone, not alive', async () => {
+    const dir = queueDir()
+    await holder('dvitest', dir, { budget: 1, label: 'a big run' })
+    const gone = spawnSync(process.execPath, ['-e', '']).pid!
+    // the lock decides busy and the file only labels it: rewrite the label, the lock stays
+    writeFileSync(slotFile(dir, 'slot-0'), JSON.stringify({ pid: gone, since: Date.now(), what: 'a big run' }))
+    const line = status(dir).out.split('\n').find((l) => l.includes('slot-0')) ?? ''
+    expect(line).toContain(`pid ${gone} (gone`)
+    expect(line).not.toContain('alive')
   })
 
   it('CONTROL: an empty queue dir', () => {

@@ -5,6 +5,13 @@
 //
 // It must never import dvitest code, and it must not be changed to make a cell pass. A change
 // here is a change to what "compatible" means.
+//
+// WHAT IT PROVES, AND WHAT IT DOES NOT. This file is a rewrite of that code's lock path, not its
+// source file, and it imports the fs-native-extensions that dvitest itself installs. So cell 5
+// proves that the two lock PROTOCOLS (the slot paths, the open flags, the lock call, the stamp)
+// exclude each other when both use one copy of the lock library. It cannot catch the other
+// project moving to another lock library, or to a version of this one that locks differently:
+// that split needs a cell run against the other project's own install.
 import { closeSync, constants, fstatSync, ftruncateSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import fsx from 'fs-native-extensions'

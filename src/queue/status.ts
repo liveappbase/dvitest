@@ -22,7 +22,8 @@ export function statusReport(dir: string, budget: number, nowMs: number = Date.n
         ? `could not be looked at: ${h.what}`
         : h.pid === 0
           ? `holder unknown: ${h.what}`
-          : `pid ${h.pid}${h.alive ? '' : ' (gone; a child it started may hold it)'} ${ago(nowMs, h.since)}: ${h.what}`
+          : // a live pid may have been reused by another process: status does not tell them apart
+            `pid ${h.pid}${h.alive ? ' alive (not checked for reuse)' : ' (gone; a child it started may hold it)'} ${ago(nowMs, h.since)}: ${h.what}`
       out.push(`  ${h.name}  ${h.kind}  ${who}`)
     }
   }
