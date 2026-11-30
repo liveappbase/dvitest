@@ -126,16 +126,16 @@ describe('the cap on every watch run, also after a config restart; one row per r
     expect(maxConcurrent(rerun), 'the rerun').toBeLessThanOrEqual(2)
     appendFileSync(join(dir, 'vitest.config.mjs'), '// edit\n')
     await waitFor(() => w.output().includes('Restarting due to config changes'), 30_000, 'the restart')
-    // a restart may run the files again: wait until the restarted watcher is idle (every run
-    // that started has its row, and nothing new for 1.5 s)
-    const idle = () => intervals(dir).length === 14 * watchRows(q).length
+    // a restart may run the files again: wait until the restarted watcher is idle (whole runs
+    // only, and no file ended for 1.5 s, twice)
+    const until = Date.now() + 60_000
     for (let stable = 0; stable < 2; ) {
-      await waitFor(idle, 60_000, 'idle after the restart')
+      if (Date.now() > until) throw new Error('timed out waiting for idle after the restart')
       const at = intervals(dir).length
       await sleep(1500)
-      stable = idle() && intervals(dir).length === at ? stable + 1 : 0
+      stable = at % 14 === 0 && intervals(dir).length === at ? stable + 1 : 0
     }
-    const runs = watchRows(q).length
+    const runs = intervals(dir).length / 14
     appendFileSync(join(dir, 'work.mjs'), '// edit\n')
     const after = await runOf('the rerun after the restart')
     expect(after).toHaveLength(14)

@@ -159,7 +159,8 @@ describe('watch mode: no slot; the cap, the policy and one row per run', () => {
     await h.run.onTestRunEnd()
     const took = readAdmits(h.dir, 0).map((r) => r.durationS as number)
     expect(took[0]).toBeGreaterThanOrEqual(0.6)
-    expect(took[1]).toBeLessThan(0.5)
+    // it ran for 0.1 s after the first one's end; timed from its own start it would be 0.4 s
+    expect(took[1], 'the second run, from the first one\'s end').toBeLessThan(0.3)
   })
 
   it('the cap: every start sets min(files, 2) workers on its projects, whatever an earlier start set', async () => {
