@@ -3,7 +3,8 @@
 // projects (cell 11); a sharded and a --changed run get their real spec count (cell 13); other
 // reporters on the command line do not drop it (P3-1); the public seam annotate/policy works and
 // never fails a run; an ancestor's slot (DVITEST_QUEUE_HELD) is honoured and handed to the
-// workers; the plugin picks the worker from the config's pool; and the forms that run no queue
+// workers, and the policy still runs for such a run (a refusal is not bypassed by setting the
+// marker by hand, review P3-2c); the plugin picks the worker from the config's pool; and the forms that run no queue
 // (the recursion marker, `pool: dvitest()`) admit nothing. `dvitest run` admits once.
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync } from 'node:fs'
@@ -139,6 +140,20 @@ describe('an ancestor holds the slot (DVITEST_QUEUE_HELD)', () => {
     expect(r.code).toBe(0)
     expect(r.admits).toEqual([expect.objectContaining({ kind: 'vitest:inherited', bypassed: false })])
     expect(r.holds).toHaveLength(0)
+  })
+
+  it('with the marker set the policy still runs: a big run is refused', async () => {
+    const r = await runFixture(freshQueueFixture({ opts, seam: true }), { env: { DVITEST_QUEUE_HELD: '1', DVT_POLICY: 'refuse-big' } })
+    expect(r.code).not.toBe(0)
+    expect(r.output).toContain('a big run goes to CI')
+    expect(r.intervals).toHaveLength(0)
+    expect(r.admits).toHaveLength(0)
+  })
+
+  it('CONTROL: with the marker set the same policy lets a small run in, journaled as inherited', async () => {
+    const r = await runFixture(freshQueueFixture({ opts, seam: true }), { args: ['two/'], env: { DVITEST_QUEUE_HELD: '1', DVT_POLICY: 'refuse-big' } })
+    expect(r.code).toBe(0)
+    expect(r.admits).toEqual([expect.objectContaining({ kind: 'vitest:inherited', origin: 'fixture' })])
   })
 
   it('CONTROL: without the marker the same run holds slot-0', async () => {

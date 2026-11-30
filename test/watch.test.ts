@@ -1,7 +1,12 @@
 // Pins watch mode (cells 5b and 12): an idle watcher holds NO slot, so another run is admitted
 // while it idles; a rerun admits again (and waits for a slot like any run); during its rerun it
-// holds one. With isolate: false, where vitest may keep a shared worker alive between reruns, the
-// slot is still free within 2 s of the run's end.
+// holds one. With isolate: false the slot is still free within 2 s of the run's end (cell 12).
+// Cell 12 does NOT exercise a shared runner that stays alive between reruns: vitest 5.1 stops its
+// runners at the end of a task when nothing else is queued, so with isolate: false no runner
+// outlives the run here either. If a later vitest keeps one alive, the watch release (which waits
+// for this run's worker stops) is not measured against it by this file. After a config-file edit, vitest restarts in
+// the same process with the same Vitest object; the queue is added again, so the next rerun
+// still admits and holds a slot (review P2-1).
 import { appendFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
@@ -57,6 +62,32 @@ describe('cell 5b: watch mode', () => {
   }, 120_000)
 })
 
+describe('P2-1: watch mode after a config-file edit', () => {
+  it('the restarted watcher still admits: a new row for the rerun, and slot-0 held during it', async () => {
+    const dir = freshQueueFixture({ opts: { queue: { budget: 1, pollMs: 50 } } })
+    const q = join(dir, 'queue')
+    const w = watch(dir, { DVT_SLEEP: '1500' })
+    await waitFor(() => readHolds(q, 0).length === 1, 30_000, 'the first run to end')
+    appendFileSync(join(dir, 'vitest.config.mjs'), '// edit\n')
+    await waitFor(() => w.output().includes('Restarting due to config changes'), 30_000, 'the restart')
+    // a restart may rerun the files; wait until the restarted watcher is idle
+    await waitFor(() => readHolds(q, 0).length === readAdmits(q, 0).length && probe(slotFile(q, 'slot-0')) === 'free', 30_000, 'idle after the restart')
+    await new Promise((r) => setTimeout(r, 1000))
+    const rows = readAdmits(q, 0).length
+    const before = filesStarted(dir)
+    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
+    await waitFor(() => filesStarted(dir) > before, 30_000, 'the rerun to start')
+    expect(probe(slotFile(q, 'slot-0')), 'during the rerun after the restart').toBe('held')
+    await waitFor(() => readAdmits(q, 0).length > rows, 30_000, 'a new admission row')
+    const row = readAdmits(q, 0)[rows]!
+    expect(row).toMatchObject({ slot: 'normal', specs: 1 })
+    expect(row.late, 'not late: the restart is a new start').toBeUndefined()
+    expect(w.output()).not.toContain('admitted late')
+  }, 120_000)
+})
+
+// What this cell does NOT measure: a shared runner that stays alive between reruns. vitest 5.1
+// stops its runners at task end when nothing is queued, so none stays alive here to wait for.
 describe('cell 12: watch mode with isolate: false', () => {
   it('the slot is free within 2 s of the run end', async () => {
     const dir = freshQueueFixture({ opts: { queue: { budget: 1, pollMs: 50 } }, test: { isolate: false, maxWorkers: 1 } })

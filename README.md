@@ -84,6 +84,12 @@ number of runs use the machine at full speed and makes the next run wait.
   says so once.
 - A test run started by an admitted run (for example, a test that runs vitest) takes no slot of
   its own: `DVITEST_QUEUE_HELD=1` tells it that an ancestor holds one.
+- Watch mode after a config-file edit: vitest restarts, and the queue is added again, so each
+  rerun still waits for a slot.
+- A project with its own config file is admitted with the run, but the plugin's pool does not
+  reach it: in watch mode the release does not wait for its workers, and the fast lane's
+  2-worker cap is not tested on it. Not yet run with the queue: the threads worker in watch mode,
+  browser mode, typecheck mode and `vitest related`.
 
 Settings, each as an option or an environment variable (the option wins):
 
@@ -106,6 +112,9 @@ See what the queue holds now, who waits, and the last 24 hours of waits:
 npx dvitest status
 ```
 
+A holder's pid is shown as `alive` when a process with that pid exists. Status does not check
+that it is the same process: a pid can be reused.
+
 The queue folder keeps two journals, one JSON line per row: `admits.jsonl` (when each run got
 its slot, how long it waited, which slot) and `holds.jsonl` (how long it held it). A run that
 was killed writes no `holds.jsonl` row.
@@ -123,7 +132,13 @@ plugins: [dvitest({
 })],
 ```
 
-If one of them throws, the run is admitted and the journal row names the kind of error.
+Either one may return a promise. The queue waits for each at most 5 s. If one of them throws or
+does not answer in time, the run is admitted and the journal row names the kind of error
+(`annotateError` or `policyError`; `TimeoutError` when it did not answer). A policy that did not
+answer also prints one line.
+
+The policy runs for every run, also for a run whose ancestor holds a slot
+(`DVITEST_QUEUE_HELD=1`): setting that variable by hand does not get a run past a refusal.
 
 The queue itself is also exported, for a tool that wants to hold a slot around other work:
 `import { admit, queueConfig } from 'dvitest/queue'`.

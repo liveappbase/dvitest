@@ -53,11 +53,25 @@ export interface SeamContext {
  * the run: the run is admitted, and the journal row names the kind of error.
  */
 export interface QueueSeam {
-  /** Extra fields for both journal rows of this run. A field of the queue's own is never replaced. */
-  annotate?: (specs: readonly TestSpecification[], ctx: SeamContext) => Fields | undefined
-  /** Admit the run, or refuse it: a refused run does not run, and prints the message. */
+  /**
+   * Extra fields for both journal rows of this run. A field of the queue's own is never replaced.
+   * It may return a promise; it is awaited for at most SEAM_MS.
+   */
+  annotate?: (specs: readonly TestSpecification[], ctx: SeamContext) => Fields | undefined | Promise<Fields | undefined>
+  /**
+   * Admit the run, or refuse it: a refused run does not run, and prints the message. It runs for
+   * every run, also one whose ancestor holds a slot (DVITEST_QUEUE_HELD=1), so setting that marker
+   * by hand does not get past a refusal. A policy that has not answered after SEAM_MS admits the run.
+   */
   policy?: (specs: readonly TestSpecification[], ctx: SeamContext) => Decision | Promise<Decision>
 }
+
+/**
+ * How long the queue waits for `annotate` or `policy`. Past it the run is admitted (the queue
+ * fails open) and the journal row names `TimeoutError`: a seam that never answers must not hang
+ * the run with no line.
+ */
+export const SEAM_MS = 5000
 
 export interface QueuePluginOptions extends QueueSeam {
   queue?: QueueOptions
@@ -82,6 +96,8 @@ export interface RunDeps {
   /** The queue code. Loaded on demand: it carries a native module, and a queue that cannot load
    *  must give a run with no queue, never no run. */
   loadQueue: () => Promise<QueueModule>
+  /** How long to wait for a seam function (SEAM_MS). */
+  seamMs: number
 }
 
 const TRACKER = Symbol.for('dvitest.workers')
@@ -113,6 +129,28 @@ class Refusal extends Error {
 
 const errorKind = (e: unknown): string => (e instanceof Error ? e.name : typeof e)
 
+class SeamTimeout extends Error {
+  constructor() {
+    super('the seam did not answer in time')
+    this.name = 'TimeoutError'
+  }
+}
+
+/** The seam's answer, or a SeamTimeout after `ms`. A sync throw rejects the same way. */
+async function bounded<T>(call: () => T | Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      Promise.resolve().then(call),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new SeamTimeout()), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** Only plain values from annotate: the journal is JSON lines. */
 function plainFields(v: unknown): Fields {
   if (v === null || typeof v !== 'object') return {}
@@ -129,8 +167,9 @@ export class QueueRun {
   private held: Admission | null = null
   private said = new Set<string>()
   private firstRun = true
-  /** The tracker's count at the last release: a worker started since is a worker of this run. */
-  private startedBase = 0
+  /** The tracker's count at the end of the last run (or at the start of this vitest start): a
+   *  worker started since is a worker of this run. */
+  private startedBase: number
   private capped: { config: { maxWorkers: number }; was: number }[] = []
   private markerSet = false
 
@@ -144,7 +183,11 @@ export class QueueRun {
       globalSetupRan: deps.globalSetupRan ?? globalSetupRan,
       out: deps.out ?? ((line) => process.stderr.write(`${line}\n`)),
       loadQueue: deps.loadQueue ?? (() => import('./queue/index.js')),
+      seamMs: deps.seamMs ?? SEAM_MS,
     }
+    // a restarted watcher (a config edit) makes a new QueueRun; workers of the earlier start
+    // are not workers of its first run
+    this.startedBase = this.deps.tracker.started
   }
 
   private sayOnce(line: string): void {
@@ -173,27 +216,30 @@ export class QueueRun {
       const files = specs.length
       const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch: this.host.config.watch === true }
       const fields: Fields = {}
-      if (this.opts.annotate !== undefined) {
+      const { annotate, policy } = this.opts
+      if (annotate !== undefined) {
         try {
-          Object.assign(fields, plainFields(this.opts.annotate(specs, ctx)))
+          Object.assign(fields, plainFields(await bounded(() => annotate(specs, ctx), this.deps.seamMs)))
         } catch (e) {
           fields.annotateError = errorKind(e)
         }
       }
       fields.specs = files
+      // the policy runs before the inherited check: a marker set by hand must not skip a refusal
+      if (policy !== undefined) {
+        let d: Decision | undefined
+        try {
+          d = await bounded(() => policy(specs, ctx), this.deps.seamMs)
+        } catch (e) {
+          fields.policyError = errorKind(e)
+          if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
+        }
+        if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') throw new Refusal(d.refuse)
+      }
       if (cfg.inherited) {
         // an ancestor holds a slot for this run: take none, but be counted
         q.recordInherited(cfg.dir, cfg.budget, 'vitest', fields)
         return
-      }
-      if (this.opts.policy !== undefined) {
-        let d: Decision | undefined
-        try {
-          d = await this.opts.policy(specs, ctx)
-        } catch (e) {
-          fields.policyError = errorKind(e)
-        }
-        if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') throw new Refusal(d.refuse)
       }
       const late = (first && this.deps.globalSetupRan()) || this.deps.tracker.started > this.startedBase
       if (late) {
@@ -238,7 +284,13 @@ export class QueueRun {
   }
 
   async onTestRunEnd(): Promise<void> {
-    if (this.host.config.watch !== true || this.held === null) return
+    if (this.host.config.watch !== true) return
+    if (this.held === null) {
+      // a run that held no slot (bypassed, inherited, queue unavailable): its workers are not
+      // workers of the next run
+      this.startedBase = this.deps.tracker.started
+      return
+    }
     // the pool starts the stops of this run's workers but does not await them; wait for them
     await new Promise((r) => setImmediate(r))
     await Promise.allSettled(this.deps.tracker.stops)
@@ -268,26 +320,46 @@ interface VitestLike extends RunHost {
   onClose: (fn: () => void) => void
 }
 
+/** What the plugin added to one vitest instance: the config of the start it hooked, and its run. */
+interface Hooked {
+  config: object
+  run: QueueRun
+}
+
 /**
  * The queue as a vite plugin. `configureVitest` runs once per project, so the queue is added once
- * per vitest instance: the first dvitest plugin to see it wins.
+ * per START of a vitest instance: the first dvitest plugin to see it wins.
+ *
+ * A START, not an instance: on a config-file edit, vitest restarts in the same process with the
+ * same Vitest object. Its close() runs the onClose hooks (the slot, if held, is given back), it
+ * then resolves a NEW config object, calls configureVitest again and builds its reporters from
+ * the new config. So the guard is keyed on `vitest.config`, and a new start gets a new QueueRun
+ * and a new reporter. The onClose and exit hooks are registered once per instance and close the
+ * CURRENT run; closing a run twice is harmless.
  */
 export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; configureVitest: (ctx: { vitest: any }) => void } {
   return {
     name: 'dvitest:queue',
     configureVitest({ vitest }: { vitest: VitestLike }) {
       const g = globalThis as unknown as Globals
-      g[HOOKED] ??= new WeakSet<object>()
-      const hooked = g[HOOKED] as WeakSet<object>
-      if (hooked.has(vitest)) return
-      hooked.add(vitest)
+      g[HOOKED] ??= new WeakMap<object, Hooked>()
+      const hooked = g[HOOKED] as WeakMap<object, Hooked>
+      const prior = hooked.get(vitest)
+      if (prior?.config === vitest.config) return
+      if (prior !== undefined) {
+        prior.run.close()
+        // the globalSetup of the earlier start ran; the new start runs its own after admission
+        ;(globalThis as unknown as Globals)[GLOBAL_SETUP_MARK] = false
+      }
       const run = new QueueRun(vitest, opts)
+      hooked.set(vitest, { config: vitest.config, run })
       vitest.config.reporters.push({
         onTestRunStart: (specs: readonly TestSpecification[]) => run.onTestRunStart(specs),
         onTestRunEnd: () => run.onTestRunEnd(),
       })
-      vitest.onClose(() => run.close())
-      process.once('exit', () => run.close())
+      if (prior !== undefined) return
+      vitest.onClose(() => hooked.get(vitest)?.run.close())
+      process.once('exit', () => hooked.get(vitest)?.run.close())
     },
   }
 }
