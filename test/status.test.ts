@@ -1,7 +1,7 @@
 // Pins `dvitest status` (cell 9) on a queue dir with known contents: the held slots with their
 // kind (normal, overflow, fast), each holder's pid and label; the runs waiting; and the last 24 h
-// of waits from the journal; a refused run and a watch run (not queued) are each counted on a line
-// of their own, never as an admission.
+// of waits from the journal; a refused run, a watch run (not queued) and a run of no test file
+// are each counted on a line of their own, never as an admission.
 // A live holder's pid is shown as alive and NOT checked for reuse (a pid can be reused by another process; status does not tell them apart); a holder whose pid is
 // gone says so. CONTROL: an empty queue dir says that nothing is held, nobody waits
 // and nothing was admitted.
@@ -83,6 +83,15 @@ describe('cell 9: dvitest status', () => {
     const s = status(dir)
     expect(s.out).toContain('last 24h: 1 admission, 1 of them waited')
     expect(s.out).toMatch(/watch:\s+2 runs, 20s\s/)
+  })
+
+  it('a run of no test file is counted on a line of its own, never as an admission (round 4, P2-1)', () => {
+    const dir = queueDir()
+    recordAdmit(dir, row(60_000, 5))
+    recordAdmit(dir, { budget: 1, kind: 'vitest', bypassed: false, unqueued: true, fields: { specs: 0 } })
+    const s = status(dir)
+    expect(s.out).toContain('last 24h: 1 admission, 1 of them waited')
+    expect(s.out).toMatch(/no files:\s+1\s/)
   })
 
   it('CONTROL: with no refusal there is no refused line', () => {

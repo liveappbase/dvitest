@@ -1,7 +1,8 @@
 // Pins the fast lane (cells 4 and 4b) with real vitest runs of the queue fixture, budget 1:
 // a SMALL run (1 to 10 test files, counted from the specs vitest resolved) takes a free normal
 // slot, else the separate slot file `fast-0`; a run that is not small never takes fast-0; and a
-// run on the fast lane gets at most 2 workers, counted from the test files that ran at once.
+// run on the fast lane gets at most 2 workers, counted from the test files that ran at once. A run
+// of NO test file takes no slot at all (round 4): it waits for nothing, and its row says specs 0.
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { cleanupFixtures, freshQueueFixture, maxConcurrent, runFixture, startFixture } from './support/fixture.js'
 import { holder, kill, killChildren, probe, sleep, slotFile, waitFor } from './support/queue.js'
@@ -87,6 +88,38 @@ describe('cell 4: the fast lane', () => {
     const r = await run.done
     expect(r.code).toBe(0)
     expect(r.admits[0]).toMatchObject({ slot: 'normal', specs: 2 })
+  })
+})
+
+describe('a run of no test file takes no slot (round 4, P2-1)', () => {
+  // `vitest run --changed` with nothing changed, `vitest related x --run` with nothing related,
+  // `--passWithNoTests` with no file: each runs nothing, so it waits for nothing
+  it('slot-0 held elsewhere: it does not wait, takes no slot, and is journaled with specs 0', async () => {
+    const { dir } = await busyFixture({ maxWaitMs: 5000 })
+    const t0 = Date.now()
+    const r = await runFixture(dir, { args: ['--passWithNoTests', 'no-such-file'] })
+    expect(r.code, r.output).toBe(0)
+    expect(r.admits).toEqual([expect.objectContaining({ kind: 'vitest', specs: 0, waitedS: 0, unqueued: true })])
+    expect(r.admits[0]!.slot, 'no slot').toBeUndefined()
+    expect(r.admits[0]!.forced).toBeUndefined()
+    expect(r.holds).toEqual([])
+    expect(r.output).not.toContain('waiting for a slot')
+    expect(Date.now() - t0, 'it did not wait out the bound').toBeLessThan(5000)
+  })
+
+  it('CONTROL: one file in the same state takes fast-0 with no wait', async () => {
+    const { dir } = await busyFixture({ maxWaitMs: 5000 })
+    const r = await runFixture(dir, { args: ['many/f07.test.mjs'] })
+    expect(r.code).toBe(0)
+    expect(r.admits).toEqual([expect.objectContaining({ slot: 'fast', specs: 1, waitedS: 0 })])
+  })
+
+  it('CONTROL: 12 files in the same state wait (past a short bound: the overflow slot)', async () => {
+    const { dir } = await busyFixture({ maxWaitMs: 300 })
+    const r = await runFixture(dir, { args: ['many/'] })
+    expect(r.code).toBe(0)
+    expect(r.output).toContain('waiting for a slot')
+    expect(r.admits).toEqual([expect.objectContaining({ slot: 'overflow', specs: 12, forced: 'wait' })])
   })
 })
 

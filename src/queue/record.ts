@@ -10,6 +10,9 @@
 // writes NO hold row. A reader sees an admission with no hold row: its hold time is UNKNOWN, not
 // zero. A bypass, an inherited run and a refused run held no slot and write no hold row either.
 //
+// A RUN OF NO TEST FILE runs nothing: it takes no slot and writes ONE row, `unqueued: true`,
+// `specs: 0`.
+//
 // A WATCH RUN is not queued and holds no slot. It writes ONE admits.jsonl row when it ends,
 // `watch: true, unqueued: true`, with its file count (`specs`) and how long it ran (`durationS`),
 // so the machine time of watch runs can be added up. A watch run that was killed writes no row.
@@ -50,7 +53,7 @@ export interface AdmitRecord {
   refusal?: string
   /** Present on a watch run's row (and on a refused watch run's row). */
   watch?: true
-  /** Present on a watch run's row: it took no slot. */
+  /** Present on a watch run's row and on a run of no test file: it took no slot. */
   unqueued?: true
   /** On a watch run's row: how long it ran, in seconds to one decimal. */
   durationS?: number
@@ -130,6 +133,8 @@ export interface AdmitParts {
   refused?: string
   /** A watch run: `{}` on a refused one; with how long it ran on one that ran unqueued. */
   watch?: { durationMs?: number }
+  /** The run took no slot because it had nothing to run (no test file): `unqueued: true`. */
+  unqueued?: true
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
   fields?: Fields
 }
@@ -168,6 +173,7 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
     ...(p.forced === undefined ? {} : { forced: p.forced }),
     ...(p.refused === undefined ? {} : { refused: true as const, refusal: p.refused }),
     ...(p.watch === undefined ? {} : { watch: true as const }),
+    ...(p.unqueued === true ? { unqueued: true as const } : {}),
     ...(p.watch?.durationMs === undefined ? {} : { unqueued: true as const, durationS: Math.round(p.watch.durationMs / 100) / 10 }),
     ...extraFields(p.fields),
   }
@@ -188,6 +194,15 @@ export function recordHold(dir: string, r: HoldRecord): void {
  */
 export function recordInherited(dir: string, budget: number, kind: string, fields: Fields = {}): void {
   recordAdmit(dir, { budget, kind: `${kind}:inherited`, bypassed: false, fields })
+}
+
+/**
+ * Journal a run that resolved NO test file (`--changed` with nothing changed, `related` with
+ * nothing related, `--passWithNoTests`): it runs nothing, so it took no slot and waited for none.
+ * ONE row, `unqueued: true` with `specs: 0`, and no hold row.
+ */
+export function recordNoFiles(dir: string, budget: number, kind: string, fields: Fields = {}): void {
+  recordAdmit(dir, { budget, kind, bypassed: false, unqueued: true, fields: { ...fields, specs: 0 } })
 }
 
 /**
@@ -254,7 +269,7 @@ const pct = (xs: number[], p: number): number => {
 /**
  * The last 24 hours of waits, for `dvitest status`.
  *
- * A BYPASS, an INHERITED run, a REFUSED run and a WATCH run are not admissions: each has `waitedS: 0` by construction, and
+ * A BYPASS, an INHERITED run, a REFUSED run, a WATCH run and a run of NO test file are not admissions: each has `waitedS: 0` by construction, and
  * counting them would show healthy zero waits for runs that never entered the queue. They are
  * counted on lines of their own, because a queue quietly decaying to nothing is the failure this
  * journal exists to show.
@@ -264,7 +279,9 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
   const refused = all.filter((r) => r.refused === true)
   // a watch run took no slot and waited for none: it is counted on a line of its own
   const watched = all.filter((r) => r.refused !== true && r.watch === true)
-  const ran = all.filter((r) => r.refused !== true && r.watch !== true)
+  // a run of no test file took no slot either
+  const noFiles = all.filter((r) => r.refused !== true && r.watch !== true && r.unqueued === true)
+  const ran = all.filter((r) => r.refused !== true && r.watch !== true && r.unqueued !== true)
   const bypassed = ran.filter((r) => r.bypassed)
   const inherited = ran.filter((r) => !r.bypassed && String(r.kind).includes('inherited'))
   const rows = ran.filter((r) => !r.bypassed && !String(r.kind).includes('inherited'))
@@ -273,11 +290,12 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
   const refusedLine = refused.length > 0 ? `refused:  ${refused.length}  (a policy refused these; they did not run)` : null
   const watchS = Math.round(watched.reduce((t, r) => t + (typeof r.durationS === 'number' ? r.durationS : 0), 0))
   const watchLine = watched.length > 0 ? `watch:    ${watched.length} run${watched.length === 1 ? '' : 's'}, ${watchS}s  (not queued; at most 2 workers each)` : null
+  const noFilesLine = noFiles.length > 0 ? `no files: ${noFiles.length}  (ran no test file; took no slot)` : null
   if (rows.length === 0) {
     const unreadable = admitsUnreadable(dir)
     if (unreadable !== null) return `last 24h: the admission journal cannot be read (${unreadable}); this is NOT "no admissions"`
     if (all.length === 0) return 'last 24h: no admissions recorded yet'
-    return ['last 24h: no run took a slot of its own', ...(watchLine === null ? [] : [watchLine]), ...(inheritedLine === null ? [] : [inheritedLine]), ...(refusedLine === null ? [] : [refusedLine]), bypassLine].join('\n')
+    return ['last 24h: no run took a slot of its own', ...(watchLine === null ? [] : [watchLine]), ...(noFilesLine === null ? [] : [noFilesLine]), ...(inheritedLine === null ? [] : [inheritedLine]), ...(refusedLine === null ? [] : [refusedLine]), bypassLine].join('\n')
   }
   const waits = rows.map((r) => r.waitedS)
   const waited = rows.filter((r) => r.waitedS > 0).length
@@ -295,6 +313,7 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
     ...(kinds === '' ? [] : [`slots:    ${kinds}`]),
     ...(forced > 0 ? [`forced:   ${forced}  (waited past the bound and took the overflow slot: something held a slot too long)`] : []),
     ...(watchLine === null ? [] : [watchLine]),
+    ...(noFilesLine === null ? [] : [noFilesLine]),
     ...(inheritedLine === null ? [] : [inheritedLine]),
     ...(refusedLine === null ? [] : [refusedLine]),
     bypassLine,

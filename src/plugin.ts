@@ -54,7 +54,7 @@ import type { Admission } from './queue/admit.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
 import { HELD_ENV, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
-import { recordInherited, recordRefused, recordWatch, type Fields } from './queue/record.js'
+import { recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields } from './queue/record.js'
 
 /** A run of at most this many test files is SMALL: it may take the fast lane. */
 export const SMALL_MAX = 10
@@ -332,6 +332,12 @@ export class QueueRun {
     if (inherited) {
       // an ancestor holds a slot for this run, or it is nested: take none, but be counted
       recordInherited(cfg.dir, cfg.budget, 'vitest', fields)
+      return
+    }
+    if (files === 0) {
+      // nothing to run (`--changed` with nothing changed, `related` with nothing related): it
+      // waits for nothing and takes no slot, but is counted
+      recordNoFiles(cfg.dir, cfg.budget, 'vitest', fields)
       return
     }
     let q: QueueModule

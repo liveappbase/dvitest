@@ -85,6 +85,9 @@ number of runs use the machine at full speed and makes the next run wait.
   file count (`specs`) and how long it ran (`durationS`), so you can add up the machine time of
   watch runs. A bare `vitest` with no TTY (how an agent or CI starts it) runs in run mode, and is
   queued.
+- A run of no test file (`vitest run --changed` with nothing changed, `vitest related` with
+  nothing related, `--passWithNoTests` with no match) takes no slot and does not wait. It writes
+  one `admits.jsonl` row, `unqueued: true` with `specs: 0`.
 - A run that cannot use the queue (for example, a queue folder it cannot write) goes on, and
   says so once.
 - A test run started by an admitted run takes no slot of its own: `DVITEST_QUEUE_HELD=1` tells
