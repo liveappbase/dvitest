@@ -34,7 +34,7 @@ export function writeRemoteConfig(dir: string, spec: RemoteSpec): void {
   // never touch the user's real queue
   const own = { DVITEST_QUEUE_DIR: join(dir, 'target-queue'), DVITEST_CACHE_DIR: join(dir, 'target-cache') }
   const extra = (spec.target ?? {}) as { env?: Record<string, string> }
-  const target = JSON.stringify({ gitDir: join(dir, '.git'), ...spec.target, env: { ...own, ...extra.env } })
+  const target = JSON.stringify({ gitDir: join(dir, 'target-git'), ...spec.target, env: { ...own, ...extra.env } })
   const names = Array.from({ length: n }, (_, i) => `t(${JSON.stringify(`t${i + 1}`)})`).join(', ')
   const unredirect = spec.unredirect
     ? `{ name: 'unredirect', async configureVitest({ vitest }) {

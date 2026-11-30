@@ -44,6 +44,11 @@
 //   layout is rebuilt (an object it held is gone); CONTROL: one of this layout is kept. On a branch
 //   with two changed files the target sees the same `origin/main...HEAD` diff as here, origin/main
 //   at the real remote sha, and the snapshot's fixed identity; the unpushed commit is not there.
+// - REVIEW ROUND 3, the push reads nothing of the user's repository: an unpushed annotated tag on
+//   the remote commit with `push.followTags=true` in the repository config, and a `pre-push` and a
+//   `reference-transaction` hook: no object on the target holds the tag's canary or tagger, no
+//   hook ran, and the user's `.git` has no new file and no new ref. CONTROL: the same search finds
+//   the remote sha the run pushed.
 // - REVIEW ROUND 2, SHARED CONNECTIONS: the user's ssh config shares connections (ControlMaster
 //   auto, ControlPersist) and a master with no keepalive was made first. A target that freezes
 //   after the start still ends the run RED within the bound and is parked (K1); one that freezes
@@ -51,7 +56,7 @@
 //   here within the bound. CONTROL: the freeze cell with no master (above).
 // - A target script killed by SIGKILL prints no variable value here, and no run prints one.
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
@@ -635,6 +640,49 @@ it('sees the diff as it is here', () => {
       expect(r.code, r.output).toBe(0)
       wentAway(r)
       expect(inHistory(msg), 'the unpushed commit is on the target').toBe(0)
+    })
+
+    /** Every file name under the user's .git, and every ref. */
+    const gitState = (dir: string) => {
+      const files: string[] = []
+      const walk = (d: string) => {
+        for (const n of readdirSync(d)) {
+          const p = join(d, n)
+          if (lstatSync(p).isDirectory()) walk(p)
+          else files.push(p.slice(dir.length))
+        }
+      }
+      walk(join(dir, '.git'))
+      return { files: files.sort(), refs: git(dir, 'for-each-ref') }
+    }
+
+    it('round 3, P1: an unpushed annotated tag on the remote commit with push.followTags=true, and pre-push and reference-transaction hooks: no tag object or tagger on the target, no hook ran, nothing new in the user .git', async () => {
+      const canary = `e3tag${rid()}`
+      const tagger = `${canary}@corp.example`
+      const dir = fresh()
+      const remote = git(dir, 'rev-parse', 'origin/main').trim()
+      execFileSync('git', ['-c', 'tag.gpgsign=false', 'tag', '-a', 'v9', remote, '-m', `release notes ${canary}`], {
+        cwd: dir,
+        env: { ...process.env, GIT_COMMITTER_NAME: 'Private Person', GIT_COMMITTER_EMAIL: tagger },
+        stdio: 'ignore',
+      })
+      git(dir, 'config', 'push.followTags', 'true')
+      const marks = tempDir()
+      for (const h of ['pre-push', 'reference-transaction']) {
+        mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+        writeFileSync(join(dir, '.git', 'hooks', h), `#!/bin/sh\ncat >/dev/null\necho "$@" >> '${join(marks, h)}'\n`)
+        chmodSync(join(dir, '.git', 'hooks', h), 0o755)
+      }
+      writeFileSync(join(dir, 'docs.txt'), `changed ${rid()}\n`)
+      const before = gitState(dir)
+      const r = await runE2E(dir, GREEN)
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      expect(inHistory(canary), 'the tag is on the target').toBe(0)
+      // CONTROL: the search reads the repositories the run pushed to (the remote sha is there)
+      expect(inHistory(remote)).toBeGreaterThan(0)
+      expect(readdirSync(marks)).toEqual([])
+      expect(gitState(dir)).toEqual(before)
     })
 
     /** The user's ssh config shares one connection (ControlMaster auto, ControlPersist), and a

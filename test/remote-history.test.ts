@@ -45,16 +45,17 @@ function repo(): string {
 }
 const head = (dir: string) => git(dir, 'rev-parse', 'HEAD')
 
-/** Every object reachable from `refs`, as text: what a push of them can send. */
-function reachable(dir: string, ...refs: string[]): string {
-  const shas = git(dir, 'rev-list', '--objects', ...refs)
+/** Every object reachable from `refs` in the repository `gitDir`, as text: what a push of them can
+ *  send (the snapshot lives in the history store, `set.store`). */
+function reachable(gitDir: string, ...refs: string[]): string {
+  const shas = git(gitDir, '--git-dir', gitDir, 'rev-list', '--objects', ...refs)
     .split('\n')
     .map((l) => l.split(' ')[0])
     .filter(Boolean)
-  return execFileSync('git', ['cat-file', '--batch'], { cwd: dir, input: `${shas.join('\n')}\n`, encoding: 'latin1', maxBuffer: 64 * 1024 * 1024 })
+  return execFileSync('git', ['--git-dir', gitDir, 'cat-file', '--batch'], { cwd: gitDir, input: `${shas.join('\n')}\n`, encoding: 'latin1', maxBuffer: 64 * 1024 * 1024 })
 }
 
-const check = (dir: string, remote: string | null) => prepareSend(dir, remote, tempDir())
+const check = (dir: string, remote: string | null) => prepareSend(dir, remote, tempDir(), tempDir())
 
 describe('P1-A: the history a target gets holds nothing that was not scanned', () => {
   it('H1: a .env committed, then removed and committed, neither pushed: no object that is sent holds it', () => {
@@ -69,9 +70,9 @@ describe('P1-A: the history a target gets holds nothing that was not scanned', (
     const set = check(dir, remote)
     expect(set.findings).toEqual([])
     expect(set.snapshot, 'a commit to send').toMatch(/^[0-9a-f]{40,64}$/)
-    expect(reachable(dir, set.snapshot!, remote)).not.toContain(tok)
+    expect(reachable(set.store!, set.snapshot!, remote)).not.toContain(tok)
     // CONTROL: the search sees the token where it is (HEAD's history)
-    expect(reachable(dir, head(dir))).toContain(tok)
+    expect(reachable(join(dir, '.git'), head(dir))).toContain(tok)
   })
 
   it('H2: a .env committed, not pushed, and deleted in the tree only: no object that is sent holds it', () => {
@@ -84,7 +85,7 @@ describe('P1-A: the history a target gets holds nothing that was not scanned', (
     rmSync(join(dir, '.env'))
     const set = check(dir, remote)
     expect(set.findings).toEqual([])
-    expect(reachable(dir, set.snapshot!, remote)).not.toContain(tok)
+    expect(reachable(set.store!, set.snapshot!, remote)).not.toContain(tok)
   })
 
   it('CONTROL: the same commits with the remote ref at HEAD are shared already, and go as history', () => {
@@ -97,7 +98,7 @@ describe('P1-A: the history a target gets holds nothing that was not scanned', (
     git(dir, 'commit', '-q', '-m', 'removed')
     const set = check(dir, head(dir))
     expect(set.findings).toEqual([])
-    expect(reachable(dir, set.snapshot!)).toContain(tok)
+    expect(reachable(set.store!, set.snapshot!)).toContain(tok)
   })
 
   it('the snapshot: a fixed identity, the base sha in its message, the merge base as its parent; the index, refs and status are as they were', () => {
@@ -109,15 +110,15 @@ describe('P1-A: the history a target gets holds nothing that was not scanned', (
     const before = { status: git(dir, 'status', '--porcelain'), refs: git(dir, 'for-each-ref'), index: readFileSync(join(dir, '.git', 'index')) }
     const set = check(dir, remote)
     expect(set.findings).toEqual([])
-    const c = git(dir, 'cat-file', 'commit', set.snapshot!)
+    const c = git(dir, '--git-dir', set.store!, 'cat-file', 'commit', set.snapshot!)
     expect(c).toMatch(/^author dvitest <dvitest@localhost> /m)
     expect(c).toMatch(/^committer dvitest <dvitest@localhost> /m)
     expect(c).toContain(remote)
     expect(c).toMatch(/snapshot/)
     expect(c).not.toContain('unpushed')
-    expect(git(dir, 'rev-list', '--parents', '-n', '1', set.snapshot!).split(' ').slice(1)).toEqual([remote])
-    expect(git(dir, 'ls-tree', '-r', '--name-only', set.snapshot!).split('\n').sort()).toEqual(['a.txt', 'new.txt'])
-    expect(git(dir, 'show', `${set.snapshot!}:a.txt`)).toBe('changed')
+    expect(git(dir, '--git-dir', set.store!, 'rev-list', '--parents', '-n', '1', set.snapshot!).split(' ').slice(1)).toEqual([remote])
+    expect(git(dir, '--git-dir', set.store!, 'ls-tree', '-r', '--name-only', set.snapshot!).split('\n').sort()).toEqual(['a.txt', 'new.txt'])
+    expect(git(dir, '--git-dir', set.store!, 'show', `${set.snapshot!}:a.txt`)).toBe('changed')
     expect({ status: git(dir, 'status', '--porcelain'), refs: git(dir, 'for-each-ref'), index: readFileSync(join(dir, '.git', 'index')) }).toEqual(before)
   })
 
@@ -156,7 +157,7 @@ describe('P1-B: with no remote ref, every listed file is scanned', () => {
     git(dir, 'commit', '-q', '-m', 'committed')
     const set = check(dir, null)
     expect(set.findings).toEqual([])
-    expect(git(dir, 'rev-list', '--parents', '-n', '1', set.snapshot!).split(' ')).toHaveLength(1)
+    expect(git(dir, '--git-dir', set.store!, 'rev-list', '--parents', '-n', '1', set.snapshot!).split(' ')).toHaveLength(1)
   })
 })
 
@@ -172,7 +173,7 @@ describe('P3-1: what is scanned is decided from the staged copy', () => {
     const stage = tempDir()
     stageSend(list, stage)
     expect(readFileSync(join(stage, 'clean.txt'), 'utf8')).toContain(tok)
-    expect(scanSend(list, stage)).toEqual([{ file: 'clean.txt', rule: 'content: GitHub token' }])
+    expect(scanSend(list, stage, tempDir())).toEqual([{ file: 'clean.txt', rule: 'content: GitHub token' }])
   })
 
   it('CONTROL: with no write between, nothing is found', () => {
@@ -183,7 +184,7 @@ describe('P3-1: what is scanned is decided from the staged copy', () => {
     const list = listSend(dir, head(dir))
     const stage = tempDir()
     stageSend(list, stage)
-    expect(scanSend(list, stage)).toEqual([])
+    expect(scanSend(list, stage, tempDir())).toEqual([])
   })
 })
 

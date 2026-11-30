@@ -261,7 +261,7 @@ describe('P1-2, P2-5 and new commits: every file whose content is not on the rem
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
     expect(r.calls).toEqual([])
     expect(r.output).toMatch(/\.env \(name: \.env\)/)
-    expect(r.output).toMatch(/dvitest: no remote branch to compare with — every file was scanned/)
+    expect(r.output).toMatch(/dvitest: no remote ref to compare with — every file was scanned/)
     expect(r.output).not.toContain(tok)
     gone(dir)
   })
@@ -275,8 +275,81 @@ describe('P1-2, P2-5 and new commits: every file whose content is not on the rem
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
     expect(r.calls).toEqual(['probe t1', 'run t1'])
     expect(r.code, r.output).toBe(0)
-    expect(r.output).toMatch(/dvitest: no remote branch to compare with — every file was scanned/)
+    expect(r.output).toMatch(/dvitest: no remote ref to compare with — every file was scanned/)
     expect(holding(runDir(dir), c)).toEqual(['notes.txt'])
+  })
+})
+
+describe('round 3: a known fixture string goes, a new one stays here; the line names file and rule only', () => {
+  const FIX = 'tests/fixtures/auth.mjs'
+  const withFixture = (tok: string) => {
+    const dir = freshRemote()
+    mkdirSync(join(dir, 'tests', 'fixtures'), { recursive: true })
+    writeFileSync(join(dir, FIX), `export const fake = '${tok}'\n`)
+    commit(dir, 'fixture')
+    pushed(dir)
+    return dir
+  }
+
+  it('an edited fixture file whose fake token is unchanged goes, and a new file with a copy of it goes', async () => {
+    const tok = GH()
+    const dir = withFixture(tok)
+    writeFileSync(join(dir, FIX), `export const fake = '${tok}'\nexport const more = 1\n`)
+    writeFileSync(join(dir, 'tests', 'fixtures', 'copy.mjs'), `export const t = '${tok}'\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+  })
+
+  it('CONTROL: a NEW token in the edited fixture keeps the run here; the line names the file and the rule, and holds neither the token nor a prefix of it', async () => {
+    const tok = GH()
+    const fresh = GH()
+    const dir = withFixture(tok)
+    writeFileSync(join(dir, FIX), `export const fake = '${tok}'\nexport const other = '${fresh}'\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/tests\/fixtures\/auth\.mjs \(content: GitHub token\)/)
+    for (const t of [tok, fresh]) {
+      expect(r.output).not.toContain(t)
+      expect(r.output).not.toContain(t.slice(0, 10))
+    }
+    gone(dir)
+  })
+
+  it('NO REMOTE REF: a committed fixture token keeps the run here, and the line says there is no remote ref to compare with', async () => {
+    const tok = GH()
+    const dir = withFixture(tok)
+    git(dir, 'update-ref', '-d', 'refs/remotes/origin/main')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/auth\.mjs \(content: GitHub token\) \(no remote ref to compare with/)
+    expect(r.output).not.toContain(tok.slice(0, 10))
+    gone(dir)
+  })
+
+  it("a remote run writes no file and no ref into the user's .git; CONTROL: the run went, with a changed file", async () => {
+    const dir = freshRemote()
+    writeFileSync(join(dir, 'tests', 'notes.txt'), `changed ${id()}\n`)
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'unpushed')
+    writeFileSync(join(dir, 'tests', 'notes.txt'), `changed again ${id()}\n`)
+    const state = () => {
+      const files: string[] = []
+      const walk = (d: string) => {
+        for (const n of readdirSync(d)) {
+          const p = join(d, n)
+          if (lstatSync(p).isDirectory()) walk(p)
+          else files.push(p.slice(dir.length))
+        }
+      }
+      walk(join(dir, '.git'))
+      return { files: files.sort(), refs: git(dir, 'for-each-ref') }
+    }
+    const before = state()
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+    expect(state()).toEqual(before)
   })
 })
 

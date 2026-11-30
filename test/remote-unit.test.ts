@@ -179,7 +179,7 @@ describe('cell 9: the env allowlist', () => {
 })
 
 /** The send check of a tree: the one list, staged into a fresh folder and scanned there. */
-const sendCheck = (dir: string) => prepareSend(dir, null, tempDir())
+const sendCheck = (dir: string) => prepareSend(dir, null, tempDir(), tempDir())
 
 function gitRepo(): string {
   const dir = tempDir()
@@ -483,7 +483,7 @@ function sshRequest(o: { run: string; script?: string; answerMs?: number; transp
   let history: TransportRun['history'] = null
   if (o.history === true) {
     execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'h'], { cwd: top })
-    history = { head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: top, encoding: 'utf8' }).trim(), base: null }
+    history = { head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: top, encoding: 'utf8' }).trim(), base: null, repo: join(top, '.git') }
   }
   return {
     target: { name: 'box', transport: o.transport ?? 'ssh', host: 'h', ssh: [FAKE_SSH], rtest: o.rtest },

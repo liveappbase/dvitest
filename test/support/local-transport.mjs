@@ -8,6 +8,8 @@
 // environment, and removes the run folder at the end. A Ctrl-C (the run's signal) stops the whole
 // process group, as a real target does. A build whose run has no `send` (before the one list) is
 // copied the way its real transports sent: the whole folder, minus `.git` and what git ignores.
+// The history goes as the real transports push it (`pushHistory`): from the run's history store
+// into the target's own repository (`gitDir`, by default `target-git/` of the fixture).
 //
 // DVT_FAKE_<NAME> (NAME = the target's name, upper case) plays a part:
 //   hang         the probe never answers
@@ -74,6 +76,23 @@ function rewrite(tar, fn) {
   }
 }
 
+/** The history, as the real transports push it: from the history store dvitest owns (a build
+ *  before the store: the tree's own `.git`) into the target's repository, by explicit refspecs. */
+function pushHistory(r) {
+  if (r.history === null || r.history === undefined) return
+  const g = r.gitDir
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+  for (const k of Object.keys(env)) if (k.startsWith('GIT_') && !k.startsWith('GIT_CONFIG')) delete env[k]
+  try {
+    execFileSync('git', ['--git-dir', g, 'rev-parse', '--git-dir'], { env, stdio: 'ignore' })
+  } catch {
+    execFileSync('git', ['init', '-q', '--bare', g], { env, stdio: 'ignore' })
+  }
+  const from = r.history.repo ?? join(r.top, '.git')
+  const refs = [`+${r.history.head}:refs/dvitest/${r.run}/head`, ...(r.history.base ? [`+${r.history.base.sha}:refs/dvitest/${r.run}/base`] : [])]
+  execFileSync('git', ['--git-dir', from, '-c', 'core.hooksPath=/dev/null', 'push', '-q', '--no-verify', '--no-follow-tags', g, ...refs], { env, stdio: 'ignore' })
+}
+
 const blobFiles = (dir) => readdirSync(join(dir, 'blob')).map((f) => join(dir, 'blob', f))
 
 export function localTransport() {
@@ -98,6 +117,7 @@ export function localTransport() {
       mkdirSync(runDir)
       if (r.send !== undefined) copySent(r.send, runDir)
       else copyWhole(r.top, runDir)
+      pushHistory(r)
       const cwd = join(runDir, relative(r.top, r.cwd))
       mkdirSync(cwd, { recursive: true })
       const child = spawn('bash', ['-c', r.script], {
