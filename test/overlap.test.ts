@@ -5,15 +5,18 @@
 //
 // - A run that starts while another waits JOINS that wait: one wait, one slot at most (a run
 //   that is not small makes it a wait for a normal slot). close() aborts the wait.
-// - A run that starts while this process HOLDS a slot is not nested (review round 3, P1-1): the
-//   DVITEST_QUEUE_HELD marker this process set for its own workers is not a parent's marker. It
+// - A run that starts while its own QueueRun is in the queue (waits or holds) is not nested
+//   (review round 3, P1-1): the DVITEST_QUEUE_HELD marker it set for its own workers is not a
+//   parent's marker. A DIFFERENT QueueRun of the process that starts while another holds IS nested
+//   (round 4, P1-1): a vitest instance an admitted run starts in its own process takes no slot. It
 //   shares a normal slot; a run that is not small never runs while the only slot is fast-0, also
 //   when its seam answered after a small run's wait won fast-0 (P2-1): it waits for a normal slot,
 //   and fast-0 goes back once it has one.
 // - In run mode the slot goes back at close (after the teardown and the workers' exits), whatever
 //   the runs that started did: a refused last run leaks nothing (P1-2).
 // CONTROLS: a run that is not overlapped holds its slot from its start until close; a marker set
-// by a parent (no holder in this process) is still inherited; a big run alone is admitted on a
+// by a parent (no holder in this process) is still inherited; a second start of a QueueRun that
+// still waits joins its wait, though another QueueRun of the process holds; a big run alone is admitted on a
 // normal slot.
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -217,13 +220,44 @@ describe('P1-1: a start while this process holds a slot is not nested', () => {
     expect(heldNow(h.dir)).toEqual([])
   })
 
-  it('two QueueRuns of one process: a release keeps the marker while the other still holds', async () => {
+  it('a DIFFERENT QueueRun that starts while another of this process holds is nested: inherited, no slot, no wait (round 4, P1-1)', async () => {
     const older = harness()
-    await older.run.onTestRunStart(spec(2))
+    await older.run.onTestRunStart(spec(12))
     expect(process.env[HELD_ENV]).toBe('1')
+    const seen: SeamContext[] = []
+    const newer = harness({ seam: { policy: (_s, ctx) => { seen.push(ctx); return 'admit' } } })
+    // its own queue folder: the older run holds slot-0 of another one, so a newer run that queued
+    // would take a slot here
+    expect(await settled(newer.run.onTestRunStart(spec(12)), 1000)).toBe('settled')
+    expect(seen.map((c) => c.inherited)).toEqual([true])
+    expect(heldNow(newer.dir), 'no slot of its own').toEqual([])
+    expect(readAdmits(newer.dir, 0)).toEqual([expect.objectContaining({ kind: 'vitest:inherited', waitedS: 0 })])
+    expect(waiting(newer.lines)).toBe(0)
+  })
+
+  it('CONTROL: a second start of a QueueRun that still WAITS is not nested, though another QueueRun of this process holds', async () => {
+    const h = harness()
+    const normal = hold(h.dir, { budget: 1 })
+    const first = h.run.onTestRunStart(spec(12))
+    await waitFor(() => waiting(h.lines) > 0, 5000, 'the first start to wait')
+    const sibling = harness()
+    await sibling.run.onTestRunStart(spec(2))
+    expect(process.env[HELD_ENV], 'the sibling holds, and set the marker').toBe('1')
+    const second = h.run.onTestRunStart(spec(12))
+    expect(await settled(second, 400), 'it joins the wait').toBe('pending')
+    normal.release()
+    expect(await settled(Promise.all([first, second]), 3000)).toBe('settled')
+    expect(readAdmits(h.dir, 0).map((r) => [r.kind, r.slot])).toEqual([['vitest', 'normal']])
+  })
+
+  it('two QueueRuns of one process that both hold: a release keeps the marker while the other still holds', async () => {
+    // both start before either holds, so neither is nested in the other
+    const older = harness()
     const newer = harness()
-    await newer.run.onTestRunStart(spec(2))
-    expect(readAdmits(newer.dir, 0), 'the newer start is not nested in the older one').toEqual([expect.objectContaining({ kind: 'vitest', slot: 'normal' })])
+    await Promise.all([older.run.onTestRunStart(spec(2)), newer.run.onTestRunStart(spec(2))])
+    expect(heldNow(older.dir)).toEqual(['slot-0'])
+    expect(heldNow(newer.dir)).toEqual(['slot-0'])
+    expect(process.env[HELD_ENV]).toBe('1')
     older.run.close()
     expect(process.env[HELD_ENV], 'the newer run still holds its slot').toBe('1')
     // CONTROL: the last holder's release removes it

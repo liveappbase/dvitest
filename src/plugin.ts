@@ -39,9 +39,11 @@
 // the runs did (a refused run, too). close() aborts the wait (admit's signal), and a start that
 // finds its QueueRun closed after any await gives back what it got at once.
 //
-// THE MARKER. An admitted run sets DVITEST_QUEUE_HELD=1 for its workers and the runs they start. A
-// marker this process set itself is not a parent's: while a QueueRun of this process holds a
-// slot, a start here is not nested. The marker goes when the last holder of this process lets go.
+// THE MARKER. An admitted run sets DVITEST_QUEUE_HELD=1 for its workers and the runs they start,
+// also a vitest instance it starts in its own process (a globalSetup or a test that calls
+// startVitest): such a run is nested and takes no slot. Only the QueueRun that is itself in the
+// queue (it waits, or holds) reads the marker as its own: another start of the same QueueRun is
+// not nested. The marker goes when the last holder of this process lets go.
 //
 // THE POLICY RUNS FIRST, whatever the queue's state: before the queue folder is checked, before
 // the queue module (which carries a native module) is loaded, and for a nested run. No setting
@@ -232,6 +234,8 @@ export class QueueRun {
   /** The one wait in flight; a run that starts while it waits joins it. */
   private pending: Wait | null = null
   private closed = false
+  /** This QueueRun entered the queue (it waited, or holds): a later start of it is not nested. */
+  private queued = false
   private said = new Set<string>()
   /** The order check is made at the first admission of this start only: a later one comes after
    *  the workers of an earlier run of the same start, as it should. */
@@ -284,8 +288,11 @@ export class QueueRun {
       return
     }
     const files = specs.length
-    // a marker this process set for its own workers is not a parent's
-    const inherited = cfg.inherited && holders().size === 0
+    // the marker is a parent's, unless THIS QueueRun is in the queue (it set the marker for its
+    // own workers, or it waits): another start of the same QueueRun is not nested in itself. A
+    // different vitest instance that a holder started (a globalSetup or a test that calls
+    // startVitest) IS nested, as a child process would be.
+    const inherited = cfg.inherited && !this.queued
     const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, watch, inherited }
     const fields: Fields = {}
     const { annotate, policy } = this.opts
@@ -334,6 +341,7 @@ export class QueueRun {
       this.unavailable(e)
       return
     }
+    this.queued = true
     try {
       await this.admitOnce(q, cfg, specs, ctx, fields)
     } catch (e) {

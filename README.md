@@ -87,8 +87,10 @@ number of runs use the machine at full speed and makes the next run wait.
   queued.
 - A run that cannot use the queue (for example, a queue folder it cannot write) goes on, and
   says so once.
-- A test run started by an admitted run (for example, a test that runs vitest) takes no slot of
-  its own: `DVITEST_QUEUE_HELD=1` tells it that an ancestor holds one.
+- A test run started by an admitted run takes no slot of its own: `DVITEST_QUEUE_HELD=1` tells
+  it that an ancestor holds one. This holds for a child process (a test that runs vitest) and for
+  a second vitest instance in the same process (a globalSetup that calls `startVitest`): while
+  one vitest instance of a process holds a slot, another one that starts there is nested.
 - A project with its own config file is admitted with the run, but the plugin's pool does not
   reach it: the 2-worker cap of the fast lane and of watch mode is not tested on it. Not yet run
   with the queue: the threads worker in watch mode, browser mode, typecheck mode and

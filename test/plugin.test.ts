@@ -9,7 +9,7 @@
 // the plugin picks the worker from the config's pool; the pass-through form `pool: dvitest()`
 // admits nothing. `dvitest run` admits once.
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { cleanupFixtures, filesStarted, freshQueueFixture, runFixture, startFixture } from './support/fixture.js'
@@ -162,6 +162,30 @@ describe('an ancestor holds the slot (DVITEST_QUEUE_HELD)', () => {
     expect(r.code).toBe(0)
     expect(r.admits).toEqual([expect.objectContaining({ kind: 'vitest:inherited', origin: 'fixture' })])
   })
+
+  it('a run started IN THE SAME PROCESS by an admitted run (its globalSetup starts vitest) takes no slot: one inherited row, no wait (round 4, P1-1)', async () => {
+    // budget 1: a nested run that queued would wait for its own parent's slot until the bound,
+    // then take the overflow slot
+    const o = { queue: { budget: 1, pollMs: 50, maxWaitMs: 4000 } }
+    const inner = freshQueueFixture({ opts: o })
+    const outer = freshQueueFixture({ opts: o, test: { globalSetup: ['./nested-gs.mjs'] } })
+    writeFileSync(join(outer, 'nested-gs.mjs'), [
+      `import { startVitest } from 'vitest/node'`,
+      `export default async function () {`,
+      `  const v = await startVitest('test', [], { root: ${JSON.stringify(inner)}, config: ${JSON.stringify(join(inner, 'vitest.config.mjs'))}, watch: false, reporters: ['dot'] })`,
+      `  await v.close()`,
+      `}`,
+    ].join('\n'))
+    const r = await runFixture(outer, { args: ['two/'], timeoutMs: 90_000 })
+    expect(r.code, r.output).toBe(0)
+    // the nested run's workers get this run's env, so its 14 files are journaled with its 2
+    expect(r.intervals, 'the nested run\'s 14 files and its own 2').toHaveLength(16)
+    expect(r.admits.map((a) => [a.kind, a.slot, a.forced, a.waitedS])).toEqual([
+      ['vitest', 'normal', undefined, 0],
+      ['vitest:inherited', undefined, undefined, 0],
+    ])
+    expect(r.output).not.toContain('waiting for a slot')
+  }, 120_000)
 
   it('CONTROL: without the marker the same run holds slot-0', async () => {
     const dir = freshQueueFixture({ opts })
