@@ -85,6 +85,12 @@ export interface TransportRun {
   history: { head: string; base: { name: string; sha: string } | null } | null
   /** Where the history goes on the target. */
   gitDir: string
+  /** THE ONE LIST (sendcheck.ts): the files the target gets, staged in `dir` (a link as a link).
+   *  A transport sends that folder and nothing else; nothing else of the tree. */
+  send: { dir: string; files: readonly string[] }
+  /** The health bound (`health.answerMs`): a transport's connection that gets no answer for about
+   *  this long ends (the ssh keepalive: one probe a third of it apart, three missed). */
+  answerMs: number
   /** Every chunk of the target's stderr, as it comes. */
   onStderr: (chunk: Buffer) => void
   /** Aborted on Ctrl-C: the transport stops the run on the target and resolves. */

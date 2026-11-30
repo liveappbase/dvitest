@@ -304,6 +304,8 @@ export class QueueRun {
   /** This start's run went to a target (remote.ts): it takes no slot here, and the merge of its
    *  result is not admitted. Its ONE journal row is written when the merge ends. */
   private remote: RemoteMark | null = null
+  /** Why this start's run stays here although it was to go to a target (the send check). */
+  private stayedHere: string | null = null
 
   constructor(
     private readonly host: RunHost,
@@ -345,6 +347,7 @@ export class QueueRun {
     const inherited = held.inherited && !this.queued
     const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, inherited }
     const fields = await this.annotated(specs, ctx)
+    if (this.stayedHere !== null) fields.stayedHere = this.stayedHere
     // THE POLICY RUNS FIRST: before the queue's settings (which can throw), the queue folder, the
     // queue module and the nested-run check, so no setting gets a run past a refusal
     await this.decide(specs, ctx, fields)
@@ -394,15 +397,27 @@ export class QueueRun {
 
   /**
    * A run that would go to `target`: annotate and the policy, with the target in the context, before
-   * anything is sent. A refusal is journaled and thrown (the run does not run). Returns the row's
-   * fields.
+   * anything is sent to it. Returns the row's fields, and the refusal when the policy refuses (the
+   * caller skips that target; `refuseRemote` when every target was refused).
    */
-  async askForRemote(specs: readonly TestSpecification[], target: string): Promise<Fields> {
+  async askForRemote(specs: readonly TestSpecification[], target: string): Promise<{ fields: Fields; refuse?: string }> {
     const files = specs.length
     const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, inherited: false, target }
     const fields = await this.annotated(specs, ctx)
-    await this.decide(specs, ctx, fields)
-    return fields
+    const refuse = await this.judge(specs, ctx, fields)
+    return refuse === null ? { fields } : { fields, refuse }
+  }
+
+  /** Every target the run could go to was refused: the run is refused, journaled ONCE, and thrown. */
+  refuseRemote(message: string, fields: Fields): never {
+    this.journalRefusal(message, fields, false)
+    throw new Refusal(message)
+  }
+
+  /** The run stays here because of what it would have sent: its row says why (names and rules,
+   *  never a value). */
+  keepHere(why: string): void {
+    this.stayedHere = why
   }
 
   /** The run went to a target, and this start merges its result. */
@@ -470,9 +485,10 @@ export class QueueRun {
   /** Ask the policy (bounded). A refusal is journaled (ONE row, whenever the queue's settings can
    *  be read and its folder is usable) and thrown; anything else, a throw or no answer too, admits
    *  the run. */
-  private async decide(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
+  /** THE ONE POLICY CALL: bounded; an error is named in the row. Returns the refusal, or null. */
+  private async judge(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<string | null> {
     const { policy } = this.opts
-    if (policy === undefined) return
+    if (policy === undefined) return null
     let d: Decision | undefined
     try {
       d = await bounded(() => policy(specs, ctx), this.deps.seamMs)
@@ -480,18 +496,26 @@ export class QueueRun {
       fields.policyError = errorKind(e)
       if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
     }
-    if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') {
-      // journaled whenever the settings can be read and the folder is usable: with no settings
-      // there is no folder to write the row to, and the refusal still stands
-      let cfg: QueueConfig | null = null
-      try {
-        cfg = queueConfig(this.opts.queue ?? {}, process.env)
-      } catch {
-        cfg = null
-      }
-      if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', d.refuse, fields, ctx.inherited)
-      throw new Refusal(d.refuse)
+    return d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string' ? d.refuse : null
+  }
+
+  /** A refusal's ONE row, whenever the settings can be read and the folder is usable: with no
+   *  settings there is no folder to write the row to, and the refusal still stands. */
+  private journalRefusal(message: string, fields: Fields, inherited: boolean): void {
+    let cfg: QueueConfig | null = null
+    try {
+      cfg = queueConfig(this.opts.queue ?? {}, process.env)
+    } catch {
+      cfg = null
     }
+    if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', message, fields, inherited)
+  }
+
+  private async decide(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
+    const refuse = await this.judge(specs, ctx, fields)
+    if (refuse === null) return
+    this.journalRefusal(refuse, fields, ctx.inherited)
+    throw new Refusal(refuse)
   }
 
   /** A watch run goes on unqueued; its row is written at its end, with how long it ran. */

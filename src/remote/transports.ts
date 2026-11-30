@@ -2,14 +2,29 @@
 // apply) and push the history the same way; they differ in how the tree gets there and how the
 // script runs.
 //
-// RTEST (github.com/tomMoulard/rtest): its client syncs the tree to the server's mirror of this
-// checkout (ignored files and `.git` are never sent), copies it into a private run folder, runs the
-// script there behind the server's own queue, and deletes the run folder at the end. The mirror
-// STAYS on the server for the next run: that is why the send check runs before any call.
+// WHAT IS SENT: exactly the run's `send` (sendcheck.ts): the one list, staged in a folder of its
+// own. Neither transport looks at the tree itself.
 //
-// SSH: rsync sends the tree (ignored files and `.git` excluded, as rtest does) into a fresh run
-// folder under `dir` (default ~/.dvitest/runs), the script runs there in its own process group,
-// and the folder is deleted at the end. A run folder whose run is gone is deleted at the next start.
+// RTEST (github.com/tomMoulard/rtest): its client syncs the staged folder to the server's mirror of
+// that folder, copies it into a private run folder, runs the script there behind the server's own
+// queue, and deletes the run folder at the end. The mirror STAYS on the server for the next run:
+// that is why the send check runs before any call. rtest asks git what to leave out; it is pointed
+// at the tree's own git (GIT_DIR, and GIT_WORK_TREE = the staged folder), so it leaves out nothing
+// of the list (with no git, rtest reads `.gitignore` files itself, and would drop a tracked file
+// that a pattern matches).
+//
+// SSH: rsync sends the staged folder into a fresh run folder under `dir` (default ~/.dvitest/runs).
+// The run script goes over the session's stdin into a file only the user can read, next to the
+// folder (so no variable value is in an argument list on the target, and a shell's job line can
+// name only that file), and runs in its own process group; the folder and the script go at the
+// end. THE JANITOR, at every start: a run folder whose run is gone (its pid is dead) goes; one with
+// no pid (the connection was lost between the sync and the run) goes once its run id is an hour
+// old.
+//
+// KEEPALIVE: every ssh this starts (the probe, the history, the sync, the run; and rtest's own ssh,
+// through RTEST_SSH, with rtest's connection sharing off, so no shared connection made without it
+// is used) sends a keepalive a third of `answerMs` apart and gives up after three are missed: a
+// target that freezes ends its connection within four of those periods (ssh exits 255).
 //
 // CTRL-C: the run's signal makes the transport stop the run on the target and wait for it: rtest
 // closes the session's stdin and the server stops the run's process group; the ssh transport's
@@ -17,14 +32,27 @@
 //
 // THE HISTORY: HEAD and the default branch are pushed with `git push` over the same ssh, into a
 // bare repository on the target (made on first use), as refs/dvitest/<run>/head and .../base.
-import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { shellQuote } from './script.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
 
 const sshWords = (t: Target): string[] => t.ssh ?? ['ssh']
+
+/** One keepalive period for `answerMs`: a third of it, at least 1 s. */
+const period = (answerMs: number) => Math.max(1, Math.ceil(answerMs / 3000))
+
+/** The keepalive options of `answerMs`: one probe a period apart, three missed end the connection. */
+export function keepalive(answerMs: number): string[] {
+  return ['-o', `ServerAliveInterval=${period(answerMs)}`, '-o', 'ServerAliveCountMax=3']
+}
+
+/** The longest a frozen target keeps a connection open: four keepalive periods. */
+export const keepaliveBoundMs = (answerMs: number): number => 4 * period(answerMs) * 1000
+
+/** The ssh command and its options for every call: the user's words, no prompt, the keepalive. */
+const sshLine = (t: Target, answerMs: number): string[] => [...sshWords(t), '-o', 'BatchMode=yes', ...keepalive(answerMs)]
 
 interface Done {
   code: number
@@ -32,11 +60,12 @@ interface Done {
   stderr: string
 }
 
-/** Run a child; stderr goes to `onStderr` (or is kept), stdout is kept. The signal stops it. */
+/** Run a child; stderr goes to `onStderr` (or is kept), stdout is kept. The signal stops it.
+ *  `input` is written to its stdin, which then stays open (`keepStdin`). */
 function exec(
   cmd: string,
   args: string[],
-  o: { cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; onStderr?: (c: Buffer) => void; keepStdin?: boolean },
+  o: { cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; onStderr?: (c: Buffer) => void; keepStdin?: boolean; input?: Buffer },
 ): Promise<Done> {
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
@@ -48,6 +77,10 @@ function exec(
     }
     const out: Buffer[] = []
     let err = ''
+    if (o.input !== undefined) {
+      child.stdin?.on('error', () => {})
+      child.stdin?.write(o.input)
+    }
     child.stdout!.on('data', (c: Buffer) => out.push(c))
     child.stderr!.on('data', (c: Buffer) => {
       if (o.onStderr) o.onStderr(c)
@@ -72,17 +105,17 @@ function exec(
 
 /** Does the target answer? `ssh HOST true`, bounded by the caller. */
 async function sshProbe(t: Target, o: { answerMs: number; signal: AbortSignal }): Promise<void> {
-  const [cmd, ...pre] = sshWords(t)
+  const [cmd, ...pre] = sshLine(t, o.answerMs)
   const secs = Math.max(1, Math.ceil(o.answerMs / 1000))
-  const r = await exec(cmd!, [...pre, '-o', 'BatchMode=yes', '-o', `ConnectTimeout=${secs}`, t.host!, 'true'], { signal: o.signal })
+  const r = await exec(cmd!, [...pre, '-o', `ConnectTimeout=${secs}`, t.host!, 'true'], { signal: o.signal })
   if (o.signal.aborted) throw new Error(`no answer in ${secs} s`)
   if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || `ssh exited with ${r.code}`)
 }
 
 /** One command on the target over ssh; its stderr is kept for the reason line. */
-function sshRun(t: Target, script: string, signal: AbortSignal): Promise<Done> {
-  const [cmd, ...pre] = sshWords(t)
-  return exec(cmd!, [...pre, '-o', 'BatchMode=yes', t.host!, `bash -c ${shellQuote(script)}`], { signal })
+function sshRun(r: TransportRun, script: string): Promise<Done> {
+  const [cmd, ...pre] = sshLine(r.target, r.answerMs)
+  return exec(cmd!, [...pre, r.target.host!, `bash -c ${shellQuote(script)}`], { signal: r.signal })
 }
 
 const notReady = (r: TransportRun, why: string, code = 125): TransportResult => {
@@ -94,16 +127,23 @@ const notReady = (r: TransportRun, why: string, code = 125): TransportResult => 
 async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResult | null> {
   const t = r.target
   const g = shellQuote(r.gitDir)
-  const made = await sshRun(t, `${prepare}G=${g}; case $G in /*) ;; *) G="$HOME/$G" ;; esac; [ -d "$G/objects" ] || { mkdir -p "$G" && git init -q --bare "$G"; }`, r.signal)
+  const made = await sshRun(r, `${prepare}G=${g}; case $G in /*) ;; *) G="$HOME/$G" ;; esac; [ -d "$G/objects" ] || { mkdir -p "$G" && git init -q --bare "$G"; }`)
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
   if (made.code !== 0) return notReady(r, `the target could not keep the history (${made.stderr.trim().split('\n').pop() ?? made.code})`, made.code === 255 ? 255 : 125)
   if (r.history === null) return null
   const refs = [`+${r.history.head}:refs/dvitest/${r.run}/head`, ...(r.history.base === null ? [] : [`+${r.history.base.sha}:refs/dvitest/${r.run}/base`])]
-  const env = { ...process.env, GIT_SSH_COMMAND: sshWords(t).map(shellQuote).join(' ') + ' -o BatchMode=yes' }
+  const env = { ...process.env, GIT_SSH_COMMAND: sshLine(t, r.answerMs).map(shellQuote).join(' ') }
   const pushed = await exec('git', ['-C', r.top, 'push', '-q', '--no-verify', `${t.host!}:${r.gitDir}`, ...refs], { env, signal: r.signal })
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
-  if (pushed.code !== 0) return notReady(r, `the history push failed (${pushed.stderr.trim().split('\n').pop() ?? pushed.code})`)
+  if (pushed.code !== 0) return notReady(r, `the history push failed (${pushed.stderr.trim().split('\n').pop() ?? pushed.code})`, pushed.code === 255 ? 255 : 125)
   return null
+}
+
+/** This process's environment without git's own variables: a transport sets the ones it means. */
+function envWithoutGit(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_')) env[k] = v
+  return env
 }
 
 export function rtestTransport(): Transport {
@@ -114,22 +154,29 @@ export function rtestTransport(): Transport {
       const t = r.target
       const early = await pushHistory(r)
       if (early !== null) return early
-      const env: NodeJS.ProcessEnv = { ...process.env }
-      if (t.ssh !== undefined) env.RTEST_SSH = t.ssh.join(' ')
+      let gitDir: string
+      try {
+        gitDir = execFileSync('git', ['-C', r.top, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      } catch {
+        return notReady(r, 'the git folder of the tree could not be found')
+      }
+      // rtest sends the folder it is given (the staged list), and runs the script from the same
+      // place in it as the folder it is started from
+      const cwd = join(r.send.dir, relative(r.top, r.cwd))
+      mkdirSync(cwd, { recursive: true })
+      const env: NodeJS.ProcessEnv = {
+        ...envWithoutGit(),
+        GIT_DIR: gitDir,
+        GIT_WORK_TREE: r.send.dir,
+        RTEST_SSH: sshLine(t, r.answerMs).join(' '),
+        RTEST_NO_MUX: '1',
+      }
       // the client keeps the session's stdin open while it runs: no TTY, so the server stops the
       // run when it closes (a Ctrl-C here)
-      const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', r.top, '--', r.script], { cwd: r.cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
+      const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', r.send.dir, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
       return { code: res.code, stdout: res.stdout }
     },
   }
-}
-
-/** rsync's patterns for what git ignores, and `.git`: what rtest leaves out too. */
-async function excludes(top: string): Promise<string[]> {
-  const r = await exec('git', ['-C', top, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], {})
-  if (r.code !== 0) throw new Error('git ls-files failed')
-  const esc = (p: string) => p.replace(/[[\]*?\\]/g, (c) => `\\${c}`)
-  return ['.git', ...r.stdout.toString('utf8').split('\0').filter(Boolean).map((p) => `/${esc(p)}`)]
 }
 
 export function sshTransport(): Transport {
@@ -139,44 +186,48 @@ export function sshTransport(): Transport {
     async run(r) {
       const t = r.target
       const base = t.dir ?? '.dvitest/runs'
-      const rel = r.cwd === r.top ? '.' : r.cwd.slice(r.top.length + 1)
-      const D = `"$R"/${shellQuote(r.run)}`
-      // the runs folder, and the JANITOR: a run folder whose run is gone goes
-      const prepare = `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac; mkdir -p "$R" || exit 125; for p in "$R"/*.pid; do [ -e "$p" ] || continue; pid=$(cat "$p" 2>/dev/null); if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -rf "\${p%.pid}" "$p"; fi; done; `
+      const rel = r.cwd === r.top ? '.' : relative(r.top, r.cwd)
+      // the runs folder, and THE JANITOR: a run folder whose run is gone goes (its pid is dead; or
+      // it has no pid and its run id is over an hour old: the connection was lost after the sync)
+      const prepare = [
+        `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac; mkdir -p "$R" || exit 125`,
+        'old=$(( $(date +%s) - 3600 ))',
+        `for d in "$R"/*; do [ -d "$d" ] || continue; if [ -e "$d.pid" ]; then pid=$(cat "$d.pid" 2>/dev/null); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; else s=\${d##*/}; s=\${s%%-*}; case $s in ''|*[!0-9]*) continue ;; esac; [ "$((s / 1000))" -lt "$old" ] || continue; fi; rm -rf "$d" "$d.pid" "$d.sh"; done`,
+        `for p in "$R"/*.pid; do [ -e "$p" ] || continue; [ -d "\${p%.pid}" ] && continue; pid=$(cat "$p" 2>/dev/null); if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$p" "\${p%.pid}.sh"; fi; done; `,
+      ].join('; ')
       const early = await pushHistory(r, prepare)
       if (early !== null) return early
-      let tmp: string | null = null
-      try {
-        tmp = mkdtempSync(join(tmpdir(), 'dvitest-rsync-'))
-        const list = join(tmp, 'exclude')
-        writeFileSync(list, `${(await excludes(r.top)).join('\n')}\n`)
-        const [cmd, ...pre] = sshWords(t)
-        const dest = `${t.host!}:${base}/${r.run}/`
-        const sync = await exec('rsync', ['-rlpt', '--delete', `--exclude-from=${list}`, '-e', [cmd!, ...pre, '-o', 'BatchMode=yes'].map(shellQuote).join(' '), `${r.top}/`, dest], { signal: r.signal })
-        if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
-        if (sync.code !== 0) return notReady(r, `the tree could not be sent (${sync.stderr.trim().split('\n').pop() ?? sync.code})`, 255)
-      } finally {
-        if (tmp !== null) rmSync(tmp, { recursive: true, force: true })
-      }
-      // the wrapper: the run in its own process group; when this session's stdin closes (a
-      // Ctrl-C here, a lost connection), the group is stopped; the run folder goes at the end
+      const [cmd, ...pre] = sshLine(t, r.answerMs)
+      // EXACTLY THE STAGED LIST: the folder holds it and nothing else; a link stays a link (no -L)
+      const dest = `${t.host!}:${base}/${r.run}/`
+      const sync = await exec('rsync', ['-rlpt', '--delete', '-e', [cmd!, ...pre].map(shellQuote).join(' '), `${r.send.dir}/`, dest], { signal: r.signal })
+      if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
+      if (sync.code !== 0) return notReady(r, `the tree could not be sent (${sync.stderr.trim().split('\n').pop() ?? sync.code})`, 255)
+      // the wrapper: the script arrives on stdin, into a file only the user can read; the run in
+      // its own process group; when this session's stdin closes (a Ctrl-C here, a lost
+      // connection), the group is stopped; the run folder and the script go at the end
       const wrapper = [
         `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac`,
-        `D=${D}`,
+        `D="$R"/${shellQuote(r.run)}`,
         `[ -d "$D" ] || { echo 'dvitest: target not ready: the tree did not arrive' >&2; exit 125; }`,
         'echo $$ > "$D.pid"',
         `child=''; watcher=''`,
-        `cleanup() { [ -n "$watcher" ] && kill "$watcher" 2>/dev/null; [ -n "$child" ] && kill -TERM -- "-$child" 2>/dev/null; rm -rf "$D" "$D.pid"; }`,
+        `cleanup() { [ -n "$watcher" ] && kill "$watcher" 2>/dev/null; [ -n "$child" ] && kill -TERM -- "-$child" 2>/dev/null; rm -rf "$D" "$D.pid" "$D.sh"; }`,
         'trap cleanup EXIT',
         `trap 'exit 130' INT TERM HUP`,
+        // the script: its length in bytes, a newline, then the script
+        'IFS= read -r n || exit 125',
+        `case $n in ''|*[!0-9]*) exit 125 ;; esac`,
+        'mask=$(umask); umask 077; head -c "$n" > "$D.sh"; umask "$mask"',
+        `[ "$(( $(wc -c < "$D.sh") ))" = "$n" ] || { echo 'dvitest: target not ready: the run script did not arrive' >&2; exit 125; }`,
         // the session's stdin, kept for the watcher: a background job without job control reads
         // /dev/null instead
         'exec 4<&0',
         `cd "$D"/${shellQuote(rel)} || exit 125`,
         // job control only while the run starts, so it gets a process group of its own; off again
-        // at once, so bash prints no job lines (they would show the script)
+        // at once, so bash prints no job lines
         'set -m',
-        `bash -c ${shellQuote(r.script)} </dev/null &`,
+        'bash "$D.sh" </dev/null &',
         'child=$!',
         'set +m',
         `{ cat >/dev/null; kill -TERM -- "-$child" 2>/dev/null; } <&4 &`,
@@ -184,8 +235,8 @@ export function sshTransport(): Transport {
         'wait "$child"; rc=$?',
         'exit "$rc"',
       ].join('\n')
-      const [cmd, ...pre] = sshWords(t)
-      const res = await exec(cmd!, [...pre, '-o', 'BatchMode=yes', t.host!, `bash -c ${shellQuote(wrapper)}`], { signal: r.signal, onStderr: r.onStderr, keepStdin: true })
+      const input = Buffer.concat([Buffer.from(`${Buffer.byteLength(r.script)}\n`), Buffer.from(r.script)])
+      const res = await exec(cmd!, [...pre, t.host!, `bash -c ${shellQuote(wrapper)}`], { signal: r.signal, onStderr: r.onStderr, keepStdin: true, input })
       return { code: res.code, stdout: res.stdout }
     },
   }

@@ -13,7 +13,8 @@
 // 5. A result that is not whole is RED: the start fails with one line that names the target.
 //
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import { parseCLI, type TestSpecification } from 'vitest/node'
@@ -26,7 +27,7 @@ import { cacheDir, park, parkedUntil } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
-import { sendCheck } from './sendcheck.js'
+import { prepareSend, scanValues, type SendSet } from './sendcheck.js'
 import { defaultGitDir, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
 
@@ -36,6 +37,8 @@ interface VitestLike {
   config: Record<string, any> & { watch: boolean; reporters: unknown[]; root: string }
   projects?: { config: Record<string, any> }[]
   globTestSpecifications: (filters?: string[]) => Promise<TestSpecification[]>
+  /** Public since vitest 3: forget the spec lists globbed so far. */
+  clearSpecificationsCache?: (moduleId?: string) => void
   onClose: (fn: () => void) => void
 }
 
@@ -102,6 +105,40 @@ export function cliFilters(argv: readonly string[]): string[] | null {
   }
 }
 
+/** A folder for the staged list: one per checkout and per run at once, at the SAME path from run
+ *  to run (so a transport that keeps a mirror per folder, as rtest does, keeps one mirror per
+ *  slot, not one per run). Held with a kernel lock for the run, and emptied when it ends. */
+async function openStage(cache: string, top: string, key: string): Promise<{ dir: string; close: () => void }> {
+  const root = join(cache, 'stage', `${key}-${createHash('sha256').update(top).digest('hex').slice(0, 8)}`)
+  mkdirSync(root, { recursive: true })
+  try {
+    const { tryKernelLock } = await import('../queue/kernel-lock.js')
+    for (let i = 0; i < 32; i++) {
+      const lock = tryKernelLock(join(root, `${i}.lock`), { create: true })
+      if (lock.kind === 'contended') continue
+      if (lock.kind !== 'held') break
+      const slot = join(root, String(i))
+      // a run killed with its lock held left its tree: the lock is free again, the tree goes
+      rmSync(slot, { recursive: true, force: true })
+      const dir = join(slot, basename(top))
+      mkdirSync(dir, { recursive: true })
+      return {
+        dir,
+        close: () => {
+          rmSync(slot, { recursive: true, force: true })
+          lock.release()
+        },
+      }
+    }
+  } catch {
+    /* no lock: a folder of its own */
+  }
+  const slot = mkdtempSync(join(root, 'run-'))
+  const dir = join(slot, basename(top))
+  mkdirSync(dir)
+  return { dir, close: () => rmSync(slot, { recursive: true, force: true }) }
+}
+
 export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Record<string, any>, run: QueueRun): Promise<void> {
   const env = process.env
   const cache = cacheDir(env)
@@ -111,7 +148,15 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
   const internal = Array.isArray(vitest.config._cliFilters) ? (vitest.config._cliFilters as string[]) : null
   const parsed = cliFilters(process.argv)
   const filters = parsed ?? internal ?? []
-  const glob = async () => (specs ??= await vitest.globTestSpecifications(filters))
+  const glob = async () => {
+    if (specs === null) {
+      specs = await vitest.globTestSpecifications(filters)
+      // vitest keeps the list it globbed; a later plugin's configureVitest may still change what a
+      // project includes, so the list is not kept: a run that stays here globs again
+      vitest.clearSpecificationsCache?.()
+    }
+    return specs
+  }
   const choice = await chooseRoute(opts, runShape(vitest), {
     env,
     localTraits: [process.platform, process.arch],
@@ -128,8 +173,6 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
   const t0 = Date.now()
   const first = choice.targets[0]!
   const all = await glob()
-  // THE POLICY FIRST, with the target: a refusal throws, and nothing is sent
-  const fields = await run.askForRemote(all, first.name)
   const g = gitInfo(process.cwd())
   if (g === null) {
     say(`dvitest: this run stays here — the folder is not in a git work tree with a commit, so there is nothing to send`)
@@ -140,103 +183,139 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     say(`dvitest: this run stays here — it was started outside its git work tree`)
     return
   }
-  // THE SEND CHECK: names and rules, never a value
-  let check
-  try {
-    check = sendCheck(g.top)
-  } catch (e) {
-    say(`dvitest: this run stays here — the send check could not list the tree (${(e as Error).message.split('\n')[0]})`)
+  const stayHere = (why: string, journal: string) => {
+    say(`dvitest: this run stays here, not on target "${first.name}" — ${why}`)
+    run.keepHere(journal)
+  }
+  // THE VALUES of the allowed variables go through the same content scan as the files
+  const envOf = new Map(choice.targets.map((t) => [t.name, targetEnv(opts, t, env)]))
+  const values = scanValues([...envOf.values()].flat())
+  if (values.length > 0) {
+    const list = values.map((v) => `${v.name} (${v.rule})`).join(', ')
+    stayHere(`a variable's value looks like a credential: ${list}. Remove the name from env, or run here.`, `env: ${list}`)
     return
   }
-  if (check.findings.length > 0) {
-    const list = check.findings.map((f) => `${f.file} (${f.rule})`).join(', ')
-    say(`dvitest: this run stays here, not on target "${first.name}" — an untracked file that git does not ignore looks like a credential: ${list}. Ignore it in .gitignore, or move it out of the tree.`)
-    return
-  }
-  const shown = internal ?? filters
-  say(
-    `dvitest: sending ${all.length} test file${all.length === 1 ? '' : 's'}${shown.length > 0 ? ` (${shown.join(' ')})` : ''} to target "${first.name}"` +
-      (check.rtestignore && choice.targets.some((t) => t.transport === 'rtest') ? ' — a .rtestignore is in the tree: rtest sends less than git would' : ''),
-  )
-  const runId = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`
-  const up = cwdRel === '' ? '.' : cwdRel.split(/[\\/]/).map(() => '..').join('/')
-  const command = ['node', ...targetCommand(process.argv)]
+  const stage = await openStage(cache, g.top, g.key)
   const into = mkdtempSync(join(tmpdir(), 'dvitest-result-'))
-  const ctl = new AbortController()
-  const onSignal = () => ctl.abort()
-  // CTRL-C WAITS FOR THE TARGET: vitest's own handlers would exit at once and leave the run going
-  // on the target, so while the run is away they are set aside, and put back after it
-  const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
-  process.removeAllListeners('SIGINT')
-  process.removeAllListeners('SIGTERM')
-  process.on('SIGINT', onSignal)
-  process.on('SIGTERM', onSignal)
-  let cfg: QueueConfig | null = null
+  let keepInto = false
+  let after = null as (() => never) | null
   try {
-    cfg = queueConfig(opts.queue ?? {}, env)
-  } catch {
-    cfg = null
-  }
-  const history = { head: g.head, base: g.base }
-  let outcome
-  try {
-    outcome = await remoteRun(
-      {
-        opts,
-        targets: choice.targets,
-        top: g.top,
-        cwd: process.cwd(),
-        run: runId,
-        history,
-        gitDir: (t: Target) => defaultGitDir(t, g.key),
-        localVersion: vitest.version,
-        into,
-        script: (t: Target) =>
-          targetScript({
-            run: runId,
-            up,
-            history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head: g.head, base: g.base },
-            requires: { node: opts.requires?.node, tools: opts.requires?.tools },
-            install: opts.install,
-            env: targetEnv(opts, t, env),
-            localTop: g.top,
-            command,
-          }),
-      },
-      {
-        out: say,
-        stderr: (c) => process.stderr.write(c),
-        transportFor,
-        isParked: (name) => parkedUntil(cache, name, Date.now()) !== null,
-        park: (name, until) => park(cache, name, until),
-        now: Date.now,
-        signal: ctl.signal,
-      },
+    // THE SEND CHECK: the one list, staged and scanned; names and rules, never a value
+    let set: SendSet
+    try {
+      set = prepareSend(g.top, g.base?.sha ?? null, stage.dir)
+    } catch (e) {
+      say(`dvitest: this run stays here — the send check could not list the tree (${(e as Error).message.split('\n')[0]})`)
+      return
+    }
+    if (set.nested.length > 0) {
+      const list = set.nested.join(', ')
+      stayHere(`a nested git repository or submodule is in the tree, and is not sent: ${list}. Ignore it in .gitignore, or run here.`, `nested: ${list}`)
+      return
+    }
+    if (set.since === 'head') say(`dvitest: no remote branch to compare with — the files that differ from HEAD were scanned`)
+    if (set.findings.length > 0) {
+      const list = set.findings.map((f) => `${f.file} (${f.rule})`).join(', ')
+      stayHere(`a file that is not on the remote branch looks like a credential: ${list}. Ignore it in .gitignore, or move it out of the tree.`, `send check: ${list}`)
+      return
+    }
+    const shown = internal ?? filters
+    say(
+      `dvitest: sending ${all.length} test file${all.length === 1 ? '' : 's'}${shown.length > 0 ? ` (${shown.join(' ')})` : ''} to target "${first.name}"` +
+        (set.rtestignore && choice.targets.some((t) => t.transport === 'rtest') ? ' — a .rtestignore is in the tree: rtest sends less than git would' : ''),
     )
+    const runId = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`
+    const up = cwdRel === '' ? '.' : cwdRel.split(/[\\/]/).map(() => '..').join('/')
+    const command = ['node', ...targetCommand(process.argv)]
+    const ctl = new AbortController()
+    const onSignal = () => ctl.abort()
+    let cfg: QueueConfig | null = null
+    try {
+      cfg = queueConfig(opts.queue ?? {}, env)
+    } catch {
+      cfg = null
+    }
+    const history = { head: g.head, base: g.base }
+    // CTRL-C WAITS FOR THE TARGET: vitest's own handlers would exit at once and leave the run going
+    // on the target, so while the run is away they are set aside, and put back after it, on every
+    // path
+    const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
+    process.removeAllListeners('SIGINT')
+    process.removeAllListeners('SIGTERM')
+    process.on('SIGINT', onSignal)
+    process.on('SIGTERM', onSignal)
+    let outcome
+    try {
+      outcome = await remoteRun(
+        {
+          opts,
+          targets: choice.targets,
+          top: g.top,
+          cwd: process.cwd(),
+          run: runId,
+          history,
+          send: { dir: set.dir, files: set.files },
+          gitDir: (t: Target) => defaultGitDir(t, g.key),
+          localVersion: vitest.version,
+          into,
+          script: (t: Target) =>
+            targetScript({
+              run: runId,
+              up,
+              history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head: g.head, base: g.base },
+              requires: { node: opts.requires?.node, tools: opts.requires?.tools },
+              install: opts.install,
+              env: envOf.get(t.name) ?? [],
+              localTop: g.top,
+              command,
+            }),
+        },
+        {
+          out: say,
+          ask: (t) => run.askForRemote(all, t.name),
+          stderr: (c) => process.stderr.write(c),
+          transportFor,
+          isParked: (name) => parkedUntil(cache, name, Date.now()) !== null,
+          park: (name, until) => park(cache, name, until),
+          now: Date.now,
+          signal: ctl.signal,
+        },
+      )
+    } finally {
+      process.off('SIGINT', onSignal)
+      process.off('SIGTERM', onSignal)
+      for (const [sig, fns] of Object.entries(saved)) for (const fn of fns) process.on(sig, fn as () => void)
+    }
+    switch (outcome.kind) {
+      case 'local':
+        say(`dvitest: this run stays here — ${outcome.reason}`)
+        return
+      case 'refused':
+        return run.refuseRemote(outcome.message, outcome.fields)
+      case 'stopped': {
+        const target = outcome.target
+        // exit only after the folders are gone (process.exit does not run `finally`)
+        after = () => {
+          say(`dvitest: stopped — the run on target "${target}" was stopped`)
+          return process.exit(130)
+        }
+        return
+      }
+      case 'red':
+        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why }, fields: outcome.fields })
+        throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
+      case 'merged': {
+        keepInto = true
+        const cleanup = () => rmSync(into, { recursive: true, force: true })
+        vitest.config.mergeReports = outcome.blobDir
+        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, rc: outcome.rc, fields: outcome.fields, cfg })
+        vitest.onClose(cleanup)
+        process.once('exit', cleanup)
+      }
+    }
   } finally {
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
-    for (const [sig, fns] of Object.entries(saved)) for (const fn of fns) process.on(sig, fn as () => void)
-  }
-  const cleanup = () => rmSync(into, { recursive: true, force: true })
-  switch (outcome.kind) {
-    case 'local':
-      cleanup()
-      say(`dvitest: this run stays here — ${outcome.reason}`)
-      return
-    case 'stopped':
-      cleanup()
-      say(`dvitest: stopped — the run on target "${outcome.target}" was stopped`)
-      process.exit(130)
-      return
-    case 'red':
-      cleanup()
-      if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why }, fields })
-      throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
-    case 'merged':
-      vitest.config.mergeReports = outcome.blobDir
-      run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, rc: outcome.rc, fields, cfg })
-      vitest.onClose(cleanup)
-      process.once('exit', cleanup)
+    stage.close()
+    if (!keepInto) rmSync(into, { recursive: true, force: true })
+    if (after !== null) after()
   }
 }

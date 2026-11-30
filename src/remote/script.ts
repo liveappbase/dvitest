@@ -51,7 +51,6 @@ export function mapWord(word: string, localTop: string): string {
     .join('"$T"')
 }
 
-const REF = /^[A-Za-z0-9._/-]+$/
 const SHA = /^[0-9a-f]{40,64}$/
 
 export function targetScript(p: ScriptParts): string {
@@ -78,9 +77,9 @@ export function targetScript(p: ScriptParts): string {
   for (const t of p.requires.tools ?? []) lines.push(`command -v ${q(t)} >/dev/null 2>&1 || notready ${q(`${t} is not on the PATH`)}`)
   const h = p.history
   if (h !== null) {
-    if (!SHA.test(h.head) || (h.base !== null && (!SHA.test(h.base.sha) || !REF.test(h.base.name))) || (h.branch !== null && !REF.test(h.branch))) {
-      throw new Error('dvitest: a ref name or sha that cannot be passed on')
-    }
+    // a branch name is any name git allows (`fix/#12`, `a+b`): it is quoted like every word, never
+    // checked against a narrower set. A sha is checked: it goes in unquoted.
+    if (!SHA.test(h.head) || (h.base !== null && !SHA.test(h.base.sha))) throw new Error('dvitest: a sha that cannot be passed on')
     lines.push(
       `G=${q(h.gitDir)}`,
       'case $G in /*) ;; *) G="$HOME/$G" ;; esac',

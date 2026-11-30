@@ -194,7 +194,7 @@ reporters. A target is reached through a transport: `rtest`
 plugins: [dvitest({
   targets: [
     { name: 'box', transport: 'rtest', host: 'rtest', traits: ['linux'] },
-    { name: 'mac', transport: 'ssh', host: 'me@mac.example', traits: ['darwin'] },
+    { name: 'other', transport: 'ssh', host: 'runner@build.example', traits: ['darwin'] },
   ],
   install: 'npm ci',          // run on the target before the tests
   env: ['LOG_LEVEL'],         // more variables a target run gets
@@ -225,9 +225,14 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
 
 ### What a target gets
 
-- The tree as it is now: tracked files and the files git does not ignore, uncommitted changes
-  included. Never an ignored file, never `.git`. A link is sent as a link: what it points to
-  outside the tree is not sent.
+- The tree as it is now, as ONE list that git makes: the tracked files that are in the tree
+  (uncommitted changes included; a deleted file is not sent) and the untracked files git does not
+  ignore. Never an ignored file, never `.git`. The list is copied into a folder of its own, that
+  copy is what the send check reads, and that copy is what the transport sends: nothing else of
+  the tree. A link is sent as a link: what it points to outside the tree is not sent.
+- A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here (this
+  version sends none; one line names its path). One inside an ignored folder is not sent and does
+  not stop the run.
 - The git history the tests need: HEAD and the default branch are pushed (`git push` over the
   same ssh) into a repository dvitest keeps on the target, and `.git` is rebuilt from it: HEAD
   on the same branch name, the default branch as `origin/<name>`. Set `history: false` on a
@@ -235,15 +240,25 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
 - An environment made ONLY from an allowlist: `TZ`, `LANG`, `LC_ALL`, `NO_COLOR`, `FORCE_COLOR`,
   `TERM`, the names in `env`, and a target's own fixed `env` values. A name that looks like a
   credential (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`, `COOKIE`, `SESSION`) is
-  refused, also when it is listed: the config fails to load and names it, never its value. The
-  values travel in the script the target runs, so they are never secrets. A transport may add its
-  own (rtest sets `CI=true` and its cache folders).
+  refused, also when it is listed: the config fails to load and names it, never its value. Each
+  VALUE goes through the same content scan as the files: a value that looks like a credential (a
+  password in a URL, a token) keeps the run here, and the line and the journal row name the
+  variable and the rule, never the value. A transport may add its own (rtest sets `CI=true` and
+  its cache folders).
+- Values can still be seen by other users of either machine: rtest passes the script (and so the
+  values) as a command-line argument, which `ps` shows here and on the target. The ssh transport
+  sends the script over the connection into a file only the user can read, so on the target it is
+  not in an argument list. Never list a variable whose value is a secret.
 - The project's `install` command, run in the folder vitest was started from.
 
 ### The send check
 
-Before anything is sent, dvitest looks at the untracked files git does not ignore. When one has
-a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
+Before anything is sent, dvitest scans every file of the list whose content is NOT on the remote
+branch yet: what differs from the merge base of HEAD and the default branch's remote ref (a commit
+that is not pushed yet included), what is staged or changed, files git is told not to look at
+(`assume-unchanged`, `skip-worktree`), and every untracked file. A file that is on the remote
+branch already is shared already, and is not scanned. With no remote ref, what differs from HEAD
+is scanned, and one line says so. When a scanned file has a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
 `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.netrc`, `.pgpass`, `credentials*`, `*secret*`, `*token*`)
 or its CONTENT looks like a credential (a private key block, a GitHub, GitLab, Slack, npm,
 Stripe or Google token, an AWS key id, a JSON web token, a password in a URL, an assigned
@@ -252,7 +267,8 @@ value. Ignore the file in `.gitignore`, or move it out of the tree. A file over 
 scanned, and keeps the run here too. A `.rtestignore` in the tree is named in the first line:
 the rtest transport then sends less than git would.
 
-rtest keeps a mirror of the tree on its server after the run, so this check is the only wall.
+rtest keeps a mirror of what it was sent on its server after the run, so this check is the only
+wall.
 
 ### The slot and the journal
 
@@ -263,9 +279,12 @@ here. A run on a target never goes on to another target.
 
 Every remote run writes ONE row here, `remote: "<target>"`, with its file count (`specs`), your
 `annotate` fields and `resultS` (from the route decision to the result here), and no hold row.
-Your `policy` is asked BEFORE anything is sent, with `ctx.target` set: a refusal stops the run,
-and nothing leaves. On the target, the policy is asked again, as for a local run there
-(`DVITEST_ROLE=target` is set).
+Your `policy` is asked for EACH target before anything is sent to it, with `ctx.target` set. A
+target it refuses gets nothing, and the next target is asked; when every target is refused, the run
+is refused (one `refused` row), and nothing leaves. On the target, the policy is asked again, as
+for a local run there (`DVITEST_ROLE=target` is set). The file count the route and the policy see
+is counted before the plugins after dvitest() have run: such a plugin can change which files run,
+but not the route or the count the policy saw.
 
 If a vitest version ran the run here although the plugin redirected it into the merge, the row
 says `redirectFailed: true` and one line says so.
@@ -280,20 +299,31 @@ says `redirectFailed: true` and one line says so.
   install failed. Each move says why in one line. The run has started once the target's queue
   admitted it.
 - Once it started there is no automatic retry, on any target: a retry hides flaky tests.
+- A target that stops answering after the run started (it froze, the network went) ends the run
+  RED: every ssh connection sends a keepalive every `answerMs / 3` (at least 1 s) and gives up
+  after three missed, so the run ends within `4 × answerMs / 3` of the last answer (40 s with the
+  default 30 s), and the target is parked.
 - A run whose exit code or report does not come back (no report, a report that does not parse,
   a report of another vitest version, a lost connection) is RED and names the target. A target
   that exits non-zero with a report that has no failure is RED too.
-- The target's run folder is removed when the run ends; the ssh transport removes a run folder
-  whose run is gone at the next start, and rtest's own janitor does the same.
-- Ctrl-C stops the run on the target, waits for it, and exits with 130.
+- The target's run folder is removed when the run ends. At the next start, the ssh transport
+  removes a run folder whose run is gone, and one that never started (the connection was lost
+  after the sync) once it is an hour old; rtest's own janitor does the same for rtest.
+- Here, the staged copy and the temp folders are removed on every path: a result, a red result,
+  an error, Ctrl-C.
+- Ctrl-C closes the connection to the target, which then stops the run's processes there; this
+  process waits for its transport to end (not for the target to report back) and exits with 130.
 
 ### Transports
 
-- `rtest`: the `rtest` client (or `rtest: '/path/to/rtest'`) syncs the tree and runs the run
-  behind the server's own queue. `host` is its `-H` destination; `ssh: ['ssh', '-p', '2222']`
-  becomes its `RTEST_SSH`. The history goes to `/work/caches/dvitest/git/` on the server.
-- `ssh`: rsync sends the tree into `dir` (default `~/.dvitest/runs`) and the run runs there in a
-  process group of its own. The target needs bash, git, rsync, tar and Node.js.
+- `rtest`: the `rtest` client (or `rtest: '/path/to/rtest'`) syncs the staged copy and runs the
+  run behind the server's own queue. `host` is its `-H` destination; `ssh: ['ssh', '-p', '2222']`
+  becomes its `RTEST_SSH`, with the keepalive options added and rtest's connection sharing off
+  (`RTEST_NO_MUX=1`). The staged copy is at the same path from run to run (one per run at once),
+  so the server keeps one mirror per such path. The history goes to `/work/caches/dvitest/git/`
+  on the server.
+- `ssh`: rsync sends the staged copy into `dir` (default `~/.dvitest/runs`) and the run runs there
+  in a process group of its own. The target needs bash, git, rsync, tar and Node.js.
 - An object with `probe(target, { answerMs, signal })` and `run(request)` is a transport too (see
   `Transport` in the types).
 
