@@ -4,8 +4,8 @@ A drop-in pool for [vitest](https://vitest.dev) 5.
 
 Status: early. It hands every test file to vitest's own `forks` or `threads` worker, so results
 are the same as with vitest's default pool. On top of that it has a machine-wide run queue with
-a fast lane for small runs. Remote runs and split runs are planned. Nothing is published to npm
-yet.
+a fast lane for small runs, and it can send a whole run to another machine (remote runs, below).
+Split runs are planned. Nothing is published to npm yet.
 
 ## Install
 
@@ -183,6 +183,122 @@ watch run.
 
 The queue itself is also exported, for a tool that wants to hold a slot around other work:
 `import { admit, queueConfig } from 'dvitest/queue'`.
+
+## Remote runs
+
+A whole run can go to another machine, a TARGET, and its result comes back to your own
+reporters. A target is reached through a transport: `rtest`
+([github.com/tomMoulard/rtest](https://github.com/tomMoulard/rtest)) or plain `ssh` with rsync.
+
+```js
+plugins: [dvitest({
+  targets: [
+    { name: 'box', transport: 'rtest', host: 'rtest', traits: ['linux'] },
+    { name: 'mac', transport: 'ssh', host: 'me@mac.example', traits: ['darwin'] },
+  ],
+  install: 'npm ci',          // run on the target before the tests
+  env: ['LOG_LEVEL'],         // more variables a target run gets
+  requires: { node: '24', tools: ['git'] },
+})],
+```
+
+Then send a run:
+
+```sh
+DVITEST_TARGET=box npx vitest run tests/a.test.ts
+```
+
+### Where a run goes
+
+- `route: 'manual'` (the default): a run goes to the target that `DVITEST_TARGET` names. Without
+  it, the run is local and nothing is said.
+- `route: 'auto'`: a run goes to the first healthy target ONLY when every local slot of the queue
+  is held. With a free local slot it stays here, because a small local run with a free slot ends
+  sooner than the fixed cost of a remote run.
+- `requires.traits`: a run goes only to a target that has all of them. Under `auto`, a run that
+  needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
+  its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).
+- ALWAYS LOCAL: watch mode, `--ui`, `-u`, coverage, `--merge-reports`, `--standalone`, browser
+  mode, typecheck mode, a `blob` reporter given here, any command that is not a run (`vitest
+  list`, `vitest bench`), a run that a test starts (a nested run), `DVITEST_LOCAL=1`, and every run
+  when no target is configured or `route: 'local'`.
+
+### What a target gets
+
+- The tree as it is now: tracked files and the files git does not ignore, uncommitted changes
+  included. Never an ignored file, never `.git`. A link is sent as a link: what it points to
+  outside the tree is not sent.
+- The git history the tests need: HEAD and the default branch are pushed (`git push` over the
+  same ssh) into a repository dvitest keeps on the target, and `.git` is rebuilt from it: HEAD
+  on the same branch name, the default branch as `origin/<name>`. Set `history: false` on a
+  target to skip it.
+- An environment made ONLY from an allowlist: `TZ`, `LANG`, `LC_ALL`, `NO_COLOR`, `FORCE_COLOR`,
+  `TERM`, the names in `env`, and a target's own fixed `env` values. A name that looks like a
+  credential (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`, `COOKIE`, `SESSION`) is
+  refused, also when it is listed: the config fails to load and names it, never its value. The
+  values travel in the script the target runs, so they are never secrets. A transport may add its
+  own (rtest sets `CI=true` and its cache folders).
+- The project's `install` command, run in the folder vitest was started from.
+
+### The send check
+
+Before anything is sent, dvitest looks at the untracked files git does not ignore. When one has
+a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
+`id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.netrc`, `.pgpass`, `credentials*`, `*secret*`, `*token*`)
+or its CONTENT looks like a credential (a private key block, a GitHub, GitLab, Slack, npm,
+Stripe or Google token, an AWS key id, a JSON web token, a password in a URL, an assigned
+secret), the run does not go: it runs here, and one line names the file and the rule, never the
+value. Ignore the file in `.gitignore`, or move it out of the tree. A file over 8 MB is not
+scanned, and keeps the run here too. A `.rtestignore` in the tree is named in the first line:
+the rtest transport then sends less than git would.
+
+rtest keeps a mirror of the tree on its server after the run, so this check is the only wall.
+
+### The slot and the journal
+
+A remote run takes ONE slot, in the target's own queue (the run on the target is admitted there,
+with its own spec count), and none here: this machine only merges the result into your reporters
+(vitest's `--merge-reports`, started by the plugin), so no globalSetup and no test worker runs
+here. A run on a target never goes on to another target.
+
+Every remote run writes ONE row here, `remote: "<target>"`, with its file count (`specs`), your
+`annotate` fields and `resultS` (from the route decision to the result here), and no hold row.
+Your `policy` is asked BEFORE anything is sent, with `ctx.target` set: a refusal stops the run,
+and nothing leaves. On the target, the policy is asked again, as for a local run there
+(`DVITEST_ROLE=target` is set).
+
+If a vitest version ran the run here although the plugin redirected it into the merge, the row
+says `redirectFailed: true` and one line says so.
+
+### Failures
+
+- A target that does not answer within 30 s is parked for 10 minutes (`health: { answerMs,
+  parkMs }`). The park list is a file in `DVITEST_CACHE_DIR`, else `$XDG_CACHE_HOME/dvitest`,
+  else `~/.cache/dvitest`.
+- A run moves to the next target, and then runs here, ONLY BEFORE IT STARTED on a target: not
+  reachable, not ready (a missing tool or Node.js version from `requires`), the history or the
+  install failed. Each move says why in one line. The run has started once the target's queue
+  admitted it.
+- Once it started there is no automatic retry, on any target: a retry hides flaky tests.
+- A run whose exit code or report does not come back (no report, a report that does not parse,
+  a report of another vitest version, a lost connection) is RED and names the target. A target
+  that exits non-zero with a report that has no failure is RED too.
+- The target's run folder is removed when the run ends; the ssh transport removes a run folder
+  whose run is gone at the next start, and rtest's own janitor does the same.
+- Ctrl-C stops the run on the target, waits for it, and exits with 130.
+
+### Transports
+
+- `rtest`: the `rtest` client (or `rtest: '/path/to/rtest'`) syncs the tree and runs the run
+  behind the server's own queue. `host` is its `-H` destination; `ssh: ['ssh', '-p', '2222']`
+  becomes its `RTEST_SSH`. The history goes to `/work/caches/dvitest/git/` on the server.
+- `ssh`: rsync sends the tree into `dir` (default `~/.dvitest/runs`) and the run runs there in a
+  process group of its own. The target needs bash, git, rsync, tar and Node.js.
+- An object with `probe(target, { answerMs, signal })` and `run(request)` is a transport too (see
+  `Transport` in the types).
+
+Not yet: `dvitest targets --check`, a remote run from `dvitest run` without the plugin in the
+config, `vitest related` on a target, and a run split across targets.
 
 ## Known differences from the default pool
 
