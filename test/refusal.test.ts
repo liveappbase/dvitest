@@ -43,7 +43,7 @@ const admitAll = (): Decision => 'admit'
 function make(seam: QueuePluginOptions, deps: Partial<RunDeps> = {}) {
   const lines: string[] = []
   const run = new QueueRun({ config: { watch: false } }, seam, {
-    tracker: { started: 0, stops: new Set() },
+    tracker: { started: 0 },
     globalSetupRan: () => false,
     out: (l) => lines.push(l),
     ...deps,

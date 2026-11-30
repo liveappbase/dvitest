@@ -43,9 +43,8 @@ const WORKERS: Record<DvitestWorker, new (options: PoolOptions) => PoolWorker> =
 const MARKER_SETUP = (): string => fileURLToPath(new URL('./global-setup.js', import.meta.url))
 
 /**
- * Wrap a vitest worker: name it dvitest, and count its start and its stop for the queue (the
- * queue checks that no worker started before its admission, and in watch mode it waits for this
- * run's worker stops before it gives the slot back).
+ * Wrap a vitest worker: name it dvitest, and count its start for the queue (the queue checks that
+ * no worker started before its admission).
  */
 function track(inner: PoolWorker): PoolWorker {
   // vitest reuses a worker (isolate: false) only when the worker's name equals the task's pool
@@ -53,19 +52,9 @@ function track(inner: PoolWorker): PoolWorker {
   Object.defineProperty(inner, 'name', { value: POOL_NAME, enumerable: true })
   const workers = tracker()
   const start = inner.start.bind(inner)
-  const stop = inner.stop.bind(inner)
   inner.start = () => {
     workers.started++
     return start()
-  }
-  inner.stop = () => {
-    const p = stop()
-    workers.stops.add(p)
-    const done = (): void => {
-      workers.stops.delete(p)
-    }
-    p.then(done, done)
-    return p
   }
   return inner
 }

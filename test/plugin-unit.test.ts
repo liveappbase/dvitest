@@ -1,16 +1,18 @@
 // Pins, at function level, what the plugin's admission does when vitest's hooks come in an order
 // it does not rely on (cell 14): a globalSetup has run, or a dvitest worker has started, before
 // the admission. It still admits (fail open), journals `late: true` and prints ONE warning line.
-// Also: a queue module that cannot load lets the run go on, and says so once. In watch mode a
-// rerun that took no slot does not make the next admitted rerun late (review P3-1). The public
+// Also: a queue module that cannot load lets the run go on, and says so once. The order check is
+// made at the first admission of a start only: a later admission of the same start (a big run
+// after a fast-lane run) is not late because of the earlier run's workers. Watch mode takes no
+// slot: every start gets min(files, 2) workers, the policy sees `watch: true` and can refuse, and
+// each run writes one row with its file count and how long it ran (round 3). The public
 // seam is bounded: an async annotate is awaited, and an annotate or a policy that never answers
 // is cut after the seam bound, the run admitted and the error kind journaled (review P3-2).
-import { rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
-import { QueueRun, type QueuePluginOptions, type RunDeps, type WorkerTracker } from '../src/plugin.js'
-import { HELD_ENV, readAdmits } from '../src/queue/index.js'
+import { QueueRun, type QueuePluginOptions, type RunDeps, type SeamContext, type WorkerTracker } from '../src/plugin.js'
+import { acquireSlot, HELD_ENV, readAdmits, readHolds, type Slot } from '../src/queue/index.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
+import { probe, sleep, slotFile } from './support/queue.js'
 
 afterAll(cleanupFixtures)
 
@@ -28,7 +30,7 @@ const spec = (n: number) =>
 function harness(deps: Partial<RunDeps> = {}, o: { watch?: boolean; seam?: QueuePluginOptions } = {}) {
   const dir = tempDir()
   const lines: string[] = []
-  const tracker: WorkerTracker = deps.tracker ?? { started: 0, stops: new Set() }
+  const tracker: WorkerTracker = deps.tracker ?? { started: 0 }
   const run = new QueueRun({ config: { watch: o.watch === true } }, { queue: { dir, budget: 1, pollMs: 50 }, ...o.seam }, {
     tracker,
     globalSetupRan: () => false,
@@ -84,37 +86,108 @@ describe('fail open: the queue cannot load', () => {
   })
 })
 
-describe('P3-1: watch mode, a rerun that took no slot', () => {
-  /** A first run that is bypassed (the slots folder is a file) and starts 2 workers. */
-  async function bypassedFirstRun() {
-    const h = harness({}, { watch: true })
-    writeFileSync(join(h.dir, 'slots'), 'not a folder')
-    await h.run.onTestRunStart(spec(2))
-    h.tracker.started += 2
-    await h.run.onTestRunEnd()
-    rmSync(join(h.dir, 'slots'))
-    expect(readAdmits(h.dir, 0), 'the first run was bypassed').toEqual([expect.objectContaining({ bypassed: true })])
-    return h
-  }
+/** Another run of the machine holds this slot (in this process, on its own descriptor). */
+const slots: Slot[] = []
+afterEach(() => {
+  for (const x of slots.splice(0)) x.release()
+})
+function hold(dir: string, o: { budget: number; fast?: boolean }): Slot {
+  const x = acquireSlot(dir, { budget: o.budget, fast: o.fast, label: 'another run' })
+  if (x === null || x.bypassed === true) throw new Error('could not take the slot for the cell')
+  slots.push(x)
+  return x
+}
 
-  it('the next rerun, which can use the queue, is not journaled late and prints no warning', async () => {
-    const h = await bypassedFirstRun()
-    await h.run.onTestRunStart(spec(1))
+describe('the order check is made at the first admission only', () => {
+  it('a later admission of the same start (a big run after a fast-lane run) is not late because of the earlier run\'s workers', async () => {
+    const h = harness()
+    const normal = hold(h.dir, { budget: 1 })
+    await h.run.onTestRunStart(spec(2))
+    // the fast-lane run starts its workers
+    h.tracker.started += 2
+    const big = h.run.onTestRunStart(spec(12))
+    await sleep(100)
+    normal.release()
+    await big
     const rows = readAdmits(h.dir, 0)
-    expect(rows).toHaveLength(2)
-    expect(rows[1]).toMatchObject({ bypassed: false, slot: 'normal', specs: 1 })
+    expect(rows.map((r) => r.slot)).toEqual(['fast', 'normal'])
     expect(rows[1]!.late).toBeUndefined()
     expect(h.lines.filter((l) => l.includes('late'))).toEqual([])
-    await h.run.onTestRunEnd()
+  })
+})
+
+/** n specs of ONE project, so a cell can read the project's worker count. */
+function oneProject(maxWorkers: number) {
+  const project = { config: { maxWorkers } }
+  return { project, spec: (n: number) => Array.from({ length: n }, (_, i) => ({ moduleId: `/x/f${i}.test.mjs`, project })) as never[] }
+}
+
+describe('watch mode: no slot; the cap, the policy and one row per run', () => {
+  it('three runs write three rows, each with its file count and how long it ran, and take no slot', async () => {
+    const h = harness({}, { watch: true })
+    const p = oneProject(4)
+    for (const [n, ms] of [[1, 100], [2, 300], [3, 500]] as const) {
+      await h.run.onTestRunStart(p.spec(n))
+      await sleep(ms)
+      await h.run.onTestRunEnd()
+    }
+    const rows = readAdmits(h.dir, 0)
+    expect(rows.map((r) => r.specs)).toEqual([1, 2, 3])
+    for (const r of rows) expect(r).toMatchObject({ kind: 'vitest', watch: true, unqueued: true, bypassed: false })
+    for (const r of rows) expect(r.slot).toBeUndefined()
+    const took = rows.map((r) => r.durationS as number)
+    expect(took[0]).toBeGreaterThanOrEqual(0.1)
+    expect(took[1]).toBeGreaterThanOrEqual(0.3)
+    expect(took[2]).toBeGreaterThanOrEqual(0.5)
+    expect(took[2]).toBeLessThan(1.5)
+    expect(readHolds(h.dir, 0)).toEqual([])
+    expect(['slot-0', 'fast-0'].map((n) => probe(slotFile(h.dir, n))).filter((x) => x === 'held')).toEqual([])
+    expect(process.env[HELD_ENV]).toBeUndefined()
+    expect(h.lines.filter((l) => l.includes('watch mode is not queued')), 'one line').toHaveLength(1)
   })
 
-  it('CONTROL: a worker that starts after that run ended and before the next admission is still late', async () => {
-    const h = await bypassedFirstRun()
-    h.tracker.started += 1
-    await h.run.onTestRunStart(spec(1))
-    expect(readAdmits(h.dir, 0)[1]).toMatchObject({ late: true })
-    expect(h.lines.filter((l) => l.includes('late'))).toHaveLength(1)
+  it('a run that starts while another runs is timed from that run\'s end, not from its own start', async () => {
+    const h = harness({}, { watch: true })
+    const p = oneProject(4)
+    await h.run.onTestRunStart(p.spec(2))
+    await sleep(300)
+    // vitest runs the second run after the first one has ended
+    await h.run.onTestRunStart(p.spec(1))
+    await sleep(300)
     await h.run.onTestRunEnd()
+    await sleep(100)
+    await h.run.onTestRunEnd()
+    const took = readAdmits(h.dir, 0).map((r) => r.durationS as number)
+    expect(took[0]).toBeGreaterThanOrEqual(0.6)
+    expect(took[1]).toBeLessThan(0.5)
+  })
+
+  it('the cap: every start sets min(files, 2) workers on its projects, whatever an earlier start set', async () => {
+    const h = harness({}, { watch: true })
+    const p = oneProject(4)
+    const seen: number[] = []
+    for (const n of [1, 5, 2, 12]) {
+      await h.run.onTestRunStart(p.spec(n))
+      seen.push(p.project.config.maxWorkers)
+      await h.run.onTestRunEnd()
+    }
+    expect(seen).toEqual([1, 2, 2, 2])
+  })
+
+  it('CONTROL: run mode on a normal slot keeps the configured worker count', async () => {
+    const h = harness()
+    const p = oneProject(4)
+    await h.run.onTestRunStart(p.spec(12))
+    expect(p.project.config.maxWorkers).toBe(4)
+  })
+
+  it('the policy sees watch: true, and a refusal refuses: one refused row, no slot', async () => {
+    const seen: SeamContext[] = []
+    const h = harness({}, { watch: true, seam: { policy: (_s, ctx) => { seen.push(ctx); return { refuse: 'no watch here' } } } })
+    await expect(h.run.onTestRunStart(spec(2))).rejects.toThrow('no watch here')
+    expect(seen.map((c) => c.watch)).toEqual([true])
+    expect(readAdmits(h.dir, 0)).toEqual([expect.objectContaining({ refused: true, refusal: 'no watch here', watch: true })])
+    expect(probe(slotFile(h.dir, 'slot-0'))).not.toBe('held')
   })
 })
 

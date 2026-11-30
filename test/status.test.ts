@@ -1,6 +1,7 @@
 // Pins `dvitest status` (cell 9) on a queue dir with known contents: the held slots with their
 // kind (normal, overflow, fast), each holder's pid and label; the runs waiting; and the last 24 h
-// of waits from the journal; a refused run is counted on its own line, never as an admission.
+// of waits from the journal; a refused run and a watch run (not queued) are each counted on a line
+// of their own, never as an admission.
 // A live holder's pid is shown as alive and NOT checked for reuse (a pid can be reused by another process; status does not tell them apart); a holder whose pid is
 // gone says so. CONTROL: an empty queue dir says that nothing is held, nobody waits
 // and nothing was admitted.
@@ -9,6 +10,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { recordAdmit } from '../src/queue/index.js'
+import { recordWatch } from '../src/queue/record.js'
 import { cleanupFixtures, REPO } from './support/fixture.js'
 import { holder, killChildren, queueDir, slotFile, waiter, waitFor } from './support/queue.js'
 
@@ -71,6 +73,16 @@ describe('cell 9: dvitest status', () => {
     const s = status(dir)
     expect(s.out).toContain('last 24h: 2 admissions, 1 of them waited')
     expect(s.out).toMatch(/refused:\s+1\s/)
+  })
+
+  it('watch runs are counted on a line of their own, with their run time, never as admissions', () => {
+    const dir = queueDir()
+    recordAdmit(dir, row(60_000, 5))
+    recordWatch(dir, 1, 'vitest', Date.now() - 50_000, 12_000, { specs: 3 })
+    recordWatch(dir, 1, 'vitest', Date.now() - 40_000, 8_000, { specs: 1 })
+    const s = status(dir)
+    expect(s.out).toContain('last 24h: 1 admission, 1 of them waited')
+    expect(s.out).toMatch(/watch:\s+2 runs, 20s\s/)
   })
 
   it('CONTROL: with no refusal there is no refused line', () => {

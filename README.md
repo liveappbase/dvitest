@@ -79,17 +79,20 @@ number of runs use the machine at full speed and makes the next run wait.
 - THE FAST LANE: a small run (1 to 10 test files, counted from the files vitest resolved) takes
   a free slot, or else its own fast-lane slot, so it does not wait behind big runs. A run on the
   fast lane gets at most 2 workers. A run that is not small never takes the fast lane.
-- Watch mode: an idle watcher holds no slot. Each rerun waits for a slot like any run.
+- WATCH MODE IS NOT QUEUED. A watch run takes no slot and starts at once. It gets at most 2
+  workers on every run, also after a config edit restarts vitest, and it says so in one line.
+  Each watch run writes one `admits.jsonl` row when it ends: `watch: true, unqueued: true`, its
+  file count (`specs`) and how long it ran (`durationS`), so you can add up the machine time of
+  watch runs. A bare `vitest` with no TTY (how an agent or CI starts it) runs in run mode, and is
+  queued.
 - A run that cannot use the queue (for example, a queue folder it cannot write) goes on, and
   says so once.
 - A test run started by an admitted run (for example, a test that runs vitest) takes no slot of
   its own: `DVITEST_QUEUE_HELD=1` tells it that an ancestor holds one.
-- Watch mode after a config-file edit: vitest restarts, and the queue is added again, so each
-  rerun still waits for a slot.
 - A project with its own config file is admitted with the run, but the plugin's pool does not
-  reach it: in watch mode the release does not wait for its workers, and the fast lane's
-  2-worker cap is not tested on it. Not yet run with the queue: the threads worker in watch mode,
-  browser mode, typecheck mode and `vitest related`.
+  reach it: the 2-worker cap of the fast lane and of watch mode is not tested on it. Not yet run
+  with the queue: the threads worker in watch mode, browser mode, typecheck mode and
+  `vitest related`.
 
 Settings, each as an option or an environment variable (the option wins):
 
@@ -118,12 +121,16 @@ that it is the same process: a pid can be reused.
 The queue folder keeps two journals, one JSON line per row: `admits.jsonl` (when each run got
 its slot, how long it waited, which slot) and `holds.jsonl` (how long it held it). A run that
 was killed writes no `holds.jsonl` row. A run that a policy refused writes one `admits.jsonl` row
-with `refused: true` and the message in `refusal`, and no `holds.jsonl` row.
+with `refused: true` and the message in `refusal`, and no `holds.jsonl` row. A watch run writes
+one `admits.jsonl` row (see above) and no `holds.jsonl` row; `dvitest status` counts watch runs
+and their time on a line of their own.
 
-A vitest process holds at most one slot. In watch mode, a run that starts while another one
-still waits for a slot (a key, or a file saved during the wait) joins that wait, and the slot is
-given back when the last of them has ended. A config edit or `vitest.close()` during a wait
-stops the wait.
+A vitest start holds at most one slot. Through the API or the UI's rerun button, a run can start
+while another runs or waits: a run that starts during a wait joins that wait, and a run that
+starts while a slot is held shares it. A run of more than 10 files never runs on the fast lane:
+if the fast lane is the slot held, it waits for a normal slot, and the fast lane is given back.
+The slot goes back when vitest closes. A config edit or `vitest.close()` during a wait stops the
+wait.
 
 ### A project's own rules
 
@@ -143,7 +150,9 @@ does not answer in time, the run is admitted and the journal row names the kind 
 (`annotateError` or `policyError`; `TimeoutError` when it did not answer). A policy that did not
 answer also prints one line.
 
-The policy runs for every run of the plugin, whatever the queue's state: also for a nested run
+The policy runs for every run of the plugin, whatever the queue's state: also for a watch run
+(`watch: true`; a refused watch run prints the message and the watcher waits for the next
+change), for a nested run
 (`DVITEST_QUEUE_HELD=1` or `DVITEST_CHILD=1`), when the queue folder is not usable, and when the
 queue cannot load. So no setting gets a run past a refusal. `inherited` is `true` for a nested
 run: it takes no slot of its own, and a policy that refuses big runs can let it in, so a test

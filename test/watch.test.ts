@@ -1,18 +1,22 @@
-// Pins watch mode (cells 5b and 12): an idle watcher holds NO slot, so another run is admitted
-// while it idles; a rerun admits again (and waits for a slot like any run); during its rerun it
-// holds one. With isolate: false the slot is still free within 2 s of the run's end (cell 12).
-// Cell 12 does NOT exercise a shared runner that stays alive between reruns: vitest 5.1 stops its
-// runners at the end of a task when nothing else is queued, so with isolate: false no runner
-// outlives the run here either. If a later vitest keeps one alive, the watch release (which waits
-// for this run's worker stops) is not measured against it by this file. After a config-file edit, vitest restarts in
-// the same process with the same Vitest object; the queue is added again, so the next rerun
-// still admits and holds a slot (review P2-1).
+// Pins watch mode OUT OF THE QUEUE, in real vitest runs of the queue fixture. A watch run takes no
+// slot: it runs unqueued, says so in one line, gets at most min(files, 2) workers on EVERY run
+// (also after a config-file edit restarts vitest in the same process), and writes one
+// admits.jsonl row per run with its file count and how long it ran (`watch: true,
+// unqueued: true`), so a project can add up the machine time of its watch runs.
+//
+// No escape through "watch": a bare `vitest` whose stdin is not a TTY (how an agent or CI starts
+// it) resolves to run mode, and IS queued. CONTROL: `vitest --watch` is not queued. A config file
+// with `watch: true` in such a shell is a watch run: capped and journaled like any other.
+//
+// A refused watch run does not end the watcher (review round 3, P2-2): vitest's rerun timer does
+// not catch what onTestRunStart throws. The run-mode refusal still exits non-zero
+// (test/plugin.test.ts, "policy refuses").
 import { appendFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
-import { cleanupFixtures, filesStarted, freshQueueFixture, startFixture, type StartedRun } from './support/fixture.js'
-import { holder, kill, killChildren, probe, slotFile, waitFor } from './support/queue.js'
 import { readAdmits, readHolds } from '../src/queue/index.js'
+import { cleanupFixtures, filesStarted, freshQueueFixture, maxConcurrent, runFixture, startFixture, type RunOptions, type StartedRun } from './support/fixture.js'
+import { killChildren, probe, sleep, slotFile, waitFor } from './support/queue.js'
 
 afterEach(killChildren)
 afterAll(cleanupFixtures)
@@ -25,89 +29,154 @@ afterEach(async () => {
   }
 })
 
-function watch(dir: string, env: Record<string, string> = {}): StartedRun {
-  const w = startFixture(dir, { watch: true, args: ['two/'], reporters: ['--reporter=default'], env, timeoutMs: 120_000 })
+function start(dir: string, o: RunOptions): StartedRun {
+  const w = startFixture(dir, { reporters: ['--reporter=default'], timeoutMs: 120_000, ...o })
   watching.push(w)
   return w
 }
 
-describe('cell 5b: watch mode', () => {
-  it('idle: no slot held, another run is admitted; a rerun admits again and holds during the rerun', async () => {
-    const dir = freshQueueFixture({ opts: { queue: { budget: 1, pollMs: 50 } } })
+const opts = { queue: { budget: 1, pollMs: 50 } }
+const NAMES = ['slot-0', 'fast-0'] as const
+
+/** Samples the queue's slots until stopped: did this run ever hold one? */
+function anySlot(q: string) {
+  let seen = false
+  let on = true
+  const loop = (async () => {
+    while (on) {
+      if (NAMES.some((n) => probe(slotFile(q, n)) === 'held')) seen = true
+      await sleep(10)
+    }
+  })()
+  return { stop: async () => { on = false; await loop; return seen } }
+}
+
+function intervals(dir: string): [number, number, number][] {
+  try {
+    return readFileSync(join(dir, 'out.iv'), 'utf8').trim().split('\n').filter(Boolean).map((l) => l.split(' ').map(Number) as [number, number, number])
+  } catch {
+    return []
+  }
+}
+
+const watchRows = (q: string) => readAdmits(q, 0).filter((r) => r.watch === true)
+
+describe('no escape through "watch"', () => {
+  it('a bare `vitest` with stdin not a TTY runs in run mode and IS queued', async () => {
+    const dir = freshQueueFixture({ opts })
     const q = join(dir, 'queue')
-    const w = watch(dir, { DVT_SLEEP: '1500' })
-    // the first run: 2 files, admitted on slot-0, released at its end
-    await waitFor(() => readHolds(q, 0).length === 1, 30_000, 'the first run to end')
-    expect(readAdmits(q, 0)).toHaveLength(1)
-    expect(probe(slotFile(q, 'slot-0')), 'idle: slot-0 is free').toBe('free')
-    expect(probe(slotFile(q, 'fast-0')), 'idle: fast-0 is not held').not.toBe('held')
-    // another run is admitted while it idles: it takes slot-0 and fast-0
-    const other = await holder('dvitest', q, { budget: 1, label: 'another run' })
-    const otherFast = await holder('dvitest', q, { budget: 0, fast: true, label: 'another small run' })
-    expect(other.answer.held).toBe(true)
-    expect(otherFast.answer.held).toBe(true)
-    // a rerun waits for a slot
-    const before = filesStarted(dir)
-    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
-    await waitFor(() => w.output().includes('waiting for a slot'), 30_000, 'the rerun to wait')
-    expect(filesStarted(dir), 'the rerun has not started its file').toBe(before)
-    await kill(other)
-    await waitFor(() => filesStarted(dir) > before, 30_000, 'the rerun to start')
-    // CONTROL: during its rerun it holds slot-0
-    expect(probe(slotFile(q, 'slot-0'))).toBe('held')
-    await waitFor(() => readHolds(q, 0).length === 2, 30_000, 'the rerun to end')
-    expect(readAdmits(q, 0)).toHaveLength(2)
-    expect(readAdmits(q, 0)[1]).toMatchObject({ slot: 'normal', specs: 1 })
-    expect(probe(slotFile(q, 'slot-0')), 'idle again: free').toBe('free')
+    const run = start(dir, { bare: true, args: ['two/'], env: { DVT_SLEEP: '1500' } })
+    await waitFor(() => filesStarted(dir) > 0, 30_000, 'the run to start its files')
+    expect(probe(slotFile(q, 'slot-0')), 'during the run').toBe('held')
+    const r = await run.done
+    expect(r.code, r.output).toBe(0)
+    expect(r.admits).toEqual([expect.objectContaining({ kind: 'vitest', slot: 'normal', specs: 2 })])
+    expect(r.admits[0].watch).toBeUndefined()
+    expect(r.holds).toHaveLength(1)
+  }, 120_000)
+
+  it('CONTROL: `vitest --watch` is not queued: no slot during its run, one watch row', async () => {
+    const dir = freshQueueFixture({ opts })
+    const q = join(dir, 'queue')
+    const slots = anySlot(q)
+    const w = start(dir, { bare: true, args: ['--watch', 'two/'], env: { DVT_SLEEP: '1500' } })
+    await waitFor(() => intervals(dir).length === 2, 30_000, 'the watch run to end')
+    await sleep(300)
+    expect(await slots.stop(), 'a slot held during the watch run').toBe(false)
+    await waitFor(() => watchRows(q).length === 1, 10_000, 'the watch run\'s row')
+    expect(readAdmits(q, 0)).toEqual([expect.objectContaining({ kind: 'vitest', watch: true, unqueued: true, specs: 2 })])
+    expect(readAdmits(q, 0)[0]!.slot).toBeUndefined()
+    expect(readHolds(q, 0)).toEqual([])
+    expect(w.output()).toContain('watch mode is not queued')
+    expect(w.child.exitCode, 'the watcher is still running').toBeNull()
+  }, 120_000)
+
+  it('config `watch: true` in a shell with no TTY: capped at 2 workers and journaled like any watch run', async () => {
+    const dir = freshQueueFixture({ opts, test: { watch: true, maxWorkers: 4 } })
+    const q = join(dir, 'queue')
+    const slots = anySlot(q)
+    const w = start(dir, { bare: true, env: { DVT_SLEEP: '300' } })
+    await waitFor(() => intervals(dir).length === 14, 60_000, 'the watch run to end')
+    await sleep(300)
+    expect(maxConcurrent(intervals(dir)), 'test files at once').toBeLessThanOrEqual(2)
+    expect(await slots.stop(), 'a slot held during the watch run').toBe(false)
+    await waitFor(() => watchRows(q).length === 1, 10_000, 'the watch run\'s row')
+    expect(watchRows(q)[0]).toMatchObject({ unqueued: true, specs: 14 })
+    expect(w.child.exitCode, 'the watcher is still running').toBeNull()
   }, 120_000)
 })
 
-describe('P2-1: watch mode after a config-file edit', () => {
-  it('the restarted watcher still admits: a new row for the rerun, and slot-0 held during it', async () => {
-    const dir = freshQueueFixture({ opts: { queue: { budget: 1, pollMs: 50 } } })
+describe('the cap on every watch run, also after a config restart; one row per run', () => {
+  it('every run of 14 files runs at most 2 at once, before and after the restart, and each has its row', async () => {
+    const dir = freshQueueFixture({ opts, test: { maxWorkers: 4 } })
     const q = join(dir, 'queue')
-    const w = watch(dir, { DVT_SLEEP: '1500' })
-    await waitFor(() => readHolds(q, 0).length === 1, 30_000, 'the first run to end')
+    const slots = anySlot(q)
+    const w = start(dir, { watch: true, env: { DVT_SLEEP: '300' } })
+    const runOf = async (what: string) => {
+      const from = intervals(dir).length - (intervals(dir).length % 14)
+      await waitFor(() => intervals(dir).length >= from + 14, 60_000, what)
+      return intervals(dir).slice(from, from + 14)
+    }
+    const first = await runOf('the first run')
+    expect(maxConcurrent(first), 'the first run').toBeLessThanOrEqual(2)
+    await sleep(500)
+    appendFileSync(join(dir, 'work.mjs'), '// edit\n')
+    const rerun = await runOf('the rerun')
+    expect(rerun).toHaveLength(14)
+    expect(maxConcurrent(rerun), 'the rerun').toBeLessThanOrEqual(2)
     appendFileSync(join(dir, 'vitest.config.mjs'), '// edit\n')
     await waitFor(() => w.output().includes('Restarting due to config changes'), 30_000, 'the restart')
-    // a restart may rerun the files; wait until the restarted watcher is idle
-    await waitFor(() => readHolds(q, 0).length === readAdmits(q, 0).length && probe(slotFile(q, 'slot-0')) === 'free', 30_000, 'idle after the restart')
-    await new Promise((r) => setTimeout(r, 1000))
-    const rows = readAdmits(q, 0).length
-    const before = filesStarted(dir)
-    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
-    await waitFor(() => filesStarted(dir) > before, 30_000, 'the rerun to start')
-    expect(probe(slotFile(q, 'slot-0')), 'during the rerun after the restart').toBe('held')
-    await waitFor(() => readAdmits(q, 0).length > rows, 30_000, 'a new admission row')
-    const row = readAdmits(q, 0)[rows]!
-    expect(row).toMatchObject({ slot: 'normal', specs: 1 })
-    expect(row.late, 'not late: the restart is a new start').toBeUndefined()
-    expect(w.output()).not.toContain('admitted late')
+    // a restart may run the files again: wait until the restarted watcher is idle (every run
+    // that started has its row, and nothing new for 1.5 s)
+    const idle = () => intervals(dir).length === 14 * watchRows(q).length
+    for (let stable = 0; stable < 2; ) {
+      await waitFor(idle, 60_000, 'idle after the restart')
+      const at = intervals(dir).length
+      await sleep(1500)
+      stable = idle() && intervals(dir).length === at ? stable + 1 : 0
+    }
+    const runs = watchRows(q).length
+    appendFileSync(join(dir, 'work.mjs'), '// edit\n')
+    const after = await runOf('the rerun after the restart')
+    expect(after).toHaveLength(14)
+    expect(maxConcurrent(after), 'the rerun after the restart').toBeLessThanOrEqual(2)
+    expect(await slots.stop(), 'a slot held by the watcher').toBe(false)
+    // one row per run, each with its file count and how long it ran
+    await waitFor(() => watchRows(q).length === runs + 1, 10_000, 'a row for each run')
+    const all = watchRows(q)
+    for (const r of all) expect(r).toMatchObject({ kind: 'vitest', unqueued: true, specs: 14 })
+    // 14 files of 300 ms, 2 at once: each run took 2 s or more
+    for (const r of all) expect(r.durationS as number).toBeGreaterThanOrEqual(2)
+    expect(readHolds(q, 0)).toEqual([])
+    expect(w.child.exitCode, 'the watcher is still running').toBeNull()
+  }, 180_000)
+
+  it('CONTROL: the same files in `vitest run` run more than 2 at once', async () => {
+    const r = await runFixture(freshQueueFixture({ opts, test: { maxWorkers: 4 } }), { env: { DVT_SLEEP: '300' } })
+    expect(r.code).toBe(0)
+    expect(maxConcurrent(r.intervals)).toBeGreaterThan(2)
   }, 120_000)
 })
 
-// What this cell does NOT measure: a shared runner that stays alive between reruns. vitest 5.1
-// stops its runners at task end when nothing is queued, so none stays alive here to wait for.
-describe('cell 12: watch mode with isolate: false', () => {
-  it('the slot is free within 2 s of the run end', async () => {
-    const dir = freshQueueFixture({ opts: { queue: { budget: 1, pollMs: 50 } }, test: { isolate: false, maxWorkers: 1 } })
+describe('P2-2: a refused watch run does not end the watcher', () => {
+  it('the watcher stays up, says why, writes one refused row, holds no slot, and the next save runs', async () => {
+    const dir = freshQueueFixture({ opts, seam: true })
     const q = join(dir, 'queue')
-    const w = watch(dir, { DVT_SLEEP: '1000' })
-    // CONTROL: during the run it holds slot-0
-    await waitFor(() => filesStarted(dir) > 0, 30_000, 'the run to start')
-    expect(probe(slotFile(q, 'slot-0'))).toBe('held')
-    await waitFor(() => filesStarted(dir) === 2, 30_000, 'the second file to start')
-    const ivFile = join(dir, 'out.iv')
-    await waitFor(() => {
-      try {
-        return readFileSync(ivFile, 'utf8').trim().split('\n').length === 2
-      } catch {
-        return false
-      }
-    }, 30_000, 'both files to end')
-    const ended = Date.now()
-    await waitFor(() => probe(slotFile(q, 'slot-0')) === 'free', 2000, 'slot-0 to be free within 2 s')
-    expect(Date.now() - ended).toBeLessThan(2000)
+    const slots = anySlot(q)
+    const w = start(dir, { watch: true, args: ['two/'], env: { DVT_POLICY: 'refuse-second', DVT_SLEEP: '200' } })
+    await waitFor(() => intervals(dir).length === 2, 30_000, 'the first watch run to end')
+    await sleep(500)
+    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
+    await waitFor(() => w.output().includes('this run is refused — not this one'), 30_000, 'the refusal')
+    await sleep(1500)
+    expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
+    expect(w.child.signalCode).toBeNull()
+    expect(readAdmits(q, 0).filter((r) => r.refused === true)).toEqual([expect.objectContaining({ refusal: 'not this one', watch: true })])
+    const before = filesStarted(dir)
+    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
+    await waitFor(() => filesStarted(dir) > before, 30_000, 'the next save to run')
+    await waitFor(() => watchRows(q).filter((r) => r.refused !== true).length === 2, 10_000, 'its row')
+    expect(await slots.stop(), 'a slot held by the watcher').toBe(false)
     expect(w.child.exitCode, 'the watcher is still running').toBeNull()
   }, 120_000)
 })

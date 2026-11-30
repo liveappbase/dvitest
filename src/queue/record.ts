@@ -10,6 +10,10 @@
 // writes NO hold row. A reader sees an admission with no hold row: its hold time is UNKNOWN, not
 // zero. A bypass, an inherited run and a refused run held no slot and write no hold row either.
 //
+// A WATCH RUN is not queued and holds no slot. It writes ONE admits.jsonl row when it ends,
+// `watch: true, unqueued: true`, with its file count (`specs`) and how long it ran (`durationS`),
+// so the machine time of watch runs can be added up. A watch run that was killed writes no row.
+//
 // ONE ROW BUILDER. Every admission row (an admission, a bypass, an inherited run, a refusal) is
 // built by recordAdmit below, so the readers of the journal see one shape. A refusal is a row
 // with `refused: true` and the policy's message in `refusal`: a refused run did not run.
@@ -44,6 +48,12 @@ export interface AdmitRecord {
   refused?: true
   /** The policy's message, on a refused run. */
   refusal?: string
+  /** Present on a watch run's row (and on a refused watch run's row). */
+  watch?: true
+  /** Present on a watch run's row: it took no slot. */
+  unqueued?: true
+  /** On a watch run's row: how long it ran, in seconds to one decimal. */
+  durationS?: number
   [extra: string]: unknown
 }
 
@@ -95,7 +105,7 @@ export function treeName(cwd: string): string {
 
 /** The journal's own fields. A caller's extra field of the same name is dropped, never written
  *  over one of these: the readers of the journal key on them. */
-const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS', 'refused', 'refusal'])
+const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS', 'refused', 'refusal', 'watch', 'unqueued', 'durationS'])
 
 /** A caller's extra fields, without the journal's own. */
 export function extraFields(fields: Fields | undefined): Fields {
@@ -118,6 +128,8 @@ export interface AdmitParts {
   forced?: 'wait'
   /** The policy's message: the run was REFUSED, did not run and held no slot. */
   refused?: string
+  /** A watch run: `{}` on a refused one; with how long it ran on one that ran unqueued. */
+  watch?: { durationMs?: number }
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
   fields?: Fields
 }
@@ -155,6 +167,8 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
     ...(p.slot === undefined ? {} : { slot: p.slot }),
     ...(p.forced === undefined ? {} : { forced: p.forced }),
     ...(p.refused === undefined ? {} : { refused: true as const, refusal: p.refused }),
+    ...(p.watch === undefined ? {} : { watch: true as const }),
+    ...(p.watch?.durationMs === undefined ? {} : { unqueued: true as const, durationS: Math.round(p.watch.durationMs / 100) / 10 }),
     ...extraFields(p.fields),
   }
   append(admitsFile(dir), dir, r)
@@ -178,10 +192,18 @@ export function recordInherited(dir: string, budget: number, kind: string, field
 
 /**
  * Journal a run its policy refused: ONE row, `refused: true` with the message, and no hold row
- * (it held no slot). `inherited` keeps the kind of a nested run.
+ * (it held no slot). `inherited` keeps the kind of a nested run; `watch` marks a watch run.
  */
-export function recordRefused(dir: string, budget: number, kind: string, message: string, fields: Fields = {}, inherited = false): void {
-  recordAdmit(dir, { budget, kind: inherited ? `${kind}:inherited` : kind, bypassed: false, refused: message, fields })
+export function recordRefused(dir: string, budget: number, kind: string, message: string, fields: Fields = {}, inherited = false, watch = false): void {
+  recordAdmit(dir, { budget, kind: inherited ? `${kind}:inherited` : kind, bypassed: false, refused: message, ...(watch ? { watch: {} } : {}), fields })
+}
+
+/**
+ * Journal a watch run when it ends: ONE row, `watch: true, unqueued: true`, timed from `at` (when
+ * it started), with how long it ran. It held no slot, so it has no hold row.
+ */
+export function recordWatch(dir: string, budget: number, kind: string, at: number, durationMs: number, fields: Fields = {}): void {
+  recordAdmit(dir, { budget, kind, bypassed: false, at, watch: { durationMs }, fields })
 }
 
 function readRows<T extends { ts: string }>(file: string, sinceMs: number): T[] {
@@ -232,7 +254,7 @@ const pct = (xs: number[], p: number): number => {
 /**
  * The last 24 hours of waits, for `dvitest status`.
  *
- * A BYPASS, an INHERITED run and a REFUSED run are not admissions: each has `waitedS: 0` by construction, and
+ * A BYPASS, an INHERITED run, a REFUSED run and a WATCH run are not admissions: each has `waitedS: 0` by construction, and
  * counting them would show healthy zero waits for runs that never entered the queue. They are
  * counted on lines of their own, because a queue quietly decaying to nothing is the failure this
  * journal exists to show.
@@ -240,18 +262,22 @@ const pct = (xs: number[], p: number): number => {
 export function statsReport(dir: string, nowMs: number = Date.now()): string {
   const all = readAdmits(dir, nowMs - 24 * 3600_000)
   const refused = all.filter((r) => r.refused === true)
-  const ran = all.filter((r) => r.refused !== true)
+  // a watch run took no slot and waited for none: it is counted on a line of its own
+  const watched = all.filter((r) => r.refused !== true && r.watch === true)
+  const ran = all.filter((r) => r.refused !== true && r.watch !== true)
   const bypassed = ran.filter((r) => r.bypassed)
   const inherited = ran.filter((r) => !r.bypassed && String(r.kind).includes('inherited'))
   const rows = ran.filter((r) => !r.bypassed && !String(r.kind).includes('inherited'))
   const bypassLine = `bypassed: ${bypassed.length}${bypassed.length > 0 ? '  (the queue could not be used; these took no slot)' : ''}`
   const inheritedLine = inherited.length > 0 ? `inherited: ${inherited.length}  (an ancestor held the slot; these took none of their own)` : null
   const refusedLine = refused.length > 0 ? `refused:  ${refused.length}  (a policy refused these; they did not run)` : null
+  const watchS = Math.round(watched.reduce((t, r) => t + (typeof r.durationS === 'number' ? r.durationS : 0), 0))
+  const watchLine = watched.length > 0 ? `watch:    ${watched.length} run${watched.length === 1 ? '' : 's'}, ${watchS}s  (not queued; at most 2 workers each)` : null
   if (rows.length === 0) {
     const unreadable = admitsUnreadable(dir)
     if (unreadable !== null) return `last 24h: the admission journal cannot be read (${unreadable}); this is NOT "no admissions"`
     if (all.length === 0) return 'last 24h: no admissions recorded yet'
-    return ['last 24h: no run took a slot of its own', ...(inheritedLine === null ? [] : [inheritedLine]), ...(refusedLine === null ? [] : [refusedLine]), bypassLine].join('\n')
+    return ['last 24h: no run took a slot of its own', ...(watchLine === null ? [] : [watchLine]), ...(inheritedLine === null ? [] : [inheritedLine]), ...(refusedLine === null ? [] : [refusedLine]), bypassLine].join('\n')
   }
   const waits = rows.map((r) => r.waitedS)
   const waited = rows.filter((r) => r.waitedS > 0).length
@@ -268,6 +294,7 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
     `waited:   p50 ${pct(waits, 50)}s   p90 ${pct(waits, 90)}s   max ${Math.max(...waits)}s`,
     ...(kinds === '' ? [] : [`slots:    ${kinds}`]),
     ...(forced > 0 ? [`forced:   ${forced}  (waited past the bound and took the overflow slot: something held a slot too long)`] : []),
+    ...(watchLine === null ? [] : [watchLine]),
     ...(inheritedLine === null ? [] : [inheritedLine]),
     ...(refusedLine === null ? [] : [refusedLine]),
     bypassLine,

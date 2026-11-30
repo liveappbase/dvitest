@@ -196,6 +196,8 @@ export interface RunOptions {
   reporters?: string[]
   /** Start `vitest watch` instead of `vitest run`. */
   watch?: boolean
+  /** Start `vitest` with NO command (stdin is never a TTY here), as an agent or CI starts it. */
+  bare?: boolean
 }
 
 export interface SetupRecord {
@@ -269,19 +271,19 @@ export function commandFor(cli: Cli): string {
 }
 
 /** The argv after `node`: the CLI, `run`, root/config/reporters, then the cell's own args. */
-export function runArgs(dir: string, cli: Cli, args: string[], reporters?: string[], watch = false): string[] {
+export function runArgs(dir: string, cli: Cli, args: string[], reporters?: string[], watch = false, bare = false): string[] {
   const report = reporters ?? [
     '--reporter=default',
     '--reporter=json',
     `--reporter=${POOL_REPORTER}`,
     `--outputFile.json=${join(dir, 'report.json')}`,
   ]
-  return [commandFor(cli), watch ? 'watch' : 'run', '--root', dir, '--config', join(dir, 'vitest.config.mjs'), ...report, ...args]
+  return [commandFor(cli), ...(bare ? [] : [watch ? 'watch' : 'run']), '--root', dir, '--config', join(dir, 'vitest.config.mjs'), ...report, ...args]
 }
 
 export function spawnRun(dir: string, opts: RunOptions = {}, detached = false): ChildProcess {
   const cli = opts.cli ?? 'vitest'
-  return spawn(process.execPath, runArgs(dir, cli, opts.args ?? [], opts.reporters, opts.watch), {
+  return spawn(process.execPath, runArgs(dir, cli, opts.args ?? [], opts.reporters, opts.watch, opts.bare), {
     cwd: dir,
     env: fixtureEnv(dir, opts.env),
     stdio: ['ignore', 'pipe', 'pipe'],
