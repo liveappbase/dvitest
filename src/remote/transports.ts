@@ -21,17 +21,24 @@
 // no pid (the connection was lost between the sync and the run) goes once its run id is an hour
 // old.
 //
-// KEEPALIVE: every ssh this starts (the probe, the history, the sync, the run; and rtest's own ssh,
-// through RTEST_SSH, with rtest's connection sharing off, so no shared connection made without it
-// is used) sends a keepalive a third of `answerMs` apart and gives up after three are missed: a
-// target that freezes ends its connection within four of those periods (ssh exits 255).
+// KEEPALIVE: every ssh this starts (the probe, the history push, the sync, the run; and rtest's own
+// ssh, through RTEST_SSH) sends a keepalive a third of `answerMs` apart and gives up after three
+// are missed: a target that freezes ends its connection within four of those periods (ssh exits
+// 255). Its connect is bounded by `answerMs` too. And it NEVER SHARES A CONNECTION: a master made by
+// the user's own config (ControlMaster, ControlPersist) has its own keepalive, or none, and a call
+// through it ignores this one's, so every call says ControlMaster=no and ControlPath=none (rtest's
+// own sharing is off as well, RTEST_NO_MUX).
 //
 // CTRL-C: the run's signal makes the transport stop the run on the target and wait for it: rtest
 // closes the session's stdin and the server stops the run's process group; the ssh transport's
 // wrapper does the same when its stdin closes.
 //
-// THE HISTORY: HEAD and the default branch are pushed with `git push` over the same ssh, into a
-// bare repository on the target (made on first use), as refs/dvitest/<run>/head and .../base.
+// THE HISTORY: the run's snapshot (sendcheck.ts: the scanned tree on top of the remote branch's own
+// history, never HEAD) and the default branch's remote ref are pushed with `git push` over the
+// same ssh, into a bare repository on the target (made on first use), as refs/dvitest/<run>/head
+// and .../base: no commit that is not pushed, and no blob the scan did not read, is in what goes.
+// A repository of an OLDER LAYOUT (no `dvitest-layout` file, or an older one) is removed and made
+// again: an older dvitest pushed HEAD with its whole history.
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
@@ -51,8 +58,25 @@ export function keepalive(answerMs: number): string[] {
 /** The longest a frozen target keeps a connection open: four keepalive periods. */
 export const keepaliveBoundMs = (answerMs: number): number => 4 * period(answerMs) * 1000
 
-/** The ssh command and its options for every call: the user's words, no prompt, the keepalive. */
-const sshLine = (t: Target, answerMs: number): string[] => [...sshWords(t), '-o', 'BatchMode=yes', ...keepalive(answerMs)]
+/** The connect bound of `answerMs`, in whole seconds (at least 1). */
+const connectSecs = (answerMs: number) => Math.max(1, Math.ceil(answerMs / 1000))
+
+/** The ssh command and its options for every call: the user's words, no prompt, the keepalive, a
+ *  bounded connect, and NO SHARED CONNECTION: a master the user's config made (ControlMaster,
+ *  ControlPersist) keeps its own keepalive, or none, and a call through it ignores this one's. The
+ *  options come before the host, so they win over the user's config. */
+export const sshLine = (t: Target, answerMs: number): string[] => [
+  ...sshWords(t),
+  '-o',
+  'BatchMode=yes',
+  ...keepalive(answerMs),
+  '-o',
+  `ConnectTimeout=${connectSecs(answerMs)}`,
+  '-o',
+  'ControlMaster=no',
+  '-o',
+  'ControlPath=none',
+]
 
 interface Done {
   code: number
@@ -106,8 +130,8 @@ function exec(
 /** Does the target answer? `ssh HOST true`, bounded by the caller. */
 async function sshProbe(t: Target, o: { answerMs: number; signal: AbortSignal }): Promise<void> {
   const [cmd, ...pre] = sshLine(t, o.answerMs)
-  const secs = Math.max(1, Math.ceil(o.answerMs / 1000))
-  const r = await exec(cmd!, [...pre, '-o', `ConnectTimeout=${secs}`, t.host!, 'true'], { signal: o.signal })
+  const secs = connectSecs(o.answerMs)
+  const r = await exec(cmd!, [...pre, t.host!, 'true'], { signal: o.signal })
   if (o.signal.aborted) throw new Error(`no answer in ${secs} s`)
   if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || `ssh exited with ${r.code}`)
 }
@@ -123,11 +147,25 @@ const notReady = (r: TransportRun, why: string, code = 125): TransportResult => 
   return { code, stdout: Buffer.alloc(0) }
 }
 
-/** Make the bare repository on the target (first use) and push HEAD and the default branch. */
+/** The layout of the history repository on a target: one written by an older dvitest (no
+ *  layout file, or an older one) may hold commits that were never scanned, and is rebuilt. */
+export const HISTORY_LAYOUT = '2'
+
+/** Make the bare repository on the target (first use; rebuilt when its layout is older) and push
+ *  the run's snapshot and the default branch. */
 async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResult | null> {
   const t = r.target
   const g = shellQuote(r.gitDir)
-  const made = await sshRun(r, `${prepare}G=${g}; case $G in /*) ;; *) G="$HOME/$G" ;; esac; [ -d "$G/objects" ] || { mkdir -p "$G" && git init -q --bare "$G"; }`)
+  const made = await sshRun(
+    r,
+    [
+      `${prepare}G=${g}; case $G in /*) ;; *) G="$HOME/$G" ;; esac`,
+      // an older layout: its objects may hold what no scan read; a bare repository only
+      `if [ -f "$G/HEAD" ] && [ -d "$G/objects" ] && [ "$(cat "$G/dvitest-layout" 2>/dev/null)" != ${HISTORY_LAYOUT} ]; then rm -rf "$G" || exit 125; fi`,
+      // the layout file first: a run that comes at the same time never sees a repository without it
+      `[ -d "$G/objects" ] || { mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && git init -q --bare "$G"; }`,
+    ].join('; '),
+  )
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
   if (made.code !== 0) return notReady(r, `the target could not keep the history (${made.stderr.trim().split('\n').pop() ?? made.code})`, made.code === 255 ? 255 : 125)
   if (r.history === null) return null

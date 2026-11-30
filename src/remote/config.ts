@@ -44,8 +44,10 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     } else if (tr === null || typeof tr !== 'object' || typeof tr.run !== 'function' || typeof tr.probe !== 'function') {
       fail(`target "${t.name}": transport must be rtest, ssh or an object with probe() and run()`)
     }
-    if (t.ssh !== undefined && (!Array.isArray(t.ssh) || t.ssh.length === 0 || t.ssh.some((w) => typeof w !== 'string' || w === '' || /\s/.test(w)))) {
-      fail(`target "${t.name}": ssh must be a list of words, none with a space`)
+    // rtest gets the words as one line (RTEST_SSH) and splits it on what Go counts as a space:
+    // JavaScript's \s, and U+0085
+    if (t.ssh !== undefined && (!Array.isArray(t.ssh) || t.ssh.length === 0 || t.ssh.some((w) => typeof w !== 'string' || w === '' || /[\s\u0085]/.test(w)))) {
+      fail(`target "${t.name}": ssh must be a list of words, none with a space (rtest gets them as one line, split on spaces)`)
     }
     for (const n of Object.keys(t.env ?? {})) checkName(n, `target "${t.name}" env`)
   }

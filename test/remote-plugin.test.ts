@@ -259,11 +259,13 @@ const HISTORY_TEST = `import { execFileSync } from 'node:child_process'
 import { expect, it } from 'vitest'
 const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim()
 it('reads the history', () => {
-  expect(git('log', '-1', '--format=%s', 'HEAD')).toBe('fixture')
-  expect(git('rev-parse', 'origin/main')).toBe(git('rev-parse', 'HEAD'))
+  // HEAD is the snapshot of what was sent, on top of the remote branch, by dvitest's own identity
+  expect(git('log', '-1', '--format=%s', 'origin/main')).toBe('fixture')
+  expect(git('rev-parse', 'HEAD^')).toBe(git('rev-parse', 'origin/main'))
   expect(git('rev-parse', '--abbrev-ref', 'HEAD')).toBe('main')
-  // the untracked test file shows as untracked, as it does here
-  expect(git('status', '--porcelain', '--', 'tests/history.test.mjs')).toBe('?? tests/history.test.mjs')
+  expect(git('log', '-1', '--format=%cn <%ce>', 'HEAD')).toBe('dvitest <dvitest@localhost>')
+  // the untracked test file is in the snapshot: the tree is clean
+  expect(git('status', '--porcelain', '--', 'tests/history.test.mjs')).toBe('')
 })
 `
 

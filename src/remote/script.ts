@@ -5,9 +5,10 @@
 // 2. THE ENV ALLOWLIST is exported first, so a target's own values (a PATH) apply to every step.
 // 3. PREFLIGHT: the Node.js major version and the tools the project requires. A target that does
 //    not have them is NOT READY: exit 125 with one line, before the run starts, so the run moves.
-// 4. HISTORY: `.git` is rebuilt from the pushed history (a transport never sends `.git`): HEAD on
-//    the same branch name, the default branch as origin/<name>, the index from HEAD, so untracked
-//    and modified files show as they do here. The run's refs are deleted at the end, and refs of
+// 4. HISTORY: `.git` is rebuilt from the pushed history (a transport never sends `.git`): HEAD is
+//    the run's SNAPSHOT (the tree as sent, one commit on top of the remote branch's history), on
+//    the same branch name; the default branch is origin/<name> at the real remote sha; the index
+//    is from HEAD, so the tree shows as clean. The run's refs are deleted at the end, and refs of
 //    runs older than a day at every start.
 // 5. The project's INSTALL command (not ready, 125, when it fails).
 // 6. The run itself in the TARGET ROLE (DVITEST_ROLE=target: it never

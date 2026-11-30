@@ -32,11 +32,13 @@ export interface Target {
    *  refused, as in `env`. */
   env?: Record<string, string>
   /** Where the pushed git history is kept on the target (default: a folder per project under
-   *  /work/caches/dvitest for rtest, ~/.dvitest/git for ssh). */
+   *  /work/caches/dvitest for rtest, ~/.dvitest/git for ssh). dvitest owns this folder: one made by
+   *  an older dvitest is removed and made again. */
   gitDir?: string
   /** ssh transport: the folder the run folders go in (default ~/.dvitest/runs). */
   dir?: string
-  /** Push HEAD and the default branch to the target (default true). */
+  /** Push the run's snapshot (the scanned tree, as one commit on top of the remote branch's own
+   *  history) and the default branch to the target (default true). */
   history?: boolean
   /** The rtest client (default: `rtest` on the PATH). */
   rtest?: string
@@ -81,7 +83,8 @@ export interface TransportRun {
   cwd: string
   /** The bash script the target runs, from `cwd`'s place in its copy of the tree. */
   script: string
-  /** HEAD and the default branch to push first (skipped when `target.history` is false). */
+  /** What to push first (skipped when `target.history` is false): `head` is the run's snapshot
+   *  commit (never this tree's HEAD), `base` the default branch's remote ref. */
   history: { head: string; base: { name: string; sha: string } | null } | null
   /** Where the history goes on the target. */
   gitDir: string

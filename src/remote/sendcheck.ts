@@ -1,28 +1,42 @@
 // THE SEND CHECK, on the sending side, before any transport call: ONE list of what is sent, the
-// copy of exactly that list a transport sends, and the scan of that copy.
+// copy of exactly that list a transport sends, the scan of that copy, and the one commit a target
+// gets as its history.
 //
-// SEND EXACTLY WHAT IS SCANNED. `listSend` makes the ONE list from git: the tracked files that are
-// in the tree (a deleted file is not sent) and the untracked files git does not ignore. `stageSend`
-// copies exactly those files into a folder of their own (a link as a link, never what it points
-// to), and every transport sends THAT folder and nothing else; `scanSend` reads the copies, so
-// what is scanned is what is sent, byte for byte.
+// SEND EXACTLY WHAT IS SCANNED, HISTORY INCLUDED. `listSend` makes the ONE list from git: the
+// tracked files that are in the tree (a deleted file is not sent) and the untracked files git does
+// not ignore. `stageSend` copies exactly those files into a folder of their own (a link as a link,
+// never what it points to), and every transport sends THAT folder and nothing else; `scanSend`
+// reads the copies, so what is scanned is what is sent, byte for byte. THE HISTORY a target gets
+// is the history that is on the remote branch already, plus ONE snapshot commit made from the
+// staged copies (`snapshotOf`): no commit that is not pushed, and no object the scan did not
+// read, ever leaves.
 //
-// WHAT IS SCANNED: every sent file whose content is NOT on the remote branch already: what
-// differs from the merge base of HEAD and the default branch's remote ref (a commit not pushed
-// yet included), what is staged or changed in the tree, and every untracked file. A file with a
-// credential-like NAME, or whose CONTENT matches a secret pattern, keeps the run here: the line
-// names the file and the rule, never the value. A file that is on the remote branch already is
-// shared already, and is not scanned. With no remote ref, what differs from HEAD is scanned, and
-// the caller says so.
+// WHAT IS SCANNED is decided FROM THE STAGED COPY (a file written after the list was made is
+// scanned as it was copied): every copy whose content differs from the blob at the same path in
+// the merge base of HEAD and the default branch's remote ref (a commit not pushed yet, what is
+// staged, changed, marked assume-unchanged or skip-worktree, and every untracked file). A file
+// with a credential-like NAME, or whose CONTENT matches a secret pattern, keeps the run here: the
+// line names the file and the rule, never the value. A copy equal to the blob on the remote
+// branch is shared already, and is not scanned. With NO remote ref, or no history in common with
+// it, EVERY file is scanned, committed ones too, and the snapshot has no parent.
+//
+// THE SNAPSHOT: the staged copies as a tree, written through an index file of its own (the
+// user's index, refs and work tree are not touched; blobs go into the repository's own object
+// store, and only blobs the scan read, or blobs that are on the remote branch already), committed
+// with the merge base as its parent by a FIXED identity (dvitest <dvitest@localhost>), its message
+// naming the base. A tree equal to the merge base's is sent as the merge base itself.
 //
 // A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here too (v1): git
 // does not list the files inside one, so they could be neither scanned nor sent as listed. One
 // inside an ignored folder is ignored with that folder, and is not sent.
 //
 // A LINK is scanned by its own text (where it points), never by what it points to. A file too big
-// to scan is a finding too: what is not read is not known to be clean.
+// to scan is a finding too: what is not read is not known to be clean. A file whose bytes show
+// UTF-16 (a byte order mark, or NUL bytes) is scanned as UTF-16 text too.
 import { execFileSync } from 'node:child_process'
-import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readlinkSync, readSync, symlinkSync, utimesSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 
 export interface Finding {
@@ -38,21 +52,28 @@ export interface SendList {
   /** Every file that is sent, relative to `top`: tracked files in the tree, and untracked files
    *  git does not ignore. Links are files here (sent as links). */
   files: string[]
-  /** The files of `files` whose content is not on the remote branch: the ones scanned. */
-  scan: string[]
   /** Nested git repositories and submodules git does not ignore: a run with one stays here. */
   nested: string[]
-  /** What `scan` was compared with: the merge base with the remote branch, HEAD (no remote
-   *  branch), or nothing (no common history: every file is scanned). */
-  since: 'merge-base' | 'head' | 'none'
+  /** The commit the staged copies are compared with: the merge base of HEAD and the remote
+   *  branch. Null: every file is scanned (no remote branch, or no history in common with it). */
+  base: string | null
+  /** What `base` is: the merge base, no remote branch (`no-remote`), or no common history
+   *  (`none`). */
+  since: 'merge-base' | 'no-remote' | 'none'
   /** A `.rtestignore` at the top: the rtest transport sends less than the list. */
   rtestignore: boolean
 }
 
-/** The list, staged into `dir`, and what the scan of the staged copies found. */
+/** The list, staged into `dir`, what the scan of the staged copies found, and the commit a target
+ *  gets as HEAD. */
 export interface SendSet extends SendList {
   dir: string
+  /** The files whose staged copy is not on the remote branch: the ones scanned. */
+  scan: string[]
   findings: Finding[]
+  /** The commit a target gets as HEAD: the snapshot of the staged copies (or the merge base,
+   *  when the tree is the same). Null when nothing may be sent (a finding, a nested repository). */
+  snapshot: string | null
 }
 
 /** File names that are credentials by their name. */
@@ -88,7 +109,8 @@ export const SECRET_PATTERNS: readonly [string, RegExp][] = [
   ['API key (sk-)', /\bsk-(ant-|proj-)?[A-Za-z0-9_-]{32,}\b/],
   ['JSON web token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/],
   ['credential in a URL', /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s:@]{6,}@[^/\s]+/i],
-  ['assigned secret', /\b[A-Za-z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY)[A-Za-z0-9_]*\s*[:=]\s*['"]?[A-Za-z0-9/+_.=-]{16,}/i],
+  // the key may be in quotes (`"password": "..."`, a JSON or Python mapping)
+  ['assigned secret', /\b[A-Za-z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY)[A-Za-z0-9_]*["']?\s*[:=]\s*['"]?[A-Za-z0-9/+_.=-]{16,}/i],
 ]
 
 /** A file is scanned up to this size; a bigger one is a finding. */
@@ -148,8 +170,8 @@ export function listSend(top: string, remote: string | null): SendList {
       }
     })
     .sort()
-  let since: SendList['since'] = 'head'
-  let base = 'HEAD'
+  let since: SendList['since'] = 'no-remote'
+  let base: string | null = null
   if (remote !== null) {
     try {
       base = git(top, ['merge-base', 'HEAD', remote]).trim()
@@ -158,19 +180,7 @@ export function listSend(top: string, remote: string | null): SendList {
       since = 'none'
     }
   }
-  const untracked = new Set(others)
-  let scan: string[]
-  if (since === 'none') scan = files
-  else {
-    // the tree against the base: what is committed since, staged, or changed (diff-index writes
-    // no index)
-    const changed = new Set(z(git(top, ['diff-index', '-z', '--name-only', '--no-renames', base, '--'])))
-    // a file git is told not to look at (assume-unchanged: a lower-case tag; skip-worktree: S)
-    // may hold anything: it is scanned too
-    for (const e of z(git(top, ['ls-files', '-z', '-v']))) if (/^[a-zS] /.test(e)) changed.add(e.slice(2))
-    scan = files.filter((f) => changed.has(f) || untracked.has(f))
-  }
-  return { top, files, scan, nested: nested.sort(), since, rtestignore: existsSync(join(top, '.rtestignore')) }
+  return { top, files, nested: nested.sort(), base, since, rtestignore: existsSync(join(top, '.rtestignore')) }
 }
 
 /** Copy exactly the list into `dir`: a link as a link, a file with its mode and time. Returns the
@@ -196,7 +206,7 @@ export function stageSend(list: SendList, dir: string): string[] {
   return done
 }
 
-function readAll(path: string, size: number): string {
+function readAll(path: string, size: number): Buffer {
   const fd = openSync(path, 'r')
   try {
     const buf = Buffer.alloc(size)
@@ -206,7 +216,7 @@ function readAll(path: string, size: number): string {
       if (n === 0) break
       off += n
     }
-    return buf.subarray(0, off).toString('latin1')
+    return buf.subarray(0, off)
   } finally {
     closeSync(fd)
   }
@@ -217,10 +227,106 @@ function contentRule(text: string): string | null {
   return null
 }
 
-/** The findings of the files of `list.scan`, read from `root` (the staged copy). */
-export function scanSend(list: Pick<SendList, 'scan'>, root: string): Finding[] {
+/** The texts of a file's bytes: latin1 (every byte as one character), and, when the bytes show
+ *  UTF-16 (a byte order mark, or NUL bytes), UTF-16 in both byte orders and both alignments. */
+function textsOf(buf: Buffer): string[] {
+  const out = [buf.toString('latin1')]
+  const bom = buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))
+  if (bom || buf.includes(0)) {
+    for (const off of [0, 1]) {
+      const part = buf.subarray(off, off + ((buf.length - off) & ~1))
+      out.push(part.toString('utf16le'), Buffer.from(part).swap16().toString('utf16le'))
+    }
+  }
+  return out
+}
+
+function bytesRule(buf: Buffer): string | null {
+  for (const text of textsOf(buf)) {
+    const rule = contentRule(text)
+    if (rule !== null) return rule
+  }
+  return null
+}
+
+/** One staged copy as git keeps it: its mode, and the id of its blob. */
+interface Entry {
+  rel: string
+  mode: '100644' | '100755' | '120000'
+  sha: string
+}
+
+/** The object format of the repository at `top` (sha1 or sha256). */
+function objectFormat(top: string): string {
+  try {
+    // an old git prints the option back: only the two formats git has are taken
+    return git(top, ['rev-parse', '--show-object-format']).trim() === 'sha256' ? 'sha256' : 'sha1'
+  } catch {
+    return 'sha1'
+  }
+}
+
+const blobId = (format: string, bytes: Buffer) => createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
+
+/** The blob id of the file at `path` of `size` bytes, read a piece at a time (any size). */
+function fileBlobId(format: string, path: string, size: number): string {
+  const h = createHash(format).update(`blob ${size}\0`)
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.alloc(Math.min(size, 1024 * 1024) || 1)
+    let off = 0
+    while (off < size) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, size - off), off)
+      if (n === 0) throw new Error(`${path} got shorter while it was read`)
+      h.update(buf.subarray(0, n))
+      off += n
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return h.digest('hex')
+}
+
+/** What the staged copies are as git blobs, read from `root` (no filter: the bytes as sent). */
+function entriesOf(list: Pick<SendList, 'top' | 'files'>, root: string): Entry[] {
+  const format = objectFormat(list.top)
+  const out: Entry[] = []
+  for (const rel of list.files) {
+    const path = join(root, rel)
+    let st
+    try {
+      st = lstatSync(path)
+    } catch {
+      continue
+    }
+    if (st.isSymbolicLink()) out.push({ rel, mode: '120000', sha: blobId(format, Buffer.from(readlinkSync(path, 'buffer'))) })
+    else if (st.isFile()) out.push({ rel, mode: (st.mode & 0o111) !== 0 ? '100755' : '100644', sha: fileBlobId(format, path, st.size) })
+  }
+  return out
+}
+
+/** The blobs of the tree of commit `base`, by path. */
+function treeOf(top: string, base: string): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const e of z(git(top, ['ls-tree', '-r', '-z', '--full-tree', base]))) {
+    const tab = e.indexOf('\t')
+    const [, type, sha] = e.slice(0, tab).split(' ')
+    if (type === 'blob') out.set(e.slice(tab + 1), sha!)
+  }
+  return out
+}
+
+/** The staged copies whose content is not on the remote branch: decided FROM THE COPIES. */
+function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string): { entries: Entry[]; scan: string[] } {
+  const entries = entriesOf(list, root)
+  const at = list.base === null ? new Map<string, string>() : treeOf(list.top, list.base)
+  return { entries, scan: entries.filter((e) => at.get(e.rel) !== e.sha).map((e) => e.rel) }
+}
+
+/** The findings of the files `scan`, read from `root` (the staged copy). */
+function scanFiles(scan: readonly string[], root: string): Finding[] {
   const findings: Finding[] = []
-  for (const rel of list.scan) {
+  for (const rel of scan) {
     const byName = DENY_NAMES.find(([, re]) => re.test(basename(rel)))
     if (byName !== undefined) {
       findings.push({ file: rel, rule: `name: ${byName[0]}` })
@@ -230,8 +336,8 @@ export function scanSend(list: Pick<SendList, 'scan'>, root: string): Finding[] 
     let rule: string | null = null
     try {
       const st = lstatSync(path)
-      if (st.isSymbolicLink()) rule = contentRule(readlinkSync(path, 'latin1'))
-      else if (st.isFile()) rule = st.size > SCAN_MAX_BYTES ? `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` : contentRule(readAll(path, st.size))
+      if (st.isSymbolicLink()) rule = bytesRule(Buffer.from(readlinkSync(path, 'buffer')))
+      else if (st.isFile()) rule = st.size > SCAN_MAX_BYTES ? `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` : bytesRule(readAll(path, st.size))
     } catch {
       rule = 'content: could not be read'
     }
@@ -240,15 +346,76 @@ export function scanSend(list: Pick<SendList, 'scan'>, root: string): Finding[] 
   return findings
 }
 
-/** The one list of `top`, staged into `dir` and scanned there. With a nested repository nothing
- *  is staged or scanned: the run stays here. Throws only when git cannot list the tree. */
+/** The findings of the staged copies in `root` whose content is not on the remote branch. */
+export function scanSend(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string): Finding[] {
+  return scanFiles(staged(list, root).scan, root)
+}
+
+export const SNAPSHOT_NAME = 'dvitest'
+export const SNAPSHOT_EMAIL = 'dvitest@localhost'
+
+/** THE SNAPSHOT: the staged copies as one commit on top of the merge base (none: no parent).
+ *  The blobs the scan read are written into the repository's object store first; every other
+ *  blob is the merge base's own. Throws when git cannot make it. */
+export function snapshotOf(list: Pick<SendList, 'top' | 'base'>, root: string, entries: readonly Entry[], scan: readonly string[]): string {
+  const top = list.top
+  const changed = new Set(scan)
+  // the blobs that are not on the remote branch, from the copies, unfiltered: the bytes as sent
+  const files = entries.filter((e) => changed.has(e.rel) && e.mode !== '120000')
+  const plain = files.filter((e) => !e.rel.includes('\n'))
+  if (plain.length > 0) {
+    const ids = execFileSync('git', ['-C', top, 'hash-object', '-w', '--no-filters', '--stdin-paths'], {
+      input: plain.map((e) => join(root, e.rel)).join('\n') + '\n',
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+      .split('\n')
+      .filter(Boolean)
+    plain.forEach((e, i) => {
+      if (ids[i] !== e.sha) throw new Error(`the blob of ${e.rel} changed while it was written`)
+    })
+  }
+  for (const e of entries.filter((x) => changed.has(x.rel) && (x.mode === '120000' || x.rel.includes('\n')))) {
+    const bytes = e.mode === '120000' ? Buffer.from(readlinkSync(join(root, e.rel), 'buffer')) : readFileSync(join(root, e.rel))
+    const id = execFileSync('git', ['-C', top, 'hash-object', '-w', '--no-filters', '--stdin'], { input: bytes, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] }).trim()
+    if (id !== e.sha) throw new Error(`the blob of ${e.rel} changed while it was written`)
+  }
+  // the tree, through an index of its own: the user's index is not touched
+  const tmp = mkdtempSync(join(tmpdir(), 'dvitest-index-'))
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: join(tmp, 'index') }
+    execFileSync('git', ['-C', top, 'update-index', '--add', '-z', '--index-info'], {
+      env,
+      input: entries.map((e) => `${e.mode} ${e.sha}\t${e.rel}\0`).join(''),
+      stdio: ['pipe', 'ignore', 'ignore'],
+    })
+    const tree = execFileSync('git', ['-C', top, 'write-tree'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    if (list.base !== null && git(top, ['rev-parse', `${list.base}^{tree}`]).trim() === tree) return list.base
+    const who = { GIT_AUTHOR_NAME: SNAPSHOT_NAME, GIT_AUTHOR_EMAIL: SNAPSHOT_EMAIL, GIT_COMMITTER_NAME: SNAPSHOT_NAME, GIT_COMMITTER_EMAIL: SNAPSHOT_EMAIL }
+    const message = `dvitest snapshot: the scanned tree this run sent\n\nbase: ${list.base ?? 'none (no remote branch in common)'}\n`
+    return execFileSync('git', ['-C', top, 'commit-tree', '--no-gpg-sign', tree, ...(list.base === null ? [] : ['-p', list.base]), '-m', message], {
+      env: { ...process.env, ...who },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+/** The one list of `top`, staged into `dir`, scanned there, and, when clean, its snapshot. With a
+ *  nested repository nothing is staged or scanned: the run stays here. Throws only when git cannot
+ *  list the tree or make the snapshot. */
 export function prepareSend(top: string, remote: string | null, dir: string): SendSet {
   const list = listSend(top, remote)
-  if (list.nested.length > 0) return { ...list, dir, findings: [] }
+  if (list.nested.length > 0) return { ...list, dir, scan: [], findings: [], snapshot: null }
   const files = stageSend(list, dir)
-  const sent = new Set(files)
-  const staged = { ...list, files, scan: list.scan.filter((f) => sent.has(f)) }
-  return { ...staged, dir, findings: scanSend(staged, dir) }
+  const sent = { ...list, files }
+  const { entries, scan } = staged(sent, dir)
+  const findings = scanFiles(scan, dir)
+  const snapshot = findings.length > 0 ? null : snapshotOf(sent, dir, entries, scan)
+  return { ...sent, dir, scan, findings, snapshot }
 }
 
 /** The variables whose VALUE looks like a credential: names and rules, never a value. */

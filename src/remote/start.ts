@@ -4,7 +4,9 @@
 // 1. chooseRoute (route.ts): local, no question asked, or the targets to try.
 // 2. THE POLICY, with the target in its context, BEFORE ANY TRANSPORT CALL: a refusal is journaled
 //    and the run does not run (a run the policy refuses cannot leave by DVITEST_TARGET).
-// 3. THE SEND CHECK (sendcheck.ts): a credential-like untracked file keeps the run here.
+// 3. THE SEND CHECK (sendcheck.ts): a credential-like file that is not on the remote branch keeps
+//    the run here. What goes is the staged list, and as history ONE snapshot commit of it on top
+//    of the remote branch's own history.
 // 4. The remote run (run.ts). On a result: the target's root is rewritten to the local root in the
 //    report, and `vitest.config.mergeReports` is set to it, so this vitest MERGES the result into
 //    the project's own reporters instead of running anything: no local globalSetup, no local
@@ -213,7 +215,10 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       stayHere(`a nested git repository or submodule is in the tree, and is not sent: ${list}. Ignore it in .gitignore, or run here.`, `nested: ${list}`)
       return
     }
-    if (set.since === 'head') say(`dvitest: no remote branch to compare with — the files that differ from HEAD were scanned`)
+    if (set.since !== 'merge-base') {
+      const why = set.since === 'no-remote' ? 'no remote branch to compare with' : 'no history in common with the remote branch'
+      say(`dvitest: ${why} — every file was scanned, and the target gets no history before this run's snapshot`)
+    }
     if (set.findings.length > 0) {
       const list = set.findings.map((f) => `${f.file} (${f.rule})`).join(', ')
       stayHere(`a file that is not on the remote branch looks like a credential: ${list}. Ignore it in .gitignore, or move it out of the tree.`, `send check: ${list}`)
@@ -235,7 +240,14 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     } catch {
       cfg = null
     }
-    const history = { head: g.head, base: g.base }
+    // THE HISTORY: the snapshot of what was scanned and sent, on top of the remote branch's own
+    // history (sendcheck.ts); never HEAD, whose commits may hold what the scan never read
+    const head = set.snapshot
+    if (head === null) {
+      say(`dvitest: this run stays here — the send check made no snapshot to send`)
+      return
+    }
+    const history = { head, base: g.base }
     // CTRL-C WAITS FOR THE TARGET: vitest's own handlers would exit at once and leave the run going
     // on the target, so while the run is away they are set aside, and put back after it, on every
     // path
@@ -262,7 +274,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
             targetScript({
               run: runId,
               up,
-              history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head: g.head, base: g.base },
+              history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head, base: g.base },
               requires: { node: opts.requires?.node, tools: opts.requires?.tools },
               install: opts.install,
               env: envOf.get(t.name) ?? [],

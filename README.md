@@ -233,10 +233,25 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
 - A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here (this
   version sends none; one line names its path). One inside an ignored folder is not sent and does
   not stop the run.
-- The git history the tests need: HEAD and the default branch are pushed (`git push` over the
-  same ssh) into a repository dvitest keeps on the target, and `.git` is rebuilt from it: HEAD
-  on the same branch name, the default branch as `origin/<name>`. Set `history: false` on a
-  target to skip it.
+- The git history, as far as it is shared already, and ONE snapshot commit: the history that is
+  on the default branch's remote ref, plus one commit made from the scanned copy (its tree is the
+  tree that is sent), on top of the merge base of HEAD and that ref. Both are pushed (`git push`
+  over the same ssh) into a repository dvitest keeps on the target, and `.git` is rebuilt from
+  it: HEAD is the snapshot, on the same branch name; the default branch is `origin/<name>` at the
+  real remote sha, so `git diff origin/main...HEAD` names the same files as here. No commit that
+  is not pushed leaves this machine, so a secret in one (committed and then removed) does not
+  either. What tests see differs from here:
+  - commits that are not pushed are ONE commit: a test that reads their messages, or their
+    authors, sees the snapshot's message and its fixed identity, `dvitest <dvitest@localhost>`,
+    as author and committer;
+  - the tree is clean: uncommitted and untracked files are in the snapshot, so `git status`
+    shows nothing;
+  - with no remote ref (or no history in common with it), there is no history at all: the
+    snapshot has no parent.
+  A clean tree that is on the remote branch already is sent as that commit, with no snapshot.
+  The repository on the target belongs to dvitest: one made by an older dvitest (which pushed
+  HEAD with all its history) is removed and made again. Set `history: false` on a target to
+  skip the history.
 - An environment made ONLY from an allowlist: `TZ`, `LANG`, `LC_ALL`, `NO_COLOR`, `FORCE_COLOR`,
   `TERM`, the names in `env`, and a target's own fixed `env` values. A name that looks like a
   credential (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`, `COOKIE`, `SESSION`) is
@@ -253,12 +268,13 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
 
 ### The send check
 
-Before anything is sent, dvitest scans every file of the list whose content is NOT on the remote
-branch yet: what differs from the merge base of HEAD and the default branch's remote ref (a commit
-that is not pushed yet included), what is staged or changed, files git is told not to look at
-(`assume-unchanged`, `skip-worktree`), and every untracked file. A file that is on the remote
-branch already is shared already, and is not scanned. With no remote ref, what differs from HEAD
-is scanned, and one line says so. When a scanned file has a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
+Before anything is sent, dvitest scans every file of the copy whose content is NOT on the remote
+branch yet: each copy is compared with the file at the same path in the merge base of HEAD and the
+default branch's remote ref, so a commit that is not pushed yet, what is staged or changed, files
+git is told not to look at (`assume-unchanged`, `skip-worktree`) and every untracked file are
+scanned, as they were copied. A file that is on the remote branch already is shared already, and
+is not scanned. With no remote ref, or no history in common with it, EVERY file is scanned,
+committed ones too, and one line says so. A file in UTF-16 is read as UTF-16 too. When a scanned file has a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`,
 `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.netrc`, `.pgpass`, `credentials*`, `*secret*`, `*token*`)
 or its CONTENT looks like a credential (a private key block, a GitHub, GitLab, Slack, npm,
 Stripe or Google token, an AWS key id, a JSON web token, a password in a URL, an assigned
@@ -302,7 +318,10 @@ says `redirectFailed: true` and one line says so.
 - A target that stops answering after the run started (it froze, the network went) ends the run
   RED: every ssh connection sends a keepalive every `answerMs / 3` (at least 1 s) and gives up
   after three missed, so the run ends within `4 × answerMs / 3` of the last answer (40 s with the
-  default 30 s), and the target is parked.
+  default 30 s), and the target is parked. Every connection is a new one, with
+  `ControlMaster=no` and `ControlPath=none`: a connection shared by your ssh config
+  (`ControlMaster auto`, `ControlPersist`) keeps the keepalive of the call that made it, or none,
+  and would wait for a frozen target forever. Its connect is bounded by `answerMs` too.
 - A run whose exit code or report does not come back (no report, a report that does not parse,
   a report of another vitest version, a lost connection) is RED and names the target. A target
   that exits non-zero with a report that has no failure is RED too.
@@ -319,7 +338,8 @@ says `redirectFailed: true` and one line says so.
 - `rtest`: the `rtest` client (or `rtest: '/path/to/rtest'`) syncs the staged copy and runs the
   run behind the server's own queue. `host` is its `-H` destination; `ssh: ['ssh', '-p', '2222']`
   becomes its `RTEST_SSH`, with the keepalive options added and rtest's connection sharing off
-  (`RTEST_NO_MUX=1`). The staged copy is at the same path from run to run (one per run at once),
+  (`RTEST_NO_MUX=1`). rtest splits `RTEST_SSH` on spaces, so no word of `ssh` may hold one (the
+  config check refuses it). The staged copy is at the same path from run to run (one per run at once),
   so the server keeps one mirror per such path. The history goes to `/work/caches/dvitest/git/`
   on the server.
 - `ssh`: rsync sends the staged copy into `dir` (default `~/.dvitest/runs`) and the run runs there
