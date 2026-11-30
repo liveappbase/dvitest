@@ -5,6 +5,7 @@ import { queuePlugin, tracker, type QueuePluginOptions } from './plugin.js'
 import { CHILD_ENV } from './queue/config.js'
 export type { QueuePluginOptions, QueueSeam, Decision, SeamContext } from './plugin.js'
 export type { QueueOptions } from './queue/config.js'
+export type { HealthOptions, RemoteOptions, Requires, Route, Target, Transport, TransportResult, TransportRun } from './remote/types.js'
 
 /** The built-in vitest worker a dvitest worker hands each test file to. */
 export type DvitestWorker = 'forks' | 'threads'

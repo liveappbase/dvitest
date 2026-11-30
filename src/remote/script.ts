@@ -1,0 +1,140 @@
+// The bash script a target runs, from the place in its copy of the tree that matches the folder
+// vitest was started from here. It is built here, so every transport runs the same steps:
+//
+// 1. All its own output goes to stderr; stdout is kept for ONE thing, the result tar at the end.
+// 2. THE ENV ALLOWLIST is exported first, so a target's own values (a PATH) apply to every step.
+// 3. PREFLIGHT: the Node.js major version and the tools the project requires. A target that does
+//    not have them is NOT READY: exit 125 with one line, before the run starts, so the run moves.
+// 4. HISTORY: `.git` is rebuilt from the pushed history (a transport never sends `.git`): HEAD on
+//    the same branch name, the default branch as origin/<name>, the index from HEAD, so untracked
+//    and modified files show as they do here. The run's refs are deleted at the end, and refs of
+//    runs older than a day at every start.
+// 5. The project's INSTALL command (not ready, 125, when it fails).
+// 6. The run itself in the TARGET ROLE (DVITEST_ROLE=target: it never
+//    routes again), with vitest's default reporter (on stderr, live) and the blob reporter.
+// 7. The result folder (exit code, the target's root, the blob) as a tar on stdout.
+// Everything it writes stays under the run's folder.
+
+export interface ScriptParts {
+  run: string
+  /** From the start folder up to the top of the tree: `.`, `..`, `../..`. */
+  up: string
+  history: null | {
+    gitDir: string
+    /** The branch HEAD is on here, or null when HEAD is detached. */
+    branch: string | null
+    head: string
+    base: { name: string; sha: string } | null
+  }
+  requires: { node?: string; tools?: string[] }
+  install: string | undefined
+  env: [string, string][]
+  /** The top of the tree here: an argument that names a path in it names the target's copy. */
+  localTop: string
+  /** The command, from `node` on: each word may hold `localTop`. */
+  command: string[]
+}
+
+/** Quote for a POSIX shell. */
+export function shellQuote(s: string): string {
+  if (s === '') return "''"
+  if (/^[A-Za-z0-9@%+=:,./_-]+$/.test(s)) return s
+  return `'${s.replace(/'/g, `'\\''`)}'`
+}
+
+/** Quote a word, with each `localTop` in it turned into the target's top ("$T"). */
+export function mapWord(word: string, localTop: string): string {
+  if (!word.includes(localTop)) return shellQuote(word)
+  return word
+    .split(localTop)
+    .map((part) => (part === '' ? '' : shellQuote(part)))
+    .join('"$T"')
+}
+
+const REF = /^[A-Za-z0-9._/-]+$/
+const SHA = /^[0-9a-f]{40,64}$/
+
+export function targetScript(p: ScriptParts): string {
+  const q = shellQuote
+  const lines: string[] = [
+    'set -u',
+    // stdout is the result channel: everything else goes to stderr
+    'exec 3>&1 1>&2',
+    `RUN=${q(p.run)}`,
+    `notready() { printf 'dvitest: target not ready: %s\\n' "$*" >&2; exit 125; }`,
+    `T=$(cd ${q(p.up)} && pwd -P) || notready 'the tree is not there'`,
+    'O="$T/.dvitest-run"',
+    'mkdir -p "$O/blob" || notready "cannot write in the run folder"',
+  ]
+  // the environment first: a target's own values (a PATH, a queue folder) apply to every step
+  for (const [n, v] of p.env) lines.push(`export ${n}=${q(v)}`)
+  if (p.requires.node !== undefined) {
+    const want = q(String(p.requires.node))
+    lines.push(
+      `v=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null)`,
+      `[ "$v" = ${want} ] || notready "Node.js "${want}" is required, the target has \${v:-none}"`,
+    )
+  }
+  for (const t of p.requires.tools ?? []) lines.push(`command -v ${q(t)} >/dev/null 2>&1 || notready ${q(`${t} is not on the PATH`)}`)
+  const h = p.history
+  if (h !== null) {
+    if (!SHA.test(h.head) || (h.base !== null && (!SHA.test(h.base.sha) || !REF.test(h.base.name))) || (h.branch !== null && !REF.test(h.branch))) {
+      throw new Error('dvitest: a ref name or sha that cannot be passed on')
+    }
+    lines.push(
+      `G=${q(h.gitDir)}`,
+      'case $G in /*) ;; *) G="$HOME/$G" ;; esac',
+      '[ -d "$G/objects" ] || notready "the history is not on the target"',
+      // the run's refs go at the end; refs of runs older than a day at every start
+      `trap 'git --git-dir="$G" update-ref -d "refs/dvitest/$RUN/head" >/dev/null 2>&1; git --git-dir="$G" update-ref -d "refs/dvitest/$RUN/base" >/dev/null 2>&1' EXIT`,
+      `old=$(( $(date +%s) - 86400 ))`,
+      `git --git-dir="$G" for-each-ref --format='%(refname)' refs/dvitest/ 2>/dev/null | while read -r ref; do s=\${ref#refs/dvitest/}; s=\${s%%-*}; case $s in *[!0-9]*|'') continue ;; esac; [ "$((s / 1000))" -lt "$old" ] && git --git-dir="$G" update-ref -d "$ref" >/dev/null 2>&1; done`,
+      [
+        '(cd "$T" && git -c init.defaultBranch=dvitest init -q',
+        `printf '%s\\n' "$G/objects" > .git/objects/info/alternates`,
+        ...(h.branch === null ? [] : [`git symbolic-ref HEAD ${q(`refs/heads/${h.branch}`)}`]),
+        `git update-ref HEAD ${h.head}`,
+        ...(h.base === null ? [] : [`git update-ref ${q(`refs/remotes/origin/${h.base.name}`)} ${h.base.sha}`]),
+        'git reset -q) || notready "the history could not be set up"',
+      ].join(' && '),
+    )
+  }
+  if (p.install !== undefined && p.install.trim() !== '') lines.push(`( ${p.install}\n) || notready 'the install command failed'`)
+  lines.push('export DVITEST_ROLE=target DVITEST_RUN="$RUN"')
+  lines.push(`${p.command.map((w) => mapWord(w, p.localTop)).join(' ')} --reporter=default --reporter=blob --outputFile.blob="$O/blob/blob.json"`)
+  lines.push(
+    'rc=$?',
+    `printf '%s\\n' "$rc" > "$O/rc"`,
+    `printf '%s\\n' "$T" > "$O/top"`,
+    'tar -C "$O" -cf - rc top blob >&3',
+    'exit "$rc"',
+  )
+  return `${lines.join('\n')}\n`
+}
+
+/** Options whose output stays here: the target runs the blob reporter only. */
+const LOCAL_ONLY_OPTS = /^--(reporter|reporters|outputFile)(\.|=|$)/
+
+/**
+ * The words after `node` for the target: the vitest (or dvitest) entry and the arguments this
+ * process got, minus the reporter and outputFile options (the user's reporters run here, on the
+ * merge). A bare `vitest` with no TTY ran in run mode, and gets `run` there.
+ */
+export function targetCommand(argv: readonly string[]): string[] {
+  const [entry, ...rest] = argv.slice(1)
+  const out: string[] = [entry ?? 'vitest']
+  let i = 0
+  if (rest[0] !== 'run') out.push('run')
+  while (i < rest.length) {
+    const a = rest[i]!
+    if (LOCAL_ONLY_OPTS.test(a)) {
+      // `--reporter x`: its value goes too
+      if (!a.includes('=') && i + 1 < rest.length && !rest[i + 1]!.startsWith('-')) i++
+      i++
+      continue
+    }
+    out.push(a)
+    i++
+  }
+  return out
+}

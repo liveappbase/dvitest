@@ -1,0 +1,108 @@
+// The shapes of remote runs: a target, the options of the plugin, and the transport seam.
+//
+// A TARGET is another machine a whole run can go to, reached through a TRANSPORT: `rtest`
+// (github.com/tomMoulard/rtest: its client syncs the tree, its server runs the command) or `ssh`
+// (plain ssh and rsync). A transport may also be an object (the Transport interface below), for a
+// project that reaches its machines another way.
+
+/** What a run needs from a target before it starts there. */
+export interface Requires {
+  /** The Node.js major version the target must have, for example "24". */
+  node?: string
+  /** Programs that must be on the target's PATH, for example ["git"]. */
+  tools?: string[]
+  /** Traits the machine must have, for example ["darwin"]. A run goes only to a target that has
+   *  them all; the local machine has its platform and its CPU type (process.platform, process.arch). */
+  traits?: string[]
+}
+
+export interface Target {
+  /** The name `DVITEST_TARGET` picks, and the name every line and journal row gives. */
+  name: string
+  /** How the run gets there. */
+  transport: 'rtest' | 'ssh' | Transport
+  /** The ssh destination, for example `runner@host` or an ssh config alias. */
+  host?: string
+  /** The ssh command and its options, one word each (default: `["ssh"]`). rtest gets it as
+   *  RTEST_SSH, so no word may hold a space. */
+  ssh?: string[]
+  /** What this machine has, for `requires.traits`. */
+  traits?: string[]
+  /** Fixed variables for every run on this target. Names that look like a credential are
+   *  refused, as in `env`. */
+  env?: Record<string, string>
+  /** Where the pushed git history is kept on the target (default: a folder per project under
+   *  /work/caches/dvitest for rtest, ~/.dvitest/git for ssh). */
+  gitDir?: string
+  /** ssh transport: the folder the run folders go in (default ~/.dvitest/runs). */
+  dir?: string
+  /** Push HEAD and the default branch to the target (default true). */
+  history?: boolean
+  /** The rtest client (default: `rtest` on the PATH). */
+  rtest?: string
+}
+
+/** Where a run goes. */
+export type Route = 'manual' | 'auto' | 'local'
+
+export interface HealthOptions {
+  /** A target that does not answer in this time is parked. Default: 30 s. */
+  answerMs?: number
+  /** How long a parked target is left out. Default: 10 minutes. */
+  parkMs?: number
+}
+
+export interface RemoteOptions {
+  /** The machines a run can go to. With none, every run is local. */
+  targets?: Target[]
+  /**
+   * `manual` (the default): a run goes to the target named by DVITEST_TARGET, and else runs
+   * here. `auto`: a run goes to the first healthy target ONLY when every local slot is held (or
+   * when it needs a trait the local machine lacks). `local`: never.
+   */
+  route?: Route
+  /** The project's install command, run on the target in the folder vitest was started from. */
+  install?: string
+  /** The names of more variables a target run gets, on top of the base list. A name that looks
+   *  like a credential is refused, even when it is listed. */
+  env?: string[]
+  requires?: Requires
+  health?: HealthOptions
+}
+
+/** One run on a target, as a transport gets it. */
+export interface TransportRun {
+  target: Target
+  /** The run's id: letters, digits and dashes. */
+  run: string
+  /** The top of the git work tree, on this machine. */
+  top: string
+  /** The folder vitest was started from, inside `top`. */
+  cwd: string
+  /** The bash script the target runs, from `cwd`'s place in its copy of the tree. */
+  script: string
+  /** HEAD and the default branch to push first (skipped when `target.history` is false). */
+  history: { head: string; base: { name: string; sha: string } | null } | null
+  /** Where the history goes on the target. */
+  gitDir: string
+  /** Every chunk of the target's stderr, as it comes. */
+  onStderr: (chunk: Buffer) => void
+  /** Aborted on Ctrl-C: the transport stops the run on the target and resolves. */
+  signal: AbortSignal
+}
+
+export interface TransportResult {
+  /** The exit code of the run on the target, or of the transport when it failed. 125: the
+   *  target was not ready (before the run started); 255: the connection failed. */
+  code: number
+  /** The target's stdout: a tar of the result folder, and nothing else. */
+  stdout: Buffer
+}
+
+/** How a run gets to a target and back. */
+export interface Transport {
+  readonly name: string
+  /** Resolves when the target answers; rejects when it does not, or after `answerMs`. */
+  probe(target: Target, o: { answerMs: number; signal: AbortSignal }): Promise<void>
+  run(r: TransportRun): Promise<TransportResult>
+}
