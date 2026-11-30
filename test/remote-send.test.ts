@@ -12,7 +12,8 @@
 //   `.npmrc` with an `_authToken`; a token COMMITTED but not pushed. Each keeps the run here, and the line names the file and the rule,
 //   never the value. CONTROLS: a staged plain file, a modified file without the token, an
 //   unchanged tracked `.npmrc`, and the token already on the remote branch each go, and arrive.
-//   With no remote branch the scan compares with HEAD, and one line says so.
+//   With NO remote branch every listed file is scanned, committed ones too (a committed `.env`
+//   keeps the run here), and one line says so; CONTROL: the same tree with no secret goes.
 // - An ignored file is never sent (also one with a backslash in its name); a tracked link to a
 //   file outside the tree arrives as a link, and the file's content does not.
 // - THE POLICY PER TARGET: each target is asked before its first transport call; a refused target
@@ -251,17 +252,31 @@ describe('P1-2, P2-5 and new commits: every file whose content is not on the rem
     expect(r.code, r.output).toBe(0)
   })
 
-  it('with no remote branch, the scan compares with HEAD and one line says so; an untracked token still keeps the run here', async () => {
+  it('P1-B H3: with no remote branch, a COMMITTED .env with a token keeps the run here; one line says every file was scanned', async () => {
+    const tok = GH()
     const dir = freshRemote()
     git(dir, 'update-ref', '-d', 'refs/remotes/origin/main')
+    writeFileSync(join(dir, '.env'), `X=${tok}\n`)
+    commit(dir, 'committed, never pushed')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/\.env \(name: \.env\)/)
+    expect(r.output).toMatch(/dvitest: no remote branch to compare with — every file was scanned/)
+    expect(r.output).not.toContain(tok)
+    gone(dir)
+  })
+
+  it('CONTROL: the same tree, committed with no secret and no remote branch, goes and arrives', async () => {
+    const c = `c4nr${id()}`
+    const dir = freshRemote()
+    git(dir, 'update-ref', '-d', 'refs/remotes/origin/main')
+    writeFileSync(join(dir, 'notes.txt'), `${c}\n`)
+    commit(dir, 'committed, never pushed')
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
     expect(r.calls).toEqual(['probe t1', 'run t1'])
-    expect(r.output).toMatch(/dvitest: no remote branch to compare with — the files that differ from HEAD were scanned/)
-    const tok = GH()
-    writeFileSync(join(dir, 'notes.md'), `${tok}\n`)
-    const kept = await runRemote(dir, { args: GREEN })
-    expect(kept.output).toMatch(/notes\.md \(content: GitHub token\)/)
-    expect(kept.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+    expect(r.output).toMatch(/dvitest: no remote branch to compare with — every file was scanned/)
+    expect(holding(runDir(dir), c)).toEqual(['notes.txt'])
   })
 })
 

@@ -34,11 +34,25 @@
 // - KEEPALIVE: a target that freezes after `started` (the container paused) ends the run RED within
 //   the bound health.answerMs gives, naming the target, which is then parked. CONTROL: a quiet test
 //   longer than that bound on a target that answers is GREEN. Every ssh the transport starts
-//   (rtest's own included) carries the keepalive options: a logging ssh shows them.
+//   (rtest's own and the history push included) carries the keepalive options, a connect timeout,
+//   and turns off connection sharing: a logging ssh shows them.
+// - REVIEW ROUND 2, the history: a `.env` with a token committed then removed (H1), or deleted in
+//   the tree only (H2), neither pushed: the run goes and the token is in NO object of the target's
+//   history repositories (every object is read, not only refs), nor in the run folders or the
+//   mirror. CONTROLS: with the remote ref at HEAD the same commits arrive as history; with
+//   `history: false` the run goes and the token is not there. A history repository of an older
+//   layout is rebuilt (an object it held is gone); CONTROL: one of this layout is kept. On a branch
+//   with two changed files the target sees the same `origin/main...HEAD` diff as here, origin/main
+//   at the real remote sha, and the snapshot's fixed identity; the unpushed commit is not there.
+// - REVIEW ROUND 2, SHARED CONNECTIONS: the user's ssh config shares connections (ControlMaster
+//   auto, ControlPersist) and a master with no keepalive was made first. A target that freezes
+//   after the start still ends the run RED within the bound and is parked (K1); one that freezes
+//   just before the history push, or before the tree's sync (rsync; rtest's sync), moves the run
+//   here within the bound. CONTROL: the freeze cell with no master (above).
 // - A target script killed by SIGKILL prints no variable value here, and no run prints one.
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { freshE2E, runE2E, startE2E, writeE2EConfig, type E2ERun, type E2ESpec } from './support/e2e.js'
@@ -73,7 +87,18 @@ describe.skipIf(kinds.length === 0)('remote e2e (DVITEST_E2E)', () => {
     const fresh = (spec: E2ESpec = {}) => freshE2E(t, spec)
     /** The transport's own copy of trees (rtest's mirror) and the run folders, on the target. */
     const stores = () => (kind === 'rtest' ? '/work/sources /work/runs' : kind === 'ssh-container' ? '/home/runner/.dvitest/runs' : String((t.target as { dir: string }).dir))
-    const found = (canary: string) => t.sh(`grep -rl --exclude-dir=node_modules -- ${canary} ${stores()} 2>/dev/null || true`).trim()
+    /** Where the pushed history is kept on the target: every repository in it is searched. */
+    const histories = () => (kind === 'rtest' ? '/work/caches/dvitest/git' : kind === 'ssh-container' ? '/home/runner/.dvitest/git' : dirname(String((t.target as { gitDir: string }).gitDir)))
+    /** How many lines of the objects of repository `g` (every object, reachable or not) hold `canary`. */
+    const inRepo = (g: string, canary: string) =>
+      Number(t.sh(`git --git-dir=${g} cat-file --batch-all-objects --batch 2>/dev/null | grep -a -c -- ${canary} || true`).trim() || '0')
+    /** The same, over every history repository on the target. */
+    const inHistory = (canary: string) =>
+      Number(t.sh(`for g in $(find ${histories()} -maxdepth 1 -name '*.git' 2>/dev/null); do git --git-dir="$g" cat-file --batch-all-objects --batch 2>/dev/null; done | grep -a -c -- ${canary} || true`).trim() || '0')
+    /** Where `canary` is on the target: the run folders, the transport's mirror, and every object of
+     *  the history repositories (`history` when it is there). */
+    const found = (canary: string) =>
+      [t.sh(`grep -rl --exclude-dir=node_modules -- ${canary} ${stores()} 2>/dev/null || true`).trim(), inHistory(canary) > 0 ? 'history' : ''].filter(Boolean).join('\n')
 
     it('cells 2 and 14: the same result as here; a mutant is red there, and green reverted', async () => {
       const dir = fresh()
@@ -209,8 +234,9 @@ it('the tree is as sent', () => {
 import { expect, it } from 'vitest'
 const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim()
 it('reads the history', () => {
-  expect(git('log', '-1', '--format=%s', 'HEAD')).toBe('fixture')
-  expect(git('rev-parse', 'origin/main')).toBe(git('rev-parse', 'HEAD'))
+  // HEAD is the snapshot of what was sent (this file is not committed), on the remote branch
+  expect(git('log', '-1', '--format=%s', 'origin/main')).toBe('fixture')
+  expect(git('rev-parse', 'HEAD^')).toBe(git('rev-parse', 'origin/main'))
   expect(git('rev-parse', '--abbrev-ref', 'HEAD')).toBe('main')
 })
 `
@@ -468,7 +494,13 @@ it('is quiet', async () => {
       for (const c of calls) {
         expect(c).toContain('ServerAliveInterval=3')
         expect(c).toContain('ServerAliveCountMax=3')
+        // round 2, P1-C: never a connection shared by the user's config, and a bounded connect
+        expect(c).toContain('ControlMaster=no')
+        expect(c).toContain('ControlPath=none')
+        expect(c).toContain('ConnectTimeout=9')
       }
+      // the history push went through it too
+      expect(calls.some((c) => c.includes('git-receive-pack'))).toBe(true)
       // rtest's own sync and run went through it too
       if (kind === 'rtest') {
         expect(calls.some((c) => c.includes('rtest-sync'))).toBe(true)
@@ -496,6 +528,203 @@ it('kills the script that runs vitest', async () => {
       expect(r.output).toContain('dvitest: started')
       expect(r.output).not.toContain(value)
     })
+
+    // REVIEW ROUND 2: the history a target gets, and ssh connections shared by the user's config
+    const onRemote = (dir: string) => git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    /** H1: a .env with a token committed, then removed and committed; nothing pushed. */
+    const h1 = (dir: string, tok: string) => {
+      writeFileSync(join(dir, '.env'), `X=${tok}\n`)
+      git(dir, 'add', '.env')
+      git(dir, 'commit', '-q', '-m', 'oops')
+      git(dir, 'rm', '-q', '.env')
+      git(dir, 'commit', '-q', '-m', 'remove it')
+    }
+
+    it('round 2, P1-A H1: a .env committed, then removed, neither pushed: the run goes, and the token is nowhere on the target, its history included', async () => {
+      const tok = GHTOK()
+      const dir = fresh()
+      h1(dir, tok)
+      const r = await runE2E(dir, GREEN)
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      expect(found(tok), 'the token is on the target').toBe('')
+      expect(r.output).not.toContain(tok)
+    })
+
+    it('round 2, P1-A H2: a .env committed and not pushed, deleted in the tree only: the token is nowhere on the target', async () => {
+      const tok = GHTOK()
+      const dir = fresh()
+      writeFileSync(join(dir, '.env'), `X=${tok}\n`)
+      git(dir, 'add', '.env')
+      git(dir, 'commit', '-q', '-m', 'oops')
+      rmSync(join(dir, '.env'))
+      const r = await runE2E(dir, GREEN)
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      expect(found(tok), 'the token is on the target').toBe('')
+    })
+
+    it('round 2, P1-A CONTROL: the same commits with the remote ref at HEAD go, and arrive as history', async () => {
+      const tok = GHTOK()
+      const dir = fresh()
+      h1(dir, tok)
+      onRemote(dir)
+      const r = await runE2E(dir, GREEN)
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      expect(inHistory(tok), 'a file on the remote ref is in the history').toBeGreaterThan(0)
+    })
+
+    it('round 2, P1-A CONTROL: with history: false the run goes, and the token is not on the target', async () => {
+      const tok = GHTOK()
+      const dir = fresh({ target: { history: false } })
+      h1(dir, tok)
+      const r = await runE2E(dir, GREEN)
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      expect(found(tok)).toBe('')
+    })
+
+    it('round 2: a history repository of an older layout is rebuilt, and an object it held is gone; CONTROL: one of this layout is kept', async () => {
+      const g = `${t.scratch}/old-${rid()}.git`
+      const old = `e2old${rid()}`
+      t.sh(`git init -q --bare ${g} && printf '%s\\n' ${old} | git --git-dir=${g} hash-object -w --stdin >/dev/null`)
+      expect(inRepo(g, old), 'CONTROL: the search finds the object').toBeGreaterThan(0)
+      const dir = fresh({ target: { gitDir: g } })
+      const r = await runE2E(dir, GREEN)
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      expect(inRepo(g, old), 'the old object is still on the target').toBe(0)
+      // CONTROL: a repository of this layout is kept from run to run
+      const kept = `e2kept${rid()}`
+      t.sh(`printf '%s\\n' ${kept} | git --git-dir=${g} hash-object -w --stdin >/dev/null`)
+      const again = await runE2E(dir, GREEN)
+      expect(again.code, again.output).toBe(0)
+      expect(inRepo(g, kept)).toBeGreaterThan(0)
+    })
+
+    it('round 2: on a branch with two changed files the target sees the same diff from origin/main, origin/main at the real remote sha (ahead of the merge base), and the snapshot identity; nothing unpushed arrives', async () => {
+      const msg = `e2unpushed${rid()}`
+      const email = `${msg}@example.com`
+      const dir = fresh({ opts: { env: ['DVT_EXPECT', 'DVT_REMOTE'] } })
+      writeFileSync(
+        join(dir, 'tests', 'diff.test.mjs'),
+        `import { execFileSync } from 'node:child_process'
+import { expect, it } from 'vitest'
+const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim()
+it('sees the diff as it is here', () => {
+  expect(git('diff', '--name-only', 'origin/main...HEAD').split('\\n').filter(Boolean)).toEqual(process.env.DVT_EXPECT.split(','))
+  expect(git('rev-parse', 'origin/main')).toBe(process.env.DVT_REMOTE)
+  expect(git('log', '-1', '--format=%an <%ae> %cn <%ce>', 'HEAD')).toBe('dvitest <dvitest@localhost> dvitest <dvitest@localhost>')
+})
+`,
+      )
+      commitAll(dir, 'the diff test')
+      git(dir, 'checkout', '-q', '-b', 'feat')
+      // the remote branch moved on after the branch was made: origin/main is not the merge base
+      const moved = git(dir, 'commit-tree', 'origin/main^{tree}', '-p', 'origin/main', '-m', 'the remote moved on').trim()
+      git(dir, 'update-ref', 'refs/remotes/origin/main', moved)
+      writeFileSync(join(dir, 'docs.txt'), 'docs\n')
+      writeFileSync(join(dir, 'tests', 'b.test.mjs'), `${read(join(dir, 'tests', 'b.test.mjs'))}// changed\n`)
+      git(dir, 'add', '-A')
+      git(dir, '-c', `user.email=${email}`, '-c', 'user.name=unpushed', 'commit', '-q', '-m', msg)
+      const expected = git(dir, 'diff', '--name-only', 'origin/main...HEAD').trim().split('\n')
+      expect(expected).toEqual(['docs.txt', 'tests/b.test.mjs'])
+      const remote = git(dir, 'rev-parse', 'origin/main').trim()
+      const r = await runE2E(dir, ['tests/diff.test.mjs'], { DVT_EXPECT: expected.join(','), DVT_REMOTE: remote })
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      expect(inHistory(msg), 'the unpushed commit is on the target').toBe(0)
+    })
+
+    /** The user's ssh config shares one connection (ControlMaster auto, ControlPersist), and a
+     *  master was made first, with no keepalive: the shape that ignores a client's keepalive. */
+    const sharedMaster = () => {
+      const d = mkdtempSync('/tmp/dvt-cm-')
+      const cfg = join(d, 'config')
+      writeFileSync(cfg, `Host *\n  ControlMaster auto\n  ControlPath ${d}/%C\n  ControlPersist 120\n`)
+      const words = (t.target as { ssh: string[] }).ssh
+      const ssh = [words[0]!, '-F', cfg, ...words.slice(1)]
+      const host = String((t.target as { host: string }).host)
+      execFileSync(ssh[0]!, [...ssh.slice(1), '-o', 'BatchMode=yes', '-M', '-N', '-f', host], { stdio: 'ignore' })
+      return {
+        ssh,
+        close: () => {
+          try {
+            execFileSync(ssh[0]!, [...ssh.slice(1), '-O', 'exit', host], { stdio: 'ignore' })
+          } catch {
+            /* gone */
+          }
+          rmSync(d, { recursive: true, force: true })
+        },
+      }
+    }
+    const until = async (ok: () => boolean, ms: number, what: string) => {
+      const end = Date.now() + ms
+      while (!ok() && Date.now() < end) await new Promise((r) => setTimeout(r, 200))
+      expect(ok(), what).toBe(true)
+    }
+
+    it('round 2, P1-C K1: with a shared connection made first, a target that freezes after the start still ends RED within the bound, and is parked', async () => {
+      const master = sharedMaster()
+      const pids = `${t.scratch}/pids-k1-${rid()}`
+      const dir = fresh({ opts: { health: { answerMs: 6_000 } }, target: { ssh: master.ssh } })
+      writeFileSync(join(dir, 'tests', 'quiet.test.mjs'), QUIET(pids, 30_000))
+      const s = startE2E(dir, ['tests/quiet.test.mjs'], {}, 90_000)
+      let pid = ''
+      try {
+        await waitPid(pids, s.output)
+        pid = t.sh(`head -1 ${pids}`).trim()
+        t.pause!()
+        const t0 = Date.now()
+        const r = await s.done
+        const took = Date.now() - t0
+        expect(r.output).toMatch(/dvitest: target "box": .*the run is RED/)
+        expect(took, r.output).toBeLessThan(20_000)
+        const parked = JSON.parse(readFileSync(join(dir, 'cache', 'parked.json'), 'utf8'))
+        expect(parked.box).toBeGreaterThan(Date.now())
+      } finally {
+        t.unpause!()
+        master.close()
+        const end = Date.now() + 90_000
+        while (pid !== '' && alive(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 500))
+      }
+    })
+
+    // each ssh path before the start: the target freezes just before that ssh starts, through a
+    // shared connection made first; the run moves here within the bound
+    const paths: [string, string][] = [['the history push', 'git-receive-pack'], kind === 'rtest' ? ['rtest\'s sync', 'rtest-sync'] : ['the rsync', 'rsync --server']]
+    for (const [what, pattern] of paths) {
+      it(`round 2, P1-C: ${what}, through a shared connection, to a target that froze: the run moves here within the bound`, async () => {
+        const master = sharedMaster()
+        const here = tempDir()
+        const want = join(here, 'want')
+        const paused = join(here, 'paused')
+        const wrapper = join(here, 'pausessh')
+        writeFileSync(
+          wrapper,
+          `#!/bin/sh\ncase "$*" in *'${pattern}'*) if [ ! -e '${want}' ]; then : > '${want}'; i=0; while [ ! -e '${paused}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; fi ;; esac\nexec ssh "$@"\n`,
+        )
+        chmodSync(wrapper, 0o755)
+        const dir = fresh({ opts: { health: { answerMs: 6_000 } }, target: { ssh: [wrapper, ...master.ssh.slice(1)] } })
+        const s = startE2E(dir, GREEN, {}, 90_000)
+        try {
+          await until(() => existsSync(want), 120_000, `${pattern} was called`)
+          t.pause!()
+          writeFileSync(paused, '')
+          const t0 = Date.now()
+          const r = await s.done
+          const took = Date.now() - t0
+          expect(r.output).toMatch(/target "box" could not start the run/)
+          expect(r.code, r.output).toBe(0)
+          expect(r.globalSetup).toBe(1)
+          expect(took, r.output).toBeLessThan(45_000)
+        } finally {
+          t.unpause!()
+          master.close()
+        }
+      })
+    }
 
     const SLOW = (pids: string) => `import { appendFileSync } from 'node:fs'
 import { it } from 'vitest'

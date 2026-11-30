@@ -476,17 +476,22 @@ async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): P
 }
 
 /** A run request for the real ssh/rtest transports: a tree of one file, staged as sent. */
-function sshRequest(o: { run: string; script?: string; answerMs?: number; transport?: 'ssh' | 'rtest'; rtest?: string }): TransportRun {
+function sshRequest(o: { run: string; script?: string; answerMs?: number; transport?: 'ssh' | 'rtest'; rtest?: string; history?: boolean }): TransportRun {
   const top = tempDir()
   execFileSync('git', ['init', '-q'], { cwd: top })
   writeFileSync(join(top, 'notes.txt'), 'work in progress\n')
+  let history: TransportRun['history'] = null
+  if (o.history === true) {
+    execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'h'], { cwd: top })
+    history = { head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: top, encoding: 'utf8' }).trim(), base: null }
+  }
   return {
     target: { name: 'box', transport: o.transport ?? 'ssh', host: 'h', ssh: [FAKE_SSH], rtest: o.rtest },
     run: o.run,
     top,
     cwd: top,
     script: o.script ?? 'true',
-    history: null,
+    history,
     gitDir: '.dvitest/git/k.git',
     signal: new AbortController().signal,
     onStderr: () => {},
@@ -501,16 +506,22 @@ describe('round 1, P1-3: every ssh call carries a keepalive bound by answerMs', 
     const home = tempDir()
     const log = join(home, 'ssh.log')
     await withEnv({ FAKE_HOME: home, FAKE_SSH_LOG: log }, async () => {
-      const r = sshRequest({ run: `${Date.now()}-1-ka`, answerMs: 6_000 })
+      const r = sshRequest({ run: `${Date.now()}-1-ka`, answerMs: 6_000, history: true })
       await sshTransport().probe(r.target, { answerMs: 6_000, signal: new AbortController().signal })
       const res = await sshTransport().run(r)
       expect(res.code).toBe(0)
     })
     const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean)
-    expect(calls.length).toBeGreaterThanOrEqual(4)
+    expect(calls.length).toBeGreaterThanOrEqual(5)
+    // the history push went through it too
+    expect(calls.some((c) => c.includes('git-receive-pack'))).toBe(true)
     for (const c of calls) {
       expect(c).toContain('ServerAliveInterval=2')
       expect(c).toContain('ServerAliveCountMax=3')
+      // round 2, P1-C: never a connection shared by the user's config, and a bounded connect
+      expect(c).toContain('ControlMaster=no')
+      expect(c).toContain('ControlPath=none')
+      expect(c).toContain('ConnectTimeout=6')
     }
   })
 
@@ -525,6 +536,9 @@ describe('round 1, P1-3: every ssh call carries a keepalive bound by answerMs', 
     expect(text).toMatch(/RTEST_SSH=.*ServerAliveInterval=10/)
     expect(text).toMatch(/RTEST_SSH=.*ServerAliveCountMax=3/)
     expect(text).toContain('RTEST_NO_MUX=1')
+    expect(text).toMatch(/RTEST_SSH=.*ControlMaster=no/)
+    expect(text).toMatch(/RTEST_SSH=.*ControlPath=none/)
+    expect(text).toMatch(/RTEST_SSH=.*ConnectTimeout=30/)
   })
 })
 
