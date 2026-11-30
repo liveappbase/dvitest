@@ -33,8 +33,10 @@ jobs:
       - run: npm test
 
   # The pass-through relies on vitest worker classes marked experimental, and dvitest run on
-  # how vitest hands CLI options to projects. This leg runs those cells on the newest vitest 5;
-  # when it is green on a newer minor, widen the peer range.
+  # how vitest hands CLI options to projects. The queue relies on an order vitest does not
+  # document: a reporter's onTestRunStart before globalSetup and the pool, configureVitest before
+  # the reporters are built, and a project's maxWorkers read at each run. This leg runs those
+  # cells on the newest vitest 5; when it is green on a newer minor, widen the peer range.
   latest-vitest-5:
     name: cells on the latest vitest 5
     runs-on: ubuntu-latest
@@ -49,4 +51,4 @@ jobs:
       - run: npm i --no-save vitest@5
       - run: node -e "console.log('vitest', require('vitest/package.json').version)"
       - run: npm run build
-      - run: npx vitest run test/equal.test.ts test/cli.test.ts test/projects.test.ts
+      - run: npx vitest run test/equal.test.ts test/cli.test.ts test/projects.test.ts test/plugin.test.ts test/fastlane.test.ts test/watch.test.ts
