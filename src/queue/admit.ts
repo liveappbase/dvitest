@@ -1,0 +1,346 @@
+// Waiting for a slot, in the open.
+//
+// THE WAIT IS VISIBLE. A run that waits prints a line at once ("waiting for a slot"), before its
+// first sleep, then one every `heartbeatMs`. A reader that sees nothing treats a quiet process
+// as hung, so an invisible queue decays into no queue. A run that does not wait prints nothing.
+//
+// SLOT EXCLUSION IS THE WHOLE MECHANISM: there is no load check. Two failures remain, with two
+// answers:
+//
+//     a slot held by a live holder   -> wait; past the bound, take the ONE overflow slot
+//     the queue itself is broken     -> go on at once, unqueued, and SAY so
+//
+// THE BOUNDED WAIT. Past `maxWaitMs` a waiter takes the overflow slot, `slots/slot-<budget>`.
+// The bound is the slot COUNT: six waiters that age out together still find only one overflow
+// slot between them, so the machine holds at budget + 1 (+ the fast lane) and the rest pass
+// through the overflow slot one by one. A waiter never takes a slot from a live holder; the
+// kernel gives a lock back on death alone. So CONCURRENCY is bounded, always; PROGRESS is not:
+// a wedged holder keeps its slot until a person ends it (`dvitest status` names it).
+//
+// THE FAST LANE. A SMALL run (the caller says so) tries every normal slot and then
+// `slots/fast-0`, so it does not wait behind big runs. A run that is not small never tries
+// fast-0. The machine bound is budget + 1 overflow + 1 fast, by design.
+//
+// NO FIFO. An earlier design ordered waiters with ticket files, and a ticket that could not be
+// read sat at the head of the queue for ever. The trade: a waiter can be overtaken. The goal is
+// per-run latency, holds are minutes, and the journal records every wait, so starvation would
+// show as a fact.
+import { existsSync } from 'node:fs'
+import { loadavg } from 'node:os'
+import { basename, dirname, join } from 'node:path'
+import { DEFAULT_MAX_WAIT_MS } from './config.js'
+import { acquireSlot, FAST_SLOT, type Slot, type SlotKind } from './lock.js'
+import { recordAdmit, recordHold, type Fields } from './record.js'
+import { enterWaiting, type WaiterTicket } from './waiters.js'
+
+export interface AdmitOptions {
+  dir: string
+  budget: number
+  /** How long to wait before the overflow slot is taken. Default: config.ts's 2 hours. */
+  maxWaitMs?: number
+  heartbeatMs: number
+  /** How often to try again. Default: 1 s. */
+  pollMs?: number
+  /** Where a waiting line goes. */
+  onLine: (line: string) => void
+  /** The journal's `kind`. Default: `vitest`. */
+  kind?: string
+  /** What the slot is held for, so `dvitest status` can name the run. A label, never an identity. */
+  label?: string
+  /** A small run: it may take the fast lane. */
+  small?: boolean
+  /** Extra fields for both journal rows. They never replace a field of the queue's own. */
+  fields?: Fields
+  now?: () => number
+  /** The poll wait; it should end early on an abort of `signal`. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /** Stops the wait: admit() then RESOLVES `{ aborted: true }`, holds nothing and journals nothing. */
+  signal?: AbortSignal
+  /** How a slot is taken; injected only so a test can see the forced call's options. */
+  acquire?: typeof acquireSlot
+  probeLoad?: () => number
+}
+
+export interface Admission {
+  /** The queue could not be used and the run goes on unqueued. The caller has been told. */
+  bypassed: boolean
+  /** The caller's `signal` ended the wait. Nothing is held; the caller must not run. */
+  aborted: boolean
+  waitedMs: number
+  /** Which slot is held; null when none is. */
+  slot: SlotKind | null
+  /** The normal or overflow slot index; -1 for the fast lane or when none is held. */
+  index: number
+  /** The locked descriptor; -1 when none is held. */
+  fd: number
+  /**
+   * Gives the slot back, then writes ONE hold row. The slot goes first: a slow or failing write
+   * must never keep a slot that every waiter is behind. A second call writes no second row.
+   */
+  release: () => void
+}
+
+/** Which tree this run came from, as a folder NAME, never a path: the nearest folder with a
+ *  `.git`, else the working directory's own name. */
+export function treeName(cwd: string): string {
+  let d = cwd
+  for (let up = 0; up < 40; up++) {
+    if (existsSync(join(d, '.git'))) return basename(d)
+    const parent = dirname(d)
+    if (parent === d) break
+    d = parent
+  }
+  return basename(cwd)
+}
+
+/**
+ * Journal a run that took no slot because an ancestor holds one (DVITEST_QUEUE_HELD). It prints
+ * nothing, but it is COUNTED: otherwise the marker, set by hand, would be a silent way out of
+ * the queue.
+ */
+export function recordInherited(dir: string, budget: number, kind: string, fields: Fields = {}): void {
+  recordAdmit(dir, {
+    ts: new Date().toISOString(),
+    waitedS: 0,
+    budget,
+    load1: loadavg()[0] ?? Number.NaN,
+    kind: `${kind}:inherited`,
+    // not a bypass: a bypass is the queue failing, and this is the queue working
+    bypassed: false,
+    tree: treeName(process.cwd()),
+    pid: process.pid,
+    ...extraFields(fields),
+  })
+}
+
+/** The journal's own fields. A caller's extra field of the same name is dropped, never written
+ *  over one of these: the readers of the journal key on them. */
+const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS'])
+
+function extraFields(fields: Fields | undefined): Fields {
+  if (fields === undefined) return {}
+  return Object.fromEntries(Object.entries(fields).filter(([k]) => !RESERVED.has(k)))
+}
+
+const POLL_MS = 1000
+/** After this, the wait no longer looks normal, and the line says how to find the holder. */
+const ESCAPE_AFTER_MS = 60_000
+
+/** The poll wait, ended early by an abort. It never rejects. */
+const realSleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal?.aborted === true) {
+      resolve()
+      return
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+
+const secs = (ms: number): string => `${Math.round(ms / 1000)}s`
+/** For the bound, which is hours: "7620s" is easy to misread by an order of magnitude. */
+const dur = (ms: number): string => {
+  const total = Math.round(ms / 60_000)
+  if (total < 2) return secs(ms)
+  const h = Math.floor(total / 60)
+  const m = total % 60
+  return h === 0 ? `${m}m` : m === 0 ? `${h}h` : `${h}h${m}m`
+}
+
+const STATUS = '`dvitest status`'
+
+/**
+ * Wait until this process may run, then return a handle that gives the slot back.
+ *
+ * It never throws for a reason on the queue's side: every failure of the mechanism gives a
+ * BYPASSED admission. This is a resource governor on a developer's machine, not a safety wall.
+ */
+export async function admit(opts: AdmitOptions): Promise<Admission> {
+  const now = opts.now ?? Date.now
+  const sleep = opts.sleep ?? realSleep
+  const probeLoad = opts.probeLoad ?? (() => loadavg()[0] ?? Number.NaN)
+  const started = now()
+  const kind = opts.kind ?? 'vitest'
+  const maxWaitMs = opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS
+  const pollMs = opts.pollMs ?? POLL_MS
+  const take = opts.acquire ?? acquireSlot
+  const small = opts.small === true
+  const tree = treeName(process.cwd())
+  const label = (opts.label ?? kind).slice(0, 120)
+  const extra = extraFields(opts.fields)
+
+  const cancelled = (): boolean => opts.signal?.aborted === true
+  // a caller's callback that aborts and then throws has still said "stop"
+  const guarded = <T>(fn: () => T, onAbort: T): T => {
+    try {
+      return fn()
+    } catch (e) {
+      if (cancelled()) return onAbort
+      throw e
+    }
+  }
+  const say = (line: string): void => guarded(() => opts.onLine(line), undefined)
+  const aborted = (): Admission => ({ bypassed: false, aborted: true, waitedMs: now() - started, slot: null, index: -1, fd: -1, release: () => {} })
+
+  // THE LAST WORD ON AN ABORT comes after every callback that can still abort, and before the
+  // row. Returns the row's time when it was written; the hold row joins on its `ts`.
+  const journal = (bypassed: boolean, waitedMs: number, slot: SlotKind | null, forced?: 'wait'): { ts: string; at: number } | null => {
+    const load1 = guarded(probeLoad, Number.NaN)
+    if (cancelled()) return null
+    const at = now()
+    const ts = new Date(at).toISOString()
+    recordAdmit(opts.dir, {
+      ts,
+      waitedS: Math.round(waitedMs / 1000),
+      budget: opts.budget,
+      load1,
+      kind,
+      bypassed,
+      tree,
+      pid: process.pid,
+      ...(slot === null ? {} : { slot }),
+      ...(forced === undefined ? {} : { forced }),
+      ...extra,
+    })
+    return { ts, at }
+  }
+
+  // ONE LINE PER BYPASSED RUN; when a slot FILE is the cause it names the file and the fix.
+  const bypass = (cause: string, waitedMs: number, fix?: string): Admission => {
+    say(`dvitest: admission bypassed (${cause}) — running unqueued${fix === undefined ? '' : `. ${fix}`}`)
+    if (journal(true, waitedMs, null) === null) return aborted()
+    return { bypassed: true, aborted: false, waitedMs, slot: null, index: -1, fd: -1, release: () => {} }
+  }
+
+  let announced = false
+  let lastBeat = started
+  let saidEscape = false
+  let slot: Slot | null = null
+  let forcedAfter: number | null = null
+  /** The bound passed AND the overflow slot was held too: the state the bounded wait cannot fix. */
+  let overflowAlsoHeld = false
+  let ticket: WaiterTicket | null = null
+  try {
+    for (;;) {
+      const waited = now() - started
+      try {
+        slot = take(opts.dir, { budget: opts.budget, label, fast: small })
+        if (slot === null && waited >= maxWaitMs) {
+          // PAST THE BOUND: ask again with ONE MORE SLOT than the budget, and ONLY that one
+          // (`from`). The two calls are two walks, so a normal slot freeing in between would
+          // otherwise be taken and reported as an overflow admission.
+          slot = take(opts.dir, { budget: opts.budget + 1, from: opts.budget, label: `FORCED after ${secs(waited)}: ${label}` })
+          // ONLY if it took the overflow slot
+          if (slot !== null && slot.bypassed !== true) forcedAfter = waited
+          if (slot === null) overflowAlsoHeld = true
+        }
+      } catch {
+        if (cancelled()) return aborted()
+        return bypass('queue error', now() - started)
+      }
+      // An abort is read AFTER the walk: a slot this walk won after the abort goes back at once.
+      if (cancelled()) {
+        slot?.release()
+        return aborted()
+      }
+      if (slot?.bypassed === true) return bypass(slot.cause?.reason ?? 'queue state unusable', now() - started, slot.cause?.fix)
+      if (slot !== null) break
+
+      // the heartbeat: the FIRST line before any sleep
+      if (!announced) {
+        say('dvitest: waiting for a slot — all slots busy, waited 0s')
+        announced = true
+        lastBeat = now()
+        ticket = enterWaiting(opts.dir, { since: started, what: label, kind, tree })
+      } else if (now() - lastBeat >= opts.heartbeatMs) {
+        say(`dvitest: still waiting — all slots busy, waited ${secs(waited)}`)
+        // the promise is CONDITIONAL: it is false when the overflow slot is held too
+        if (waited >= ESCAPE_AFTER_MS && !saidEscape && !overflowAlsoHeld) {
+          say(`dvitest: this is a long wait. ${STATUS} names the holder. Past ${dur(maxWaitMs)} this run takes an extra slot, IF one is free by then.`)
+          saidEscape = true
+        }
+        // and RETRACTED, on every heartbeat, once it is not true
+        if (overflowAlsoHeld) {
+          say(
+            `dvitest: PAST THE ${dur(maxWaitMs)} BOUND AND STILL WAITING — the extra slot is held too, so there is nothing ` +
+              `left for this run to take. Nothing here can free a wedged holder: ${STATUS} names each one, and a person has to end it.`,
+          )
+        }
+        lastBeat = now()
+      }
+      try {
+        await sleep(pollMs, opts.signal)
+      } catch {
+        if (cancelled()) return aborted()
+        return bypass('the poll wait failed', now() - started)
+      }
+    }
+  } finally {
+    ticket?.leave()
+  }
+
+  const won = slot
+  const kindOf: SlotKind = forcedAfter !== null ? 'overflow' : won.name === FAST_SLOT ? 'fast' : 'normal'
+  const waitedMs = now() - started
+  let journaled: { ts: string; at: number } | null
+  try {
+    if (forcedAfter !== null) {
+      // say what it does NOT mean: the queue did not give up; the machine is still bounded
+      say(
+        `dvitest: waited ${secs(waitedMs)} for a slot and took the overflow slot — the machine is still bounded at ` +
+          `${opts.budget + 1} runs. ${STATUS} names what is holding the rest.`,
+      )
+    } else if (announced) {
+      say(kindOf === 'fast' ? `dvitest: admitted — the fast lane, waited ${secs(waitedMs)}` : `dvitest: admitted — slot ${won.index + 1} of ${opts.budget}, waited ${secs(waitedMs)}`)
+    }
+    journaled = journal(false, waitedMs, kindOf, forcedAfter === null ? undefined : 'wait')
+  } catch (e) {
+    // a callback that threw with no abort: the caller's own failure, but the slot goes back first
+    won.release()
+    throw e
+  }
+  if (journaled === null) {
+    won.release()
+    return aborted()
+  }
+  const admitted = journaled
+  let heldRowWritten = false
+  return {
+    bypassed: false,
+    aborted: false,
+    waitedMs,
+    slot: kindOf,
+    index: won.index,
+    fd: won.fd,
+    release: () => {
+      won.release()
+      if (heldRowWritten) return
+      heldRowWritten = true
+      const at = now()
+      let load1 = Number.NaN
+      try {
+        load1 = probeLoad()
+      } catch {
+        /* NaN */
+      }
+      recordHold(opts.dir, {
+        ts: new Date(at).toISOString(),
+        admitted: admitted.ts,
+        heldS: Math.round((at - admitted.at) / 100) / 10,
+        kind,
+        tree,
+        pid: process.pid,
+        load1,
+        slot: kindOf,
+        ...extra,
+      })
+    },
+  }
+}

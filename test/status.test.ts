@@ -1,0 +1,70 @@
+// Pins `dvitest status` (cell 9) on a queue dir with known contents: the held slots with their
+// kind (normal, overflow, fast), each holder's pid and label; the runs waiting; and the last 24 h
+// of waits from the journal. CONTROL: an empty queue dir says that nothing is held, nobody waits
+// and nothing was admitted.
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { recordAdmit } from '../src/queue/index.js'
+import { cleanupFixtures, REPO } from './support/fixture.js'
+import { holder, killChildren, queueDir, waiter, waitFor } from './support/queue.js'
+
+afterEach(killChildren)
+afterAll(cleanupFixtures)
+
+function status(dir: string): { code: number | null; out: string } {
+  const r = spawnSync(process.execPath, [join(REPO, 'dist', 'bin', 'dvitest.js'), 'status'], {
+    env: { ...process.env, DVITEST_QUEUE_DIR: dir, DVITEST_QUEUE_SLOTS: '1', NO_COLOR: '1' },
+    encoding: 'utf8',
+  })
+  return { code: r.status, out: r.stdout + r.stderr }
+}
+
+const row = (agoMs: number, waitedS: number) => ({
+  ts: new Date(Date.now() - agoMs).toISOString(),
+  waitedS,
+  budget: 1,
+  load1: 1,
+  kind: 'vitest',
+  bypassed: false,
+  slot: 'normal' as const,
+})
+
+describe('cell 9: dvitest status', () => {
+  it('names the held slots with their kind, the waiting runs and 24 h of waits', async () => {
+    const dir = queueDir()
+    const normal = await holder('dvitest', dir, { budget: 1, label: 'a big run' })
+    const overflow = await holder('dvitest', dir, { budget: 2, from: 1, label: 'a forced run' })
+    const fast = await holder('dvitest', dir, { budget: 0, fast: true, label: 'a small run' })
+    const w = waiter(dir, 1, true, 3_600_000, 'a waiting run')
+    await waitFor(() => w.out().includes('waiting for a slot'), 10_000, 'the waiter to wait')
+    recordAdmit(dir, row(60_000, 0))
+    recordAdmit(dir, row(120_000, 10))
+    recordAdmit(dir, row(180_000, 100))
+    recordAdmit(dir, row(2 * 86_400_000, 999))
+    const s = status(dir)
+    expect(s.code).toBe(0)
+    const lines = s.out.split('\n')
+    const line = (name: string) => lines.find((l) => l.includes(name)) ?? ''
+    expect(line('slot-0')).toMatch(/normal/)
+    expect(line('slot-0')).toContain(`pid ${normal.pid}`)
+    expect(line('slot-0')).toContain('a big run')
+    expect(line('slot-1')).toMatch(/overflow/)
+    expect(line('slot-1')).toContain(`pid ${overflow.pid}`)
+    expect(line('fast-0')).toMatch(/fast/)
+    expect(line('fast-0')).toContain(`pid ${fast.pid}`)
+    expect(s.out).toMatch(/waiting: 1/)
+    expect(line('a waiting run')).toContain(`pid ${w.pid}`)
+    expect(s.out).toContain('last 24h: 3 admissions, 2 of them waited')
+    expect(s.out).toMatch(/p50 10s/)
+    expect(s.out).not.toContain('999')
+  })
+
+  it('CONTROL: an empty queue dir', () => {
+    const s = status(queueDir())
+    expect(s.code).toBe(0)
+    expect(s.out).toContain('no slot is held')
+    expect(s.out).toContain('nobody is waiting')
+    expect(s.out).toContain('no admissions recorded yet')
+  })
+})
