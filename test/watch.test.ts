@@ -288,12 +288,21 @@ describe('the policy at a watch start runs once, at the first run (round 4, P2-2
     await waitFor(() => /Waiting for file changes/.test(w.output()) || w.child.exitCode !== null, 30_000, 'the standalone watcher to wait')
     expect(w.child.exitCode, w.output()).toBeNull()
     expect(filesStarted(dir), 'standalone runs no test at the start').toBe(0)
-    appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
-    await waitFor(() => watchRows(q).length === 1 || w.child.exitCode !== null, 30_000, 'the rerun\'s row')
+    // "Waiting for file changes" can come before the file watcher sees an edit (its first scan),
+    // so edit again until a rerun starts: wait for the state, never for a time
+    const until = Date.now() + 30_000
+    while (filesStarted(dir) === 0 && w.child.exitCode === null) {
+      if (Date.now() > until) throw new Error('timed out waiting for an edit to start a rerun')
+      appendFileSync(join(dir, 'two', 'g1.test.mjs'), '// edit\n')
+      for (const t = Date.now() + 2000; Date.now() < t && filesStarted(dir) === 0 && w.child.exitCode === null; ) await sleep(50)
+    }
+    await waitFor(() => watchRows(q).length >= 1 || w.child.exitCode !== null, 30_000, 'the rerun\'s row')
     expect(w.child.exitCode, `the watcher is still running\n${w.output()}`).toBeNull()
-    expect(watchRows(q)).toEqual([expect.objectContaining({ unqueued: true, specs: 1, policy: 'skipped' })])
+    // the first run of the start was not asked; a later rerun (a second edit) asks nothing either
+    expect(watchRows(q)[0]).toEqual(expect.objectContaining({ unqueued: true, specs: 1, policy: 'skipped' }))
+    for (const r of watchRows(q)) expect(r).toEqual(expect.objectContaining({ unqueued: true, specs: 1 }))
     expect(readAdmits(q, 0).filter((r) => r.refused === true), 'no refused row').toEqual([])
-    expect(filesStarted(dir), 'the edited file ran').toBe(1)
+    expect(filesStarted(dir), 'the edited file ran').toBeGreaterThanOrEqual(1)
     expect(policyCalls(dir), 'no policy call').toEqual([])
     expect(await slots.stop(), 'a slot held by the standalone watcher').toBe(false)
   }, 120_000)
