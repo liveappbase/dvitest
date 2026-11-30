@@ -576,11 +576,9 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
       const hooked = g[HOOKED] as WeakMap<object, Hooked>
       const prior = hooked.get(vitest)
       if (prior?.config === vitest.config) return
-      if (prior !== undefined) {
-        prior.run.close()
-        // the globalSetup of the earlier start ran; the new start runs its own after admission
-        ;(globalThis as unknown as Globals)[GLOBAL_SETUP_MARK] = false
-      }
+      // a restart (a config edit) happens only in watch mode, which admits nothing, so the
+      // globalSetup mark of the earlier start is never read again
+      if (prior !== undefined) prior.run.close()
       const run = new QueueRun(vitest, opts)
       hooked.set(vitest, { config: vitest.config, run })
       vitest.config.reporters.push({
