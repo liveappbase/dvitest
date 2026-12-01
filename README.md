@@ -236,13 +236,17 @@ Anything else stays here, and one line names the first item that failed:
 3. Every test file vitest finds here is in the list that is sent: a test file git ignores, or one
    outside the git work tree (`--dir`, `--root` above it), would run here and not there. A file is
    the path vitest found, read part by part: every link on it (the file, or a folder above it) must
-   be sent, with a relative path that stays inside the tree, and so must the file it reaches. A link
-   git ignores is not sent, even when the file it points to is; a link to a file outside the tree,
-   or one with an absolute path, would reach another file on the target, or none. A `..` in a
-   link's path must climb out of a folder that holds a sent file (the target has no other folders).
-4. No sent link, on a test file's path or not, has an absolute path or a relative one that leaves
-   the tree: a test that imports a helper through it would import, on the target, whatever the
-   target has at that place.
+   be sent and keep to the link rule below, and so must the file it reaches. A link git ignores is
+   not sent, even when the file it points to is.
+4. Every sent link, on a test file's path or not, keeps to THE LINK RULE: (1) no backslash in its
+   path or its text; (2) its text is relative; (3) its text, joined to the link's own folder and
+   read as text alone (`..` taken off by name), stays inside the tree; (4) every folder that text
+   walks through holds a sent file, and it ends at a sent file or at such a folder; (5) none of
+   those places, and no folder above the link, is itself a link. With (5), the system's reading of
+   the link and a reading of its text (vitest and node take `..` off by name) are the same path; with
+   (3) and (4), the target has that path. So a chain of links, a link through another link and a
+   detour through a folder that is not sent all keep the run here: a test that imports a helper
+   through such a link could import, on the target, whatever the target has at that place.
 5. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
    `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
    `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
@@ -271,8 +275,9 @@ a run there of the same commit (a parity run) is the proof.
   (uncommitted changes included; a deleted file is not sent) and the untracked files git does not
   ignore. Never an ignored file, never `.git`. The list is copied into a folder of its own, that
   copy is what the send check reads, and that copy is what the transport sends: nothing else of
-  the tree. A link is sent as a link, and one that leaves the tree keeps the run here (item 4 of
-  the supported shape): what a link points to outside the tree is never sent.
+  the tree. A link is sent as a link, and one that breaks the link rule keeps the run here (item 4
+  of the supported shape): what a link points to outside the tree is never sent. A link that
+  changed between that check and the copy keeps the run here too.
 - A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here (this
   version sends none; one line names its path). One inside an ignored folder is not sent and does
   not stop the run.
@@ -372,7 +377,11 @@ once, later runs read only what the remote ref gained. A cache file that cannot 
 written, or that others could change, makes every string count, and the line says why. Ignore
 the file in `.gitignore`, or move it out of the tree. A file over 8 MB is not scanned, and keeps
 the run here too. A `.rtestignore` in the tree is named in the first line:
-the rtest transport then sends less than git would.
+the rtest transport then sends less than git would. Before rtest is called, dvitest asks git in the
+copy that is sent, the way rtest asks it, which files it ignores: an ignore file that git ignores
+itself is not sent, and can un-ignore a file here that the copy then ignores. Anything listed
+keeps the run off an rtest target, and the line names the files; track that ignore file, or run
+here.
 
 rtest keeps a mirror of what it was sent on its server after the run, so this check is the only
 wall.

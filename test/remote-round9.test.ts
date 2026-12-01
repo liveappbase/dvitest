@@ -2,16 +2,16 @@
 // (test/support/local-transport.mjs), unit cells, and the transports with the fake ssh and rtest.
 // Each failure cell has its control.
 // - A, A SENT LINK THAT LEAVES THE TREE: any sent link, not only one on a test file's path, whose
-//   text is absolute or climbs out of the tree (read as specPath reads it) reaches, on the target,
+//   text is absolute or climbs out of the tree (the link rule, shape.ts) reaches, on the target,
 //   whatever the target has at that place. A test that imports a helper through such a link stays
 //   here, with no transport call, and the line names the link. CONTROLS: the same helper inside the
 //   tree goes and is RED there as here; a sent link whose text stays inside the tree goes, RED there
 //   as here.
-// - B, A DETOUR ON A LINK'S TEXT: a part of a link's text that a later `..` climbs out of must be a
-//   folder that holds a sent file (the target has no other folders): through a folder git ignores,
-//   or one that does not exist, the run stays here. CONTROL: the same link without the detour goes;
-//   a detour through a sent folder is read through. And `..` after a LINK climbs from where the link
-//   leads, not from where it is: `self -> .` then `self/../x` leaves the tree.
+// - B, A DETOUR ON A LINK'S TEXT: every place a link's text walks through must be a folder that
+//   holds a sent file (the link rule, shape.ts): through a folder git ignores, or one that does not
+//   exist, the run stays here. CONTROL: the same link without the detour goes; a detour through a
+//   sent folder is read through. And a text through another link (`self -> .` then `self/../x`)
+//   stays here: the kernel climbs from where that link leads, the text from where it is.
 // - C, EVERY SSH LINE: the probe, the history push (GIT_SSH_COMMAND), rsync's `-e`, the run, and
 //   rtest's own (RTEST_SSH) each carry ForwardAgent=no and ClearAllForwardings=yes before the
 //   user's own words. CONTROL: each of those calls was seen.
@@ -23,7 +23,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { specPath } from '../src/remote/shape.js'
+import { sentLinks, specPath } from '../src/remote/shape.js'
 import type { TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
@@ -64,7 +64,7 @@ describe('round 9, A: a sent link that leaves the tree, on no test path', () => 
     const away = await runRemote(dir, { args: ['imp.test'] })
     expect(here.code, here.output).toBe(1)
     expect(away.calls).toEqual([])
-    expect(away.output).toMatch(/this run stays here — a sent link's text is absolute or leaves the git work tree.*: lib\/helper\.mjs\./)
+    expect(away.output).toMatch(/this run stays here — a sent link does not keep to the link rule.*: lib\/helper\.mjs \(leaves the tree\)\./)
     expect(away.code).toBe(1)
   })
 
@@ -78,7 +78,7 @@ describe('round 9, A: a sent link that leaves the tree, on no test path', () => 
     commit(dir, 'import through an absolute link')
     const away = await runRemote(dir, { args: ['imp.test'] })
     expect(away.calls).toEqual([])
-    expect(away.output).toMatch(/this run stays here — a sent link's text is absolute or leaves the git work tree.*: lib\/helper\.mjs\./)
+    expect(away.output).toMatch(/this run stays here — a sent link does not keep to the link rule.*: lib\/helper\.mjs \(absolute\)\./)
     expect(away.code).toBe(1)
   })
 
@@ -122,32 +122,33 @@ describe("round 9, B: a detour on a link's text", () => {
     return top
   }
   const sent = (...more: string[]) => new Set(['in.test.mjs', 'shared/kept.txt', ...more])
+  const at = (top: string, rel: string, s: Set<string>) => specPath(top, join(top, rel), s, sentLinks(top, [...s]))
 
   it('through a folder that holds no sent file, then `..`: the run stays here, naming the link', () => {
     const top = tree()
     symlinkSync('../ignoredfolder/../in.test.mjs', join(top, 'tests', 'k.test.mjs'))
-    expect(specPath(top, join(top, 'tests', 'k.test.mjs'), sent('tests/k.test.mjs'))).toMatchObject({ kind: 'link', link: 'tests/k.test.mjs', why: 'unsent folder' })
+    expect(at(top, 'tests/k.test.mjs', sent('tests/k.test.mjs'))).toMatchObject({ kind: 'link', link: 'tests/k.test.mjs', why: 'reaches what is not sent' })
   })
 
   it('through a folder that does not exist, then `..`: the run stays here, naming the link', () => {
     const top = tree()
     symlinkSync('../nothere/../in.test.mjs', join(top, 'tests', 'n.test.mjs'))
-    expect(specPath(top, join(top, 'tests', 'n.test.mjs'), sent('tests/n.test.mjs'))).toMatchObject({ kind: 'link', link: 'tests/n.test.mjs', why: 'unsent folder' })
+    expect(at(top, 'tests/n.test.mjs', sent('tests/n.test.mjs'))).toMatchObject({ kind: 'link', link: 'tests/n.test.mjs', why: 'reaches what is not sent' })
   })
 
   it('CONTROL: the same link without the detour, and a detour through a folder that holds a sent file: in', () => {
     const top = tree()
     symlinkSync('../in.test.mjs', join(top, 'tests', 'k.test.mjs'))
     symlinkSync('../shared/../in.test.mjs', join(top, 'tests', 's.test.mjs'))
-    expect(specPath(top, join(top, 'tests', 'k.test.mjs'), sent('tests/k.test.mjs'))).toEqual({ kind: 'in', rel: 'in.test.mjs', spelled: 'tests/k.test.mjs' })
-    expect(specPath(top, join(top, 'tests', 's.test.mjs'), sent('tests/s.test.mjs'))).toEqual({ kind: 'in', rel: 'in.test.mjs', spelled: 'tests/s.test.mjs' })
+    expect(at(top, 'tests/k.test.mjs', sent('tests/k.test.mjs'))).toEqual({ kind: 'in', rel: 'in.test.mjs', spelled: 'tests/k.test.mjs' })
+    expect(at(top, 'tests/s.test.mjs', sent('tests/s.test.mjs'))).toEqual({ kind: 'in', rel: 'in.test.mjs', spelled: 'tests/s.test.mjs' })
   })
 
-  it("`..` after a link climbs from where the link leads: `self -> .` then `../self/../outside.test.mjs` leaves", () => {
+  it("`..` after a link: `self -> .` then `../self/../in.test.mjs` stays here (round 10: a text through another link breaks the link rule)", () => {
     const top = tree()
     symlinkSync('.', join(top, 'self'))
-    symlinkSync('../self/../outside.test.mjs', join(top, 'tests', 't.test.mjs'))
-    expect(specPath(top, join(top, 'tests', 't.test.mjs'), sent('self', 'tests/t.test.mjs'))).toMatchObject({ kind: 'link', why: 'leaves' })
+    symlinkSync('../self/../in.test.mjs', join(top, 'tests', 't.test.mjs'))
+    expect(at(top, 'tests/t.test.mjs', sent('self', 'tests/t.test.mjs'))).toMatchObject({ kind: 'link', link: 'tests/t.test.mjs', why: 'through another link' })
   })
 
   it('a run whose test file is a tracked link through an ignored folder and back: it stays here, naming the file', async () => {

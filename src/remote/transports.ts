@@ -10,10 +10,14 @@
 // queue, and deletes the run folder at the end. The mirror STAYS on the server for the next run:
 // that is why the send check runs before any call. rtest asks git what to leave out; it is pointed
 // at the tree's own git (GIT_DIR, and GIT_WORK_TREE = the staged folder), with the user's config
-// and ignore files as the send list read them (`userConfigEnv`), so it leaves out nothing of the
-// list (with no git, rtest reads `.gitignore` files itself, and would drop a tracked file that a
-// pattern matches). What it leaves out it also deletes from the mirror (`--delete-excluded`), so a
-// file it ignored is MISSING there, never an old copy.
+// and ignore files as the send list read them (`userConfigEnv`): with no git, rtest reads
+// `.gitignore` files itself, and would drop a tracked file that a pattern matches. That alone does
+// NOT make its answer the send list's: the staged folder holds only sent files, so an ignore file
+// that is ignored itself (not sent) can un-ignore a file here that the staged folder's ignore files
+// ignore. So before rtest is called, the same question is asked in the staged folder with rtest's
+// environment, and a non-empty answer keeps the run off the target. What rtest leaves out it also
+// deletes from the mirror (`--delete-excluded`), so a file it ignored is MISSING there, never an old
+// copy.
 //
 // SSH: rsync sends the staged folder into a fresh run folder under `dir` (default ~/.dvitest/runs).
 // The run script goes over the session's stdin into a file only the user can read, next to the
@@ -242,18 +246,12 @@ export function rtestTransport(): Transport {
     probe: sshProbe,
     async run(r) {
       const t = r.target
-      const early = await pushHistory(r)
-      if (early !== null) return early
       let gitDir: string
       try {
         gitDir = execFileSync('git', ['-C', r.top, ...USER_GIT, 'rev-parse', '--absolute-git-dir'], { env: userEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
       } catch {
         return notReady(r, 'the git folder of the tree could not be found')
       }
-      // rtest sends the folder it is given (the staged list), and runs the script from the same
-      // place in it as the folder it is started from
-      const cwd = join(r.send.dir, relative(r.top, r.cwd))
-      mkdirSync(cwd, { recursive: true })
       const env: NodeJS.ProcessEnv = {
         ...childEnv(),
         // rtest's own git reads the user's config and ignore files as the send list did, and the
@@ -265,6 +263,28 @@ export function rtestTransport(): Transport {
         RTEST_SSH: sshLine(t, r.answerMs).join(' '),
         RTEST_NO_MUX: '1',
       }
+      // WHAT RTEST WOULD LEAVE OUT, asked as rtest asks it, in the staged folder, with its own
+      // environment: an ignore file that is ignored itself (and so not sent) can un-ignore a file
+      // here, and in the staged folder the same file is ignored. Anything listed keeps the run off
+      // this target, before anything is pushed or synced
+      let ignored: string[]
+      try {
+        ignored = execFileSync('git', ['-C', r.send.dir, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+          .split('\0')
+          .filter((p) => p !== '')
+      } catch {
+        return notReady(r, "rtest's git could not list the staged copy")
+      }
+      if (ignored.length > 0) {
+        const list = ignored.length <= 3 ? ignored.join(', ') : `${ignored.slice(0, 3).join(', ')} and ${ignored.length - 3} more`
+        return notReady(r, `rtest's git ignores a sent file in the staged copy (an ignore file that is not sent un-ignores it here), so rtest would leave it out: ${list}. Track that ignore file, or run here`)
+      }
+      const early = await pushHistory(r)
+      if (early !== null) return early
+      // rtest sends the folder it is given (the staged list), and runs the script from the same
+      // place in it as the folder it is started from
+      const cwd = join(r.send.dir, relative(r.top, r.cwd))
+      mkdirSync(cwd, { recursive: true })
       // the client keeps the session's stdin open while it runs: no TTY, so the server stops the
       // run when it closes (a Ctrl-C here)
       const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', r.send.dir, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })

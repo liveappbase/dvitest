@@ -5,8 +5,8 @@
 //   the root's value here; a project with its own value keeps the run here, with one line.
 //   CONTROL: a project with no value of its own goes, green on both sides.
 // - B, A LINK ON THE WAY TO A TEST FILE: every link on a test file's path (the file itself, or a
-//   folder) must be sent, with relative text that stays inside the tree, and the file it reaches
-//   must be sent too. A tracked link (relative or absolute) to a file outside the tree, and an
+//   folder) must be sent and keep to the link rule (shape.ts; round 10 pins each rule), and the
+//   file it reaches must be sent too. A tracked link (relative or absolute) to a file outside the tree, and an
 //   ignored link to a folder of tracked tests, stay here, naming the file or the link, with no
 //   transport call. CONTROLS: a tracked link to a tracked file goes with the local verdict; a
 //   tracked link to a folder of tracked tests goes.
@@ -20,10 +20,10 @@
 // - E, NO FORWARDING: every ssh line says ForwardAgent=no and ClearAllForwardings=yes before the
 //   user's words, so a config file that forwards the agent loses.
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { specPath } from '../src/remote/shape.js'
+import { sentLinks, specPath } from '../src/remote/shape.js'
 import { sshLine } from '../src/remote/transports.js'
 import { fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, freshFixture, tempDir } from './support/fixture.js'
@@ -161,29 +161,34 @@ describe('round 8, B: specPath reads a path part by part', () => {
     mkdirSync(join(top, 'tests'))
     return top
   }
-  it('a chain of sent relative links inside the tree: in, at the file the chain reaches', () => {
+  it('a chain of sent relative links: it stays here since round 10 (the link rule: a link reaches no other link); a link of it not sent: named', () => {
     const top = tree()
     symlinkSync('shared/deep', join(top, 'hop'))
     symlinkSync('../hop', join(top, 'tests', 'local'))
     const sent = new Set(['hop', 'tests/local', 'shared/deep/x.test.mjs'])
-    expect(specPath(top, join(top, 'tests', 'local', 'x.test.mjs'), sent)).toEqual({ kind: 'in', rel: 'shared/deep/x.test.mjs', spelled: 'tests/local/x.test.mjs' })
-    // a link of the chain not sent: named
-    expect(specPath(top, join(top, 'tests', 'local', 'x.test.mjs'), new Set(['tests/local', 'shared/deep/x.test.mjs']))).toMatchObject({ kind: 'link', link: 'hop', why: 'not sent' })
+    expect(specPath(top, join(top, 'tests', 'local', 'x.test.mjs'), sent, sentLinks(top, [...sent]))).toMatchObject({ kind: 'link', link: 'tests/local', why: 'through another link' })
+    // the first link alone, to the folder: in, at the file it reaches
+    symlinkSync('../shared/deep', join(top, 'tests', 'direct'))
+    const direct = new Set(['tests/direct', 'shared/deep/x.test.mjs'])
+    expect(specPath(top, join(top, 'tests', 'direct', 'x.test.mjs'), direct, sentLinks(top, [...direct]))).toEqual({ kind: 'in', rel: 'shared/deep/x.test.mjs', spelled: 'tests/direct/x.test.mjs' })
+    // a link on the path that is not sent: named
+    const unsent = new Set(['shared/deep/x.test.mjs'])
+    expect(specPath(top, join(top, 'tests', 'direct', 'x.test.mjs'), unsent, sentLinks(top, [...unsent]))).toMatchObject({ kind: 'link', link: 'tests/direct', why: 'not sent' })
   })
   it("a sent link whose text climbs out of the tree, also one that comes back in by the top's own name: leaves", () => {
     const top = tree()
     symlinkSync(`../../${top.split('/').pop()}/shared`, join(top, 'tests', 'local'))
-    expect(specPath(top, join(top, 'tests', 'local', 'deep', 'x.test.mjs'), new Set(['tests/local', 'shared/deep/x.test.mjs']))).toMatchObject({ kind: 'link', link: 'tests/local', why: 'leaves' })
+    expect(specPath(top, join(top, 'tests', 'local', 'deep', 'x.test.mjs'), new Set(['tests/local', 'shared/deep/x.test.mjs']), new Map([['tests/local', readlinkSync(join(top, 'tests', 'local'))]]))).toMatchObject({ kind: 'link', link: 'tests/local', why: 'leaves the tree' })
   })
   it('a sent ABSOLUTE link into the tree itself: leaves (the target has another top)', () => {
     const top = tree()
     symlinkSync(join(top, 'shared'), join(top, 'tests', 'local'))
-    expect(specPath(top, join(top, 'tests', 'local', 'deep', 'x.test.mjs'), new Set(['tests/local', 'shared/deep/x.test.mjs']))).toMatchObject({ kind: 'link', link: 'tests/local', why: 'leaves' })
+    expect(specPath(top, join(top, 'tests', 'local', 'deep', 'x.test.mjs'), new Set(['tests/local', 'shared/deep/x.test.mjs']), new Map([['tests/local', readlinkSync(join(top, 'tests', 'local'))]]))).toMatchObject({ kind: 'link', link: 'tests/local', why: 'absolute' })
   })
   it('CONTROL: no link on the way: in, at its own path; a path under another folder: outside', () => {
     const top = tree()
-    expect(specPath(top, join(top, 'shared', 'deep', 'x.test.mjs'), new Set())).toEqual({ kind: 'in', rel: 'shared/deep/x.test.mjs', spelled: 'shared/deep/x.test.mjs' })
-    expect(specPath(top, join(tempDir(), 'x.test.mjs'), new Set())).toEqual({ kind: 'outside' })
+    expect(specPath(top, join(top, 'shared', 'deep', 'x.test.mjs'), new Set(), new Map())).toEqual({ kind: 'in', rel: 'shared/deep/x.test.mjs', spelled: 'shared/deep/x.test.mjs' })
+    expect(specPath(top, join(tempDir(), 'x.test.mjs'), new Set(), new Map())).toEqual({ kind: 'outside' })
   })
 })
 

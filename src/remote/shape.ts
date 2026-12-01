@@ -12,13 +12,21 @@
 // (c) SPECS: every test file vitest resolved here is in the list that is sent: a file git ignores,
 //     or one outside the git work tree, would run here and not there. A spec is read on the path
 //     vitest GLOBBED, part by part (`specPath`): every LINK on it (the file itself, or a folder) must
-//     be sent, with relative text that stays inside the tree, and the file it reaches must be sent
-//     too. A link git ignores is not on the target, and a link that leaves the tree reaches there
-//     whatever the target has at that place (or nothing). A part of a link's text that a later `..`
-//     climbs out of must be a folder that holds a sent file: the target has no other folders.
-// (h) LINKS, checked right after (c): no sent link, on a test file's path or not, whose text is
-//     absolute or climbs out of the tree (read as `specPath` reads it). A test that imports a helper
-//     through one would import, on the target, whatever the target has at that place.
+//     be sent and keep to THE LINK RULE below, and the file it reaches must be sent too.
+// (h) LINKS, checked right after (c): every sent link, on a test file's path or not, keeps to THE
+//     LINK RULE. A test that imports or reads a file through a link that breaks it would reach, on
+//     the target, whatever the target has at that place (or nothing).
+//
+// THE LINK RULE (`linkProblem`, one construction for (c) and (h)). A sent link is allowed only when
+// ALL hold: (1) neither its path nor its text holds a backslash; (2) its text is relative; (3) its
+// text, joined to the link's own folder and normalised BY TEXT ALONE (no file system), stays inside
+// the tree; (4) every place that text walks through is on the target: a folder that holds a sent
+// file, or, at its end only, a sent file (decided from the send list, not the file system); (5)
+// none of those places, and no folder of the link's own path, is itself a link here. With (5) the
+// kernel's reading of the link (each part, links followed) and the text's reading (vitest and node
+// collapse `..` by text) are the same path, and with (3) and (4) that path is on the target. So
+// a chain of links, a link through another link, and a detour through a folder that is not sent
+// all stay here: v1 sends only the shape it can prove.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -32,7 +40,7 @@
 // The merge base being an ancestor of the remote sha by real parents is checked in the store, as a
 // guard behind (a) (sendcheck.ts).
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative } from 'node:path'
 import { sshWordProblem } from './config.js'
 
 /** The real path of `p`: of its nearest folder that exists, with the rest joined on (a folder made
@@ -57,14 +65,16 @@ export function realPath(p: string): string {
  *  another spelling compares equal), its last part as it is (a link is the link, not its target). */
 export const globbedPath = (p: string): string => join(realPath(dirname(p)), basename(p))
 
+/** Why a sent link breaks THE LINK RULE (the header), in the words of the line. */
+export type LinkWhy = 'a backslash' | 'absolute' | 'leaves the tree' | 'reaches what is not sent' | 'through another link'
+
 /** Where a test file's path leads in the tree at `top` (a real path):
- *  - `in`: to `rel`, every link on the way followed, each one sent, relative, inside the tree;
+ *  - `in`: to `rel`, every link on the way sent and keeping to the link rule;
  *  `spelled` is the path as vitest globbed it, from the top (no link followed);
  *  - `outside`: the path is not under the tree at all;
- *  - `link`: through `link` (relative to the top), a link that is not sent, whose text is absolute
- *    or leaves the tree (`leaves`), or whose text climbs out of a folder that holds no sent file
- *    (`unsent folder`: it is not on the target, so the path does not resolve there). */
-export type SpecPath = { kind: 'outside' } | ({ kind: 'in'; rel: string } | { kind: 'link'; link: string; why: 'not sent' | 'leaves' | 'unsent folder' }) & { spelled: string }
+ *  - `link`: through `link` (relative to the top), a link that is not sent, or that breaks the link
+ *    rule (`why`). */
+export type SpecPath = { kind: 'outside' } | ({ kind: 'in'; rel: string } | { kind: 'link'; link: string; why: 'not sent' | LinkWhy }) & { spelled: string }
 
 const sentFolders = new WeakMap<ReadonlySet<string>, Set<string>>()
 /** Every folder that holds a sent file, at any depth (relative to the top). */
@@ -78,53 +88,96 @@ function foldersOf(sent: ReadonlySet<string>): Set<string> {
   return out
 }
 
+/** Is `rel` (relative to `top`) a link here? A path that is not there is not. */
+const linkAt = (top: string, rel: string): boolean => {
+  try {
+    return lstatSync(join(top, rel)).isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
+/** THE LINK RULE (the header) for the sent link at `rel` (relative to `top`) whose text is `text`:
+ *  null when it keeps to it, else the first rule it breaks. */
+export function linkProblem(top: string, rel: string, text: string, sent: ReadonlySet<string>): LinkWhy | null {
+  if (rel.includes('\\') || text.includes('\\')) return 'a backslash'
+  if (posix.isAbsolute(text)) return 'absolute'
+  const own = posix.dirname(rel) === '.' ? [] : posix.dirname(rel).split('/')
+  const lexical = posix.normalize(posix.join(...own, text))
+  if (lexical === '..' || lexical.startsWith('../')) return 'leaves the tree'
+  const folders = foldersOf(sent)
+  // the walk of the text from the link's own folder, by text: each place it stands on
+  const at = [...own]
+  for (let i = 1; i <= own.length; i++) if (linkAt(top, own.slice(0, i).join('/'))) return 'through another link'
+  const parts = text.split('/').filter((p) => p !== '' && p !== '.')
+  for (let k = 0; k < parts.length; k++) {
+    if (parts[k] === '..') {
+      at.pop()
+      continue
+    }
+    at.push(parts[k]!)
+    const p = at.join('/')
+    if (linkAt(top, p)) return 'through another link'
+    if (!folders.has(p) && !(k === parts.length - 1 && sent.has(p))) return 'reaches what is not sent'
+  }
+  return null
+}
+
+/** Every path of `files` (relative to `top`) that is a link there, with its text. */
+export function sentLinks(top: string, files: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const f of files) {
+    if (!linkAt(top, f)) continue
+    try {
+      out.set(f, readlinkSync(join(top, f)))
+    } catch {
+      // gone since: no link
+    }
+  }
+  return out
+}
+
+/** The staged paths whose link differs from the one the shape check read (`checked`): a link
+ *  that is not one there, one there that was not one, or another text. */
+export function linksMoved(checked: ReadonlyMap<string, string>, dir: string, files: readonly string[]): string[] {
+  const staged = sentLinks(dir, files)
+  const out: string[] = []
+  for (const f of files) if (checked.get(f) !== staged.get(f)) out.push(f)
+  return out
+}
+
 /** Read `p` (a test file's absolute path as vitest globbed it) part by part from the tree at `top`
  *  (a real path): the folder above it that IS the top (by real path; the first from the root, so a
- *  link inside the tree to the top is still a link), then every part below it, a link followed as
- *  the target will follow it (its text, from its own folder), and checked. */
-export function specPath(top: string, p: string, sent: ReadonlySet<string>, real: (p: string) => string = realPath): SpecPath {
-  const parts = p.split(/[\\/]+/).filter(Boolean)
+ *  link inside the tree to the top is still a link), then every part below it, by text; a link on
+ *  the way must be sent (`links`: the sent links and their texts) and keep to the link rule, and is
+ *  replaced by the place its text reaches. */
+export function specPath(top: string, p: string, sent: ReadonlySet<string>, links: ReadonlyMap<string, string>, real: (p: string) => string = realPath): SpecPath {
+  const parts = p.split('/').filter(Boolean)
   let i = 0
   const root = isAbsolute(p) ? '/' : ''
   for (; i < parts.length; i++) if (real(join(root, ...parts.slice(0, i))) === top) break
   if (i >= parts.length) return { kind: 'outside' }
-  let rest = parts.slice(i)
+  const rest = parts.slice(i)
   const spelled = rest.join('/')
-  let lastLink = ''
-  for (let hops = 0; hops <= 40; hops++) {
-    const done: string[] = []
-    let next: string[] | null = null
-    for (let k = 0; k < rest.length; k++) {
-      const c = rest[k]!
-      if (c === '.') continue
-      if (c === '..') {
-        if (done.length === 0) return { kind: 'link', link: lastLink, why: 'leaves', spelled }
-        // every part in `done` is a folder, or nothing (a link was replaced by its text): the
-        // target has it only when it holds a sent file
-        if (!foldersOf(sent).has(done.join('/'))) return { kind: 'link', link: lastLink, why: 'unsent folder', spelled }
-        done.pop()
-        continue
-      }
-      done.push(c)
-      const sub = done.join('/')
-      let isLink = false
-      try {
-        isLink = lstatSync(join(top, sub)).isSymbolicLink()
-      } catch {
-        // not there: it is no link, and the sent list answers for it
-      }
-      if (!isLink) continue
-      lastLink = sub
-      const text = readlinkSync(join(top, sub))
-      if (!sent.has(sub)) return { kind: 'link', link: sub, why: 'not sent', spelled }
-      if (isAbsolute(text)) return { kind: 'link', link: sub, why: 'leaves', spelled }
-      next = [...done.slice(0, -1), ...text.split(/[\\/]+/).filter(Boolean), ...rest.slice(k + 1)]
-      break
+  let at: string[] = []
+  for (const c of rest) {
+    if (c === '.') continue
+    if (c === '..') {
+      if (at.length === 0) return { kind: 'outside' }
+      at.pop()
+      continue
     }
-    if (next === null) return { kind: 'in', rel: done.join('/'), spelled }
-    rest = next
+    at.push(c)
+    const sub = at.join('/')
+    if (!linkAt(top, sub)) continue
+    const text = links.get(sub)
+    if (text === undefined) return { kind: 'link', link: sub, why: 'not sent', spelled }
+    const why = linkProblem(top, sub, text, sent)
+    if (why !== null) return { kind: 'link', link: sub, why, spelled }
+    const lexical = posix.normalize(posix.join(...at.slice(0, -1), text))
+    at = lexical === '.' ? [] : lexical.split('/')
   }
-  return { kind: 'link', link: lastLink, why: 'leaves', spelled }
+  return { kind: 'in', rel: at.join('/'), spelled }
 }
 
 export type ShapeItem = 'history' | 'tree' | 'specs' | 'links' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
@@ -144,6 +197,9 @@ export interface ShapeFacts {
   ownAllowOnly: readonly string[]
   /** The files that are sent, relative to `top`. */
   sent: readonly string[]
+  /** Every sent file that is a link here, with its text (`sentLinks`): what the link items read,
+   *  and what the staged links are compared with (`linksMoved`). */
+  links: ReadonlyMap<string, string>
   /** Each target the run may go to: its name and its ssh words (the program first). */
   ssh: readonly (readonly [string, readonly string[] | undefined])[]
   /** A file selection made from this checkout (`--changed`, `--last-failed`, `vitest related`), or null. */
@@ -164,6 +220,9 @@ const within = (p: string, dir: string): boolean => {
   const rel = relative(dir, p)
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
+
+/** The link rule, as the lines say it. */
+const RULE = 'its text relative, with no backslash, inside the tree, reaching a sent file or a folder that holds one, through no other link'
 
 const few = (xs: readonly string[]) => (xs.length <= 3 ? xs.join(', ') : `${xs.slice(0, 3).join(', ')} and ${xs.length - 3} more`)
 
@@ -186,21 +245,22 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
   const reals = new Map<string, string>()
   const real = (p: string) => reals.get(p) ?? (reals.set(p, realPath(p)), reals.get(p)!)
   for (const s of new Set(f.specs)) {
-    const at = specPath(f.top, s, sent, real)
+    const at = specPath(f.top, s, sent, f.links, real)
     if (at.kind === 'outside') {
       outside.push(s)
       continue
     }
     const shown = at.spelled
-    const named = at.kind === 'link' && at.link !== shown ? `${shown} (link ${at.link})` : shown
-    if (at.kind === 'link') (at.why === 'not sent' ? missing : linked).push(named)
-    else if (!sent.has(at.rel)) missing.push(named)
+    if (at.kind === 'link') {
+      if (at.why === 'not sent') missing.push(at.link !== shown ? `${shown} (link ${at.link})` : shown)
+      else linked.push(`${shown} (link ${at.link}: ${at.why})`)
+    } else if (!sent.has(at.rel)) missing.push(shown)
   }
   if (linked.length > 0) {
     const list = few(linked)
     return {
       item: 'specs',
-      line: `a test file is reached through a link whose text is absolute, leaves the git work tree, or climbs out of a folder that is not sent, so the target would reach another file, or none: ${list}. Make the link relative and inside the tree, or run here.`,
+      line: `a test file is reached through a link that does not keep to the link rule (${RULE}), so the target could reach another file, or none: ${list}. Make the link keep to the rule, or run here.`,
       journal: `specs through a link: ${list}`,
     }
   }
@@ -211,24 +271,17 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
     const list = few(missing)
     return { item: 'specs', line: `a test file is not sent (git ignores it, or it is not in the tree as git lists it): ${list}. Track it, or run here.`, journal: `specs not sent: ${list}` }
   }
-  const leaving: string[] = []
-  for (const s of f.sent) {
-    let isLink = false
-    try {
-      isLink = lstatSync(join(f.top, s)).isSymbolicLink()
-    } catch {
-      // gone since the list was made: no link
-    }
-    if (!isLink) continue
-    const at = specPath(f.top, join(f.top, s), sent, real)
-    if (at.kind === 'link' && at.why === 'leaves') leaving.push(s)
+  const broken: string[] = []
+  for (const [rel, text] of f.links) {
+    const why = linkProblem(f.top, rel, text, sent)
+    if (why !== null) broken.push(`${rel} (${why})`)
   }
-  if (leaving.length > 0) {
-    const list = few(leaving)
+  if (broken.length > 0) {
+    const list = few(broken)
     return {
       item: 'links',
-      line: `a sent link's text is absolute or leaves the git work tree, so on the target it reaches another file, or none: ${list}. Make the link relative and inside the tree, or run here.`,
-      journal: `links leave the tree: ${list}`,
+      line: `a sent link does not keep to the link rule (${RULE}), so on the target it could reach another file, or none: ${list}. Make the link keep to the rule, or run here.`,
+      journal: `links break the link rule: ${list}`,
     }
   }
   for (const [name, words] of f.ssh) {

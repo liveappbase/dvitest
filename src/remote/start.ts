@@ -34,7 +34,7 @@ import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanStaged, scanValues, stageSend, type SendList, type SendSet } from './sendcheck.js'
-import { realPath, supportedShape } from './shape.js'
+import { linksMoved, realPath, sentLinks, supportedShape } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
@@ -258,6 +258,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
   } catch {
     cfg = null
   }
+  // THE LINKS the shape check reads, read once: the staged copy is compared with them
+  const links = sentLinks(g.top, list.files)
   const failed = supportedShape({
     history,
     nested: list.nested,
@@ -266,6 +268,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     specs: all.map((s) => s.moduleId),
     ownAllowOnly: ownAllowOnly(vitest),
     sent: list.files,
+    links,
     ssh: choice.targets.map((t) => [t.name, t.ssh] as const),
     selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),
     folders: { content: [join(cache, 'stage'), join(cache, 'history'), join(cache, 'known'), tmpdir()].map(realPath), queue: cfg?.enabled === true ? realPath(cfg.dir) : null },
@@ -295,7 +298,15 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     // THE SEND CHECK: the one list, staged and scanned; names and rules, never a value
     let set: SendSet
     try {
-      set = scanStaged({ ...list, files: stageSend(list, stage.dir), dir: stage.dir }, cache)
+      const files = stageSend(list, stage.dir)
+      // A LINK CHANGED SINCE THE SHAPE CHECK READ IT: the staged copy is what goes
+      const moved = linksMoved(links, stage.dir, files)
+      if (moved.length > 0) {
+        const named = moved.slice(0, 3).join(', ') + (moved.length > 3 ? ` and ${moved.length - 3} more` : '')
+        stayHere(`a link changed while the run was being staged: ${named}. Run again.`, `links changed while staged: ${named}`)
+        return
+      }
+      set = scanStaged({ ...list, files, dir: stage.dir }, cache)
     } catch (e) {
       say(`dvitest: this run stays here — the send check could not read the tree (${(e as Error).message.split('\n')[0]})`)
       return

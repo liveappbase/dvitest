@@ -25,6 +25,7 @@ const ok: ShapeFacts = {
   top: '/w/top',
   specs: ['/w/top/tests/a.test.mjs', '/w/top/tests/a.test.mjs'],
   sent: ['tests/a.test.mjs', 'big.bin'],
+  links: new Map(),
   ownAllowOnly: [],
   ssh: [['box', ['ssh', '-p', '2222', '-o', 'StrictHostKeyChecking=no']]],
   selection: null,
