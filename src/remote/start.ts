@@ -24,7 +24,7 @@ import type { QueueRun } from '../plugin.js'
 import { queueConfig, type QueueConfig } from '../queue/config.js'
 import { recordAdmit } from '../queue/record.js'
 import { targetEnv } from './config.js'
-import { gitInfo } from './git.js'
+import { gitInfo, gitRefusal } from './git.js'
 import { cacheDir, park, parkedUntil } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
@@ -177,7 +177,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
   const all = await glob()
   const g = gitInfo(process.cwd())
   if (g === null) {
-    say(`dvitest: this run stays here — the folder is not in a git work tree with a commit, so there is nothing to send`)
+    say(`dvitest: this run stays here — ${gitRefusal(process.cwd()) ?? 'the folder is not in a git work tree with a commit, so there is nothing to send'}`)
     return
   }
   const cwdRel = relative(g.top, process.cwd())
@@ -215,9 +215,27 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       stayHere(`a nested git repository or submodule is in the tree, and is not sent: ${list}. Ignore it in .gitignore, or run here.`, `nested: ${list}`)
       return
     }
+    if (set.partial !== null) {
+      stayHere(
+        `this checkout is a partial clone (${set.partial}): the send check needs every blob of the remote branch's history to know what is shared already, and a partial clone does not have them. Use a full clone, or run here.`,
+        `partial clone: ${set.partial}`,
+      )
+      return
+    }
     if (set.since !== 'merge-base') {
       const why = set.since === 'no-remote' ? 'no remote ref to compare with' : 'no history in common with the remote branch'
       say(`dvitest: ${why} — every file was scanned, and the target gets no history before this run's snapshot`)
+    }
+    const marked = set.findings.filter((f) => f.rule.startsWith('attribute: '))
+    if (marked.length > 0) {
+      // a path its owner marked with a filter: its plain text would be sent; names path and attribute
+      const list = marked.map((f) => `${f.file} (${f.rule.slice('attribute: '.length)})`).join(', ')
+      const other = set.findings.filter((f) => !marked.includes(f)).map((f) => `${f.file} (${f.rule})`).join(', ')
+      stayHere(
+        `a file has a filter attribute (git-crypt, a redacting filter): its plain text would be sent as it is here: ${list}.${other === '' ? '' : ` Also not on the remote branch and looks like a credential: ${other}.`} Run here.`,
+        `filter attribute: ${list}${other === '' ? '' : `; send check: ${other}`}`,
+      )
+      return
     }
     if (set.findings.length > 0) {
       const list = set.findings.map((f) => `${f.file} (${f.rule})`).join(', ')

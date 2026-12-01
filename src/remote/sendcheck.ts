@@ -11,22 +11,36 @@
 // staged copies (`snapshotOf`): no commit that is not pushed, and no object the scan did not
 // read, ever leaves.
 //
-// WHAT IS SCANNED is decided FROM THE STAGED COPY (a file written after the list was made is
-// scanned as it was copied): every copy whose content differs from the blob at the same path in
-// the merge base of HEAD and the default branch's remote ref (a commit not pushed yet, what is
-// staged, changed, marked assume-unchanged or skip-worktree, and every untracked file), compared
-// THE WAY GIT WOULD STORE IT (store.ts `storedIds`: the user's clean filters and eol rules apply,
-// so an unchanged LFS file or a CRLF checkout is not "changed"); when a filter changes the bytes,
-// the stored blob is scanned too. A file with a credential-like NAME keeps the run here. Its
+// WHAT IS SCANNED is decided FROM THE RAW BYTES OF THE STAGED COPY, the bytes a transport sends (a
+// file written after the list was made is scanned as it was copied): every copy whose raw bytes,
+// as a blob, differ from the blob at the same path in the merge base of HEAD and the default
+// branch's remote ref (a commit not pushed yet, what is staged, changed, marked assume-unchanged or
+// skip-worktree, and every untracked file). Never from the way git would STORE it: a clean filter
+// (git-crypt, a redacting filter) can map a working copy that holds a new secret onto the base
+// blob, and the raw copy is what leaves. A CRLF checkout of a fixture is scanned, and its matches
+// are known. ONE NAMED EXEMPTION: a VERIFIED Git LFS pointer — the base blob is a pointer (spec v1)
+// whose oid is the sha256 of the raw bytes and whose size is theirs — is the remote's own object,
+// and is not scanned; nothing else is. A file with a credential-like NAME keeps the run here. Its
 // CONTENT is read whole and EVERY match of every pattern is checked: a matched string that is
 // KNOWN (in some blob reachable from the remote ref: known.ts, sha256 hashes only) is shared
-// already; a NEW one keeps the run here. The line names the file and the rule, never the value.
-// With NO remote ref every match counts; with no history in common with it, every file is
-// scanned, committed ones too, and the snapshot has no parent.
+// already; a NEW one keeps the run here. When a filter makes the stored blob differ from the raw
+// bytes, the stored blob (which goes as history) is scanned too. The line names the file and the
+// rule, never the value. With NO remote ref every match counts; with no history in common with
+// it, every file is scanned, committed ones too, and the snapshot has no parent.
+//
+// A PATH WITH A `filter` ATTRIBUTE OTHER THAN `lfs` keeps the run here, whatever it holds: its
+// owner marked it special (git-crypt, a redacting filter), and its plain text, which a transport
+// would send, may hold a secret in a form no pattern knows. The line names the path and the
+// attribute, never content.
+//
+// A PARTIAL CLONE keeps the run here, and the line says so: the known set needs every blob of the
+// remote ref's history, and a partial clone does not have them.
 //
 // THE SNAPSHOT is made IN THE HISTORY STORE dvitest owns (store.ts), never in the user's
-// repository: the staged copies as a tree (written through an index of its own, in the store; the
-// blobs are the store's: the base's own, fetched from the remote ref, or written by `storedIds`),
+// repository, and only after the scan passed: the staged copies as a tree (written through an
+// index of its own, in the store; the blobs are the base's own, fetched from the remote ref, or
+// the ones `storedIds` wrote into the run's own object folder, copied into the store then; a run
+// the scan refuses leaves no object in the store),
 // committed with the merge base as its parent by a FIXED identity (dvitest <dvitest@localhost>),
 // its message naming the base. A tree equal to the merge base's is sent as the merge base itself.
 // The user's index, refs, objects and work tree are not touched.
@@ -43,7 +57,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { KnownCacheError, knownFile, knownSet, type KnownBuild } from './known.js'
-import { fetchRemote, objectFormat, openStore, ownEnv, ownGit, storedIds, userGit } from './store.js'
+import { fetchRemote, filterAttrs, keepObjects, objectFormat, openStore, ownEnv, ownGit, ownGitBytes, partialClone, runObjects, storedIds, userGit } from './store.js'
 
 export interface Finding {
   /** The file, relative to the top of the tree. */
@@ -88,6 +102,8 @@ export interface SendSet extends SendList {
   known: KnownBuild | null
   /** Why the known set could not be used (every match then counts as new), or null. */
   knownError: string | null
+  /** The checkout is a partial clone (what says so): the run stays here. Null: it is not. */
+  partial: string | null
 }
 
 /** File names that are credentials by their name. */
@@ -403,41 +419,99 @@ function treeOf(store: string, base: string): Map<string, string> {
   return out
 }
 
-/** The staged copies as the snapshot will hold them, and the ones not on the remote branch:
- *  decided FROM THE COPIES, each compared THE WAY GIT WOULD STORE IT. A copy whose raw bytes are a
- *  blob of the base is the base's; any other one goes through git (filters, eol rules) and its
- *  blob is written into the store. `filtered`: the copies whose stored blob is not their raw
- *  bytes (their stored form is scanned too). */
-function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string): { entries: Entry[]; scan: string[]; filtered: Map<string, string> } {
+/** The real Git LFS pointer (spec v1) of a blob: its oid and size. */
+const LFS_POINTER = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\noid sha256:([0-9a-f]{64})\nsize (0|[1-9][0-9]{0,18})\n$/
+
+/** The sha256 of the file at `path`, read a piece at a time. */
+function fileSha256(path: string): string {
+  const h = createHash('sha256')
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.alloc(1024 * 1024)
+    for (let n = readSync(fd, buf, 0, buf.length, null); n > 0; n = readSync(fd, buf, 0, buf.length, null)) h.update(buf.subarray(0, n))
+  } finally {
+    closeSync(fd)
+  }
+  return h.digest('hex')
+}
+
+/** THE ONE NAMED EXEMPTION: the files of `cands` whose base blob (in `at`) is a real LFS pointer
+ *  to their raw bytes (the oid is the sha256 of the bytes, the size is theirs). */
+function verifiedLfs(store: string, root: string, cands: readonly Entry[], at: Map<string, string>): Set<string> {
+  const out = new Set<string>()
+  const files = cands.filter((e) => e.mode !== '120000' && at.has(e.rel))
+  if (files.length === 0) return out
+  const ids = [...new Set(files.map((e) => at.get(e.rel)!))]
+  const small = new Set<string>()
+  for (const line of ownGit(store, ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], { input: `${ids.join('\n')}\n` }).split('\n')) {
+    const [id, type, size] = line.split(' ')
+    if (type === 'blob' && Number(size) <= 200) small.add(id!)
+  }
+  if (small.size === 0) return out
+  const want = [...small]
+  const bytes = ownGitBytes(store, ['cat-file', '--batch'], `${want.join('\n')}\n`)
+  const pointer = new Map<string, { oid: string; size: number }>()
+  let off = 0
+  for (const id of want) {
+    const nl = bytes.indexOf(0x0a, off)
+    const size = Number(bytes.subarray(off, nl).toString('latin1').split(' ')[2])
+    const m = LFS_POINTER.exec(bytes.subarray(nl + 1, nl + 1 + size).toString('latin1'))
+    if (m !== null) pointer.set(id, { oid: m[1]!, size: Number(m[2]) })
+    off = nl + 1 + size + 1
+  }
+  for (const e of files) {
+    const p = pointer.get(at.get(e.rel)!)
+    if (p === undefined) continue
+    const path = join(root, e.rel)
+    try {
+      const st = lstatSync(path)
+      if (st.isFile() && st.size === p.size && fileSha256(path) === p.oid) out.add(e.rel)
+    } catch {
+      /* gone: not exempt */
+    }
+  }
+  return out
+}
+
+/** The staged copies as the snapshot will hold them, and the ones to scan. WHAT IS SCANNED is
+ *  decided from the RAW bytes: a copy whose raw blob differs from the base's (and is not a verified
+ *  LFS pointer's object). THE SNAPSHOT's blob of a scanned copy is the way git would store it
+ *  (filters, eol rules), written into the run's own `objects` folder (never the store);
+ *  `filtered`: the copies whose stored blob is not their raw bytes (their stored form is scanned
+ *  too). A copy not scanned is the base's blob. */
+function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string, objects: string): { entries: Entry[]; scan: string[]; filtered: Map<string, string> } {
   const raw = rawEntriesOf(list, root)
   const at = list.base === null ? new Map<string, string>() : treeOf(store, list.base)
   const differ = raw.filter((e) => at.get(e.rel) !== e.sha)
+  const lfs = verifiedLfs(store, root, differ, at)
+  const scanned = differ.filter((e) => !lfs.has(e.rel))
   const stored = storedIds(
     list.top,
     root,
-    store,
-    differ.filter((e) => e.mode !== '120000').map((e) => e.rel),
+    objects,
+    scanned.filter((e) => e.mode !== '120000').map((e) => e.rel),
   )
   // a link's blob is its text, with no filter
-  for (const e of differ.filter((x) => x.mode === '120000')) {
-    const id = ownGit(store, ['hash-object', '-w', '--no-filters', '--stdin'], { input: Buffer.from(readlinkSync(join(root, e.rel), 'buffer')) }).trim()
+  for (const e of scanned.filter((x) => x.mode === '120000')) {
+    const id = execFileSync('git', ['--git-dir', store, 'hash-object', '-w', '--no-filters', '--stdin'], { env: ownEnv({ GIT_OBJECT_DIRECTORY: objects }), input: Buffer.from(readlinkSync(join(root, e.rel), 'buffer')), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim()
     if (id !== e.sha) throw new Error(`the blob of ${e.rel} changed while it was written`)
   }
   const filtered = new Map<string, string>()
   const entries = raw.map((e) => {
+    if (lfs.has(e.rel)) return { ...e, sha: at.get(e.rel)! }
     const id = stored.get(e.rel)
     if (id === undefined || id === e.sha) return e
     filtered.set(e.rel, id)
     return { ...e, sha: id }
   })
-  return { entries, scan: entries.filter((e) => at.get(e.rel) !== e.sha).map((e) => e.rel), filtered }
+  return { entries, scan: scanned.map((e) => e.rel), filtered }
 }
 
 /** A file's rule: by name, unreadable or too big (never compared with the known set), or the
  *  matches of its content (and of its stored blob, when a filter changed it). */
 type Scanned = { rel: string; rule: string } | { rel: string; matches: Map<string, Set<string>> }
 
-function scanOne(rel: string, root: string, store: string, storedId: string | undefined): Scanned {
+function scanOne(rel: string, root: string, store: string, objects: string, storedId: string | undefined): Scanned {
   const byName = DENY_NAMES.find(([, re]) => re.test(basename(rel)))
   if (byName !== undefined) return { rel, rule: `name: ${byName[0]}` }
   const path = join(root, rel)
@@ -449,9 +523,11 @@ function scanOne(rel: string, root: string, store: string, storedId: string | un
     const matches = matchesOf(readAll(path, st.size))
     if (storedId !== undefined) {
       // the blob that is sent as history is the stored form: it is read too
-      const size = Number(ownGit(store, ['cat-file', '-s', storedId]).trim())
+      // it is in the run's own folder, or the store's (the base's own)
+      const env = { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: join(store, 'objects') }
+      const size = Number(ownGit(store, ['cat-file', '-s', storedId], { env }).trim())
       if (size > SCAN_MAX_BYTES) return { rel, rule: `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` }
-      const blob = execFileSync('git', ['--git-dir', store, 'cat-file', 'blob', storedId], { env: ownEnv(), maxBuffer: SCAN_MAX_BYTES + 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+      const blob = execFileSync('git', ['--git-dir', store, 'cat-file', 'blob', storedId], { env: ownEnv(env), maxBuffer: SCAN_MAX_BYTES + 1024, stdio: ['ignore', 'pipe', 'ignore'] })
       for (const [rule, set] of matchesOf(blob)) {
         const into = matches.get(rule)
         if (into === undefined) matches.set(rule, set)
@@ -474,8 +550,8 @@ interface ScanResult {
 /** The findings of the files `scan`, read from `root` (the staged copy): a name rule, an unreadable
  *  or too big file, and a matched string that is NOT KNOWN on the remote ref (`remote`; none: every
  *  match is new). The known set is read only when there is a match to check. */
-function scanFiles(scan: readonly string[], root: string, store: string, filtered: Map<string, string>, remote: string | null, cache: string): ScanResult {
-  const scanned = scan.map((rel) => scanOne(rel, root, store, filtered.get(rel)))
+function scanFiles(scan: readonly string[], root: string, store: string, objects: string, filtered: Map<string, string>, remote: string | null, cache: string): ScanResult {
+  const scanned = scan.map((rel) => scanOne(rel, root, store, objects, filtered.get(rel)))
   let known: Set<string> | null = null
   let stats: KnownBuild | null = null
   let knownError: string | null = null
@@ -504,19 +580,32 @@ function scanFiles(scan: readonly string[], root: string, store: string, filtere
   return { findings, known: stats, knownError }
 }
 
-/** The findings of the staged copies in `root` whose content is not on the remote branch. */
+/** A path whose `filter` attribute names a filter other than `lfs`: the finding names the path
+ *  and the attribute. */
+function filterFindings(top: string, root: string, files: readonly string[]): Finding[] {
+  return [...filterAttrs(top, root, files)].filter(([, v]) => v !== 'lfs').map(([file, v]) => ({ file, rule: `attribute: filter=${v}` }))
+}
+
+/** The findings of the staged copies in `root`: a filter attribute, and the content that is not
+ *  on the remote branch. */
 export function scanSend(list: Pick<SendList, 'top' | 'files' | 'base' | 'remote'>, root: string, cache: string): Finding[] {
   const store = openStore(cache, list.top)
   if (list.remote !== null) fetchRemote(store, list.top, list.remote)
-  const { scan, filtered } = staged(list, root, store)
-  return scanFiles(scan, root, store, filtered, list.remote, cache).findings
+  const objects = runObjects()
+  try {
+    const { scan, filtered } = staged(list, root, store, objects)
+    return [...filterFindings(list.top, root, list.files), ...scanFiles(scan, root, store, objects, filtered, list.remote, cache).findings]
+  } finally {
+    rmSync(objects, { recursive: true, force: true })
+  }
 }
 
 export const SNAPSHOT_NAME = 'dvitest'
 export const SNAPSHOT_EMAIL = 'dvitest@localhost'
 
 /** THE SNAPSHOT, IN THE STORE: the staged copies as one commit on top of the merge base (none: no
- *  parent). Every blob is in the store already (written by `staged`, or the base's own). The tree
+ *  parent). Every blob is in the store already (the run's own, copied after the scan passed, or the
+ *  base's own). The tree
  *  is written through an index of its own, in the store. Throws when git cannot make it. */
 export function snapshotOf(list: Pick<SendList, 'base'>, store: string, entries: readonly Entry[]): string {
   const tmp = mkdtempSync(join(store, 'dvitest-index-'))
@@ -538,16 +627,29 @@ export function snapshotOf(list: Pick<SendList, 'base'>, store: string, entries:
  *  here. Throws only when git cannot list the tree or make the snapshot. */
 export function prepareSend(top: string, remote: string | null, dir: string, cache: string): SendSet {
   const list = listSend(top, remote)
-  const none = { scan: [], findings: [], snapshot: null, store: null, known: null, knownError: null }
+  const none = { scan: [], findings: [], snapshot: null, store: null, known: null, knownError: null, partial: null }
   if (list.nested.length > 0) return { ...list, dir, ...none }
+  const partial = partialClone(top)
+  if (partial !== null) return { ...list, dir, ...none, partial }
   const files = stageSend(list, dir)
   const sent = { ...list, files }
   const store = openStore(cache, top)
   if (remote !== null) fetchRemote(store, top, remote)
-  const { entries, scan, filtered } = staged(sent, dir, store)
-  const { findings, known, knownError } = scanFiles(scan, dir, store, filtered, remote, cache)
-  const snapshot = findings.length > 0 ? null : snapshotOf(sent, store, entries)
-  return { ...sent, dir, scan, findings, snapshot, store, known, knownError }
+  // THE RUN'S OWN OBJECTS: written here, copied into the store only when the scan passed
+  const objects = runObjects()
+  try {
+    const { entries, scan, filtered } = staged(sent, dir, store, objects)
+    const { findings: content, known, knownError } = scanFiles(scan, dir, store, objects, filtered, remote, cache)
+    const findings = [...filterFindings(top, dir, files), ...content]
+    let snapshot: string | null = null
+    if (findings.length === 0) {
+      keepObjects(objects, store)
+      snapshot = snapshotOf(sent, store, entries)
+    }
+    return { ...sent, dir, scan, findings, snapshot, store, known, knownError, partial: null }
+  } finally {
+    rmSync(objects, { recursive: true, force: true })
+  }
 }
 
 /** The variables whose VALUE looks like a credential: names and rules, never a value. */

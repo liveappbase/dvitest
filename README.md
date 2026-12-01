@@ -238,7 +238,8 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
   tree that is sent), on top of the merge base of HEAD and that ref. Both are pushed (`git push`
   over the same ssh) into a repository dvitest keeps on the target, and `.git` is rebuilt from
   it. The push goes from a repository dvitest owns in its cache folder (the remote ref's history
-  is fetched into it from your repository, by sha, with no tags; the snapshot is made there), never
+  is packed into it from your repository by your own git, by sha, with no tags; the snapshot is
+  made there, only after the send check passed: a refused run leaves nothing in it), never
   from your repository: your hooks, tags, notes, `push.*`, `remote.*` and `url.*` settings and your
   global git config play no part in what is pushed, and nothing is written into your `.git`.
   On the target: HEAD is the snapshot, on the same branch name; the default branch is `origin/<name>` at the
@@ -272,15 +273,27 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
 
 ### The send check
 
-Before anything is sent, dvitest scans every file of the copy whose content is NOT on the remote
-branch yet: each copy is compared with the file at the same path in the merge base of HEAD and the
-default branch's remote ref, THE WAY GIT WOULD STORE IT (your clean filters and line-ending rules
-apply, so an unchanged LFS file or a CRLF checkout is not "changed"), so a commit that is not
+Before anything is sent, dvitest scans every file of the copy whose BYTES are NOT on the remote
+branch yet: the bytes of each copy, the bytes that are sent, are compared with the file at the
+same path in the merge base of HEAD and the default branch's remote ref, so a commit that is not
 pushed yet, what is staged or changed, files git is told not to look at (`assume-unchanged`,
-`skip-worktree`) and every untracked file are scanned, as they were copied. When a filter changes
-the bytes, the stored form is scanned too. A file that is on the remote branch already is shared
-already, and is not scanned. With no remote ref, or no history in common with it, EVERY file is
-scanned, committed ones too, and one line says so. A file in UTF-16 is read as UTF-16 too.
+`skip-worktree`) and every untracked file are scanned, as they were copied. A checkout that differs
+from what git stores (CRLF line ends, a clean filter) is scanned too, and the strings it shares with
+the remote ref do not count (below). The one exception: a file whose blob on the remote branch is a
+Git LFS pointer to exactly its bytes (the pointer's sha256 and size are theirs) is the remote's own
+object, and is not scanned. When a filter changes the bytes, the stored form (the snapshot's blob)
+is scanned too. A file that is on the remote branch already is shared already, and is not scanned.
+With no remote ref, or no history in common with it, EVERY file is scanned, committed ones too, and
+one line says so. A file in UTF-16 is read as UTF-16 too.
+
+A file with a `filter` attribute other than `lfs` (git-crypt, a redacting filter) keeps the run
+here, whatever it holds: its plain text is what would be sent, and a secret in a form no pattern
+knows would leave in clear. One line names the file and the attribute.
+
+A PARTIAL clone (`--filter=blob:none` and the like) keeps the run here, and one line says so: the
+check needs every blob of the remote ref's history to know what is shared already. Use a full clone.
+A repository another user owns runs remotely when your git trusts it (`safe.directory`); when it
+does not, the line says that git refuses it.
 
 A scanned file with a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
 `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.netrc`, `.pgpass`, `credentials*`,

@@ -4,21 +4,33 @@
 // tag it would follow, `remote.*` and `url.*` rules, notes and replace refs, a credential helper,
 // `push.gpgSign`), and none of that may decide what leaves.
 //
-// What the store holds: the remote ref's sha (fetched from the user's repository by sha, with no
-// tags, run IN the store, so no hook or config of the user's repository runs; the fetch is
-// incremental after the first), the blobs of the run's snapshot, and the snapshot commits. Every
-// command dvitest runs in the store has the user's global and system config shut out, no git
-// variable of this process, and no hook (`OWN_CONFIG`).
+// What the store holds: the remote ref's sha and its history (packed by the user's own git from the
+// user's repository, by sha, with no tags and no hook; indexed IN the store; incremental after the
+// first), the blobs of the snapshots of runs that PASSED the scan, and the
+// snapshot commits. A run the scan refuses leaves no object in the store: the blobs of a run are
+// written into a folder of the run's own (`objects`, removed when the run's check ends) and copied
+// into the store only after the scan passed (`keepObjects`). Every command dvitest runs in the store
+// has the user's global and system config shut out, no git variable of this process, and no hook
+// (`OWN_CONFIG`).
 //
-// THE ONE STEP THAT READS THE USER'S CONFIG: the blob id of a changed file "the way git would store
-// it" (`storedIds`): `git hash-object` with the user's repository as GIT_DIR (its config and its
-// `info/attributes`), the staged copy as its work tree (the `.gitattributes` that are sent), and the
-// STORE as its object folder. So a clean filter or an eol rule of the user's applies (an LFS
-// pointer, CRLF to LF), and nothing is written into the user's `.git`. A clean filter is a command
-// the user configured; it runs here as it runs on `git add`.
-import { execFileSync } from 'node:child_process'
+// THE REMOTE REF'S HISTORY IS PACKED BY THE USER'S OWN GIT, not fetched: a fetch would run git's
+// upload-pack in the user's repository with the store's config (the user's shut out), and
+// upload-pack checks who owns the repository, so one the user's git trusts through
+// `safe.directory` (another user owns it: a devcontainer, a CI container, a bind mount) would be
+// refused. `pack-objects` run as the user runs git reads exactly what the user's git reads.
+//
+// THE STEPS THAT READ THE USER'S CONFIG: the `filter` attribute of every sent path, and the blob id
+// of a changed file "the way git would store it" (`storedIds`): with the user's repository as
+// GIT_DIR (its config and its `info/attributes`), the staged copy as its work tree (the
+// `.gitattributes` that are sent), and the run's own object folder. So a clean filter or an eol rule
+// of the user's applies (CRLF to LF) to the SNAPSHOT's blobs, and nothing is written into the user's
+// `.git`. A clean filter is a command the user configured; it runs here as it runs on `git add`.
+// What is SCANNED is never decided from these ids (sendcheck.ts): a filter's output is not what a
+// transport sends.
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
 /** The options of every git command dvitest runs in a repository it owns: no hook, no split
@@ -94,7 +106,12 @@ export function openStore(cache: string, top: string): string {
 }
 
 /** Bring the remote ref's commit `remote` (and its history) into the store, from the user's
- *  repository, by sha: no tag, no other ref. Nothing when the store has it already. */
+ *  repository, by sha: no tag, no other ref. Nothing when the store has it already. THE USER'S GIT
+ *  PACKS the objects (`pack-objects`: it reads the repository as every other read of it does, so a
+ *  repository it trusts through `safe.directory` is read; no replace ref and no lazy fetch), and
+ *  the STORE's git indexes the pack (`index-pack` computes every object's id from its bytes). Only
+ *  what is new since the remote sha the store had is packed, when the user's repository still has
+ *  that commit. */
 export function fetchRemote(store: string, top: string, remote: string): void {
   try {
     ownGit(store, ['cat-file', '-e', `${remote}^{commit}`])
@@ -102,26 +119,115 @@ export function fetchRemote(store: string, top: string, remote: string): void {
   } catch {
     /* not here yet */
   }
-  ownGit(store, ['fetch', '-q', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', top, `+${remote}:refs/dvitest/remote`])
+  let old: string | null = null
+  try {
+    old = ownGit(store, ['rev-parse', '-q', '--verify', 'refs/dvitest/remote^{commit}']).trim() || null
+    if (old !== null) userGit(top, ['cat-file', '-e', `${old}^{commit}`])
+  } catch {
+    old = null
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'dvitest-pack-'))
+  try {
+    const pack = join(dir, 'pack')
+    const out = openSync(pack, 'w', 0o600)
+    let r
+    try {
+      r = spawnSync('git', ['-C', top, 'pack-objects', '--revs', '--stdout', '-q'], {
+        input: `${remote}\n${old === null ? '' : `--not\n${old}\n`}`,
+        env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+        stdio: ['pipe', out, 'pipe'],
+        maxBuffer: BIG,
+      })
+    } finally {
+      closeSync(out)
+    }
+    if (r.error !== undefined || r.status !== 0) throw new Error(`git pack-objects could not pack the remote ref: ${String(r.stderr ?? r.error ?? '').trim().split('\n').pop() ?? r.status}`)
+    const inp = openSync(pack, 'r')
+    try {
+      execFileSync('git', ['--git-dir', store, ...OWN_CONFIG, 'index-pack', '--stdin'], { env: ownEnv(), stdio: [inp, 'ignore', 'pipe'] })
+    } finally {
+      closeSync(inp)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  ownGit(store, ['update-ref', 'refs/dvitest/remote', remote])
+}
+
+/** Why the checkout at `top` cannot give the store every blob of the remote ref's history, or null:
+ *  a PARTIAL clone (its missing blobs are not sent by upload-pack, and the known set needs them). */
+export function partialClone(top: string): string | null {
+  const get = (args: string[]): string => {
+    try {
+      return userGit(top, ['config', ...args]).trim()
+    } catch {
+      return ''
+    }
+  }
+  const ext = get(['--get', 'extensions.partialClone'])
+  if (ext !== '') return `extensions.partialClone=${ext}`
+  for (const line of get(['--get-regexp', '^remote\\..*\\.promisor$']).split('\n')) {
+    const [key, value] = line.split(' ')
+    if (key !== undefined && key !== '' && /^(true|yes|on|1)$/i.test(value ?? 'true')) return `${key}=${value ?? 'true'}`
+  }
+  return null
 }
 
 /** The variables that point git at a repository: they are set by the call that means them. */
 const REPO_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX']
 
-/** THE BLOB IDS OF FILES `rels` OF THE STAGE `root` THE WAY GIT WOULD STORE THEM (filters and eol
- *  rules applied), written into the store. The user's repository gives the config and its
- *  `info/attributes`; the stage gives the `.gitattributes` and the bytes. */
-export function storedIds(top: string, root: string, store: string, rels: readonly string[]): Map<string, string> {
-  const out = new Map<string, string>()
-  if (rels.length === 0) return out
+/** The user's repository at `top` (its config and `info/attributes`) with the stage `root` as its
+ *  work tree; `objects`: the object folder git writes into. */
+function userRepoEnv(top: string, root: string, objects?: string): NodeJS.ProcessEnv {
   const gitDir = userGit(top, ['rev-parse', '--absolute-git-dir']).trim()
   const env: NodeJS.ProcessEnv = {}
   for (const [k, v] of Object.entries(process.env)) if (!REPO_VARS.includes(k)) env[k] = v
-  Object.assign(env, { GIT_DIR: gitDir, GIT_WORK_TREE: root, GIT_OBJECT_DIRECTORY: join(store, 'objects') })
+  Object.assign(env, { GIT_DIR: gitDir, GIT_WORK_TREE: root }, objects === undefined ? {} : { GIT_OBJECT_DIRECTORY: objects })
+  return env
+}
+
+/** The `filter` attribute of each of `rels` in the stage `root`, where it names a filter (not set,
+ *  unset or unspecified are left out). */
+export function filterAttrs(top: string, root: string, rels: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>()
+  if (rels.length === 0) return out
+  const res = execFileSync('git', ['check-attr', '-z', '--stdin', 'filter'], { cwd: root, env: userRepoEnv(top, root), input: `${rels.join('\0')}\0`, encoding: 'utf8', maxBuffer: BIG, stdio: ['pipe', 'pipe', 'pipe'] }).split('\0')
+  for (let i = 0; i + 2 < res.length; i += 3) {
+    const v = res[i + 2]!
+    if (v !== 'unspecified' && v !== 'unset' && v !== 'set') out.set(res[i]!, v)
+  }
+  return out
+}
+
+/** A folder of the run's own for the objects it writes before the scan has passed. */
+export const runObjects = (): string => mkdtempSync(join(tmpdir(), 'dvitest-objects-'))
+
+/** Copy the loose objects of the run's folder `objects` into the store (after the scan passed). */
+export function keepObjects(objects: string, store: string): void {
+  for (const fan of readdirSync(objects)) {
+    if (!/^[0-9a-f]{2}$/.test(fan)) continue
+    const into = join(store, 'objects', fan)
+    mkdirSync(into, { recursive: true })
+    for (const rest of readdirSync(join(objects, fan))) {
+      if (!existsSync(join(into, rest))) copyFileSync(join(objects, fan, rest), join(into, rest))
+    }
+  }
+}
+
+/** THE BLOB IDS OF FILES `rels` OF THE STAGE `root` THE WAY GIT WOULD STORE THEM (filters and eol
+ *  rules applied), written into `objects` (the run's own folder, never the store). The user's
+ *  repository gives the config and its `info/attributes`; the stage gives the `.gitattributes` and
+ *  the bytes. */
+export function storedIds(top: string, root: string, objects: string, rels: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>()
+  if (rels.length === 0) return out
+  const env = userRepoEnv(top, root, objects)
   // safecrlf would stop on a file whose line ends do not convert back: the id is what is asked
   const cmd = ['-c', 'core.safecrlf=false', 'hash-object', '-w']
-  // `--stdin-paths` reads a line, and unquotes one that starts with a quote: those go one by one
-  const odd = (r: string) => r.includes('\n') || r.startsWith('"')
+  // `--stdin-paths` reads a line (a carriage return before its end is dropped), and unquotes one
+  // that starts with a quote: a name with a line end or a carriage return, or that starts with a
+  // quote, goes one by one
+  const odd = (r: string) => /[\r\n]/.test(r) || r.startsWith('"')
   const plain = rels.filter((r) => !odd(r))
   if (plain.length > 0) {
     const ids = execFileSync('git', [...cmd, '--stdin-paths'], { cwd: root, env, input: `${plain.join('\n')}\n`, encoding: 'utf8', maxBuffer: BIG, stdio: ['pipe', 'pipe', 'pipe'] })

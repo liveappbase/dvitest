@@ -23,6 +23,20 @@ function git(cwd: string, ...args: string[]): string | null {
 
 const sanitize = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 40) || '_'
 
+/** Why git itself refuses the repository `cwd` is in, as one line, or null: a repository another
+ *  user owns that the user's git does not trust (`safe.directory`). */
+export function gitRefusal(cwd: string): string | null {
+  try {
+    execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { stdio: ['ignore', 'ignore', 'pipe'] })
+    return null
+  } catch (e) {
+    const err = String((e as { stderr?: Buffer | string }).stderr ?? '')
+    const line = err.split('\n').find((l) => /dubious ownership/.test(l))
+    if (line === undefined) return null
+    return `git refuses this repository: ${line.replace(/^fatal:\s*/, '').trim()} (another user owns it). Trust it with git config --global --add safe.directory <its path>, or run here.`
+  }
+}
+
 /** The git facts of the tree `cwd` is in, or null when it is not a git work tree with a commit. */
 export function gitInfo(cwd: string): GitInfo | null {
   const top = git(cwd, 'rev-parse', '--show-toplevel')
