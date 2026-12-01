@@ -34,7 +34,7 @@ import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanStaged, scanValues, stageSend, type SendList, type SendSet } from './sendcheck.js'
-import { globbedPath, realPath, supportedShape } from './shape.js'
+import { realPath, supportedShape } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
@@ -112,6 +112,14 @@ async function localSlotFree(opts: { queue?: RemoteOptions & { dir?: string } } 
   } catch {
     return true
   }
+}
+
+/** The projects whose resolved allowOnly is not the root's: the target gets the root's value on its
+ *  command line, and vitest gives it to every project there (vitest 5.1: allowOnly is one of the
+ *  options a CLI value sets in every project). */
+export function ownAllowOnly(vitest: Pick<VitestLike, 'config' | 'projects'>): string[] {
+  const root = vitest.config.allowOnly === true
+  return (vitest.projects ?? []).filter((p) => (p.config.allowOnly === true) !== root).map((p) => String(p.config.name ?? '') || '(unnamed)')
 }
 
 const say = (line: string) => process.stderr.write(`${line}\n`)
@@ -255,7 +263,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     nested: list.nested,
     filters: attrs,
     top: realPath(g.top),
-    specs: all.map((s) => globbedPath(s.moduleId)),
+    specs: all.map((s) => s.moduleId),
+    ownAllowOnly: ownAllowOnly(vitest),
     sent: list.files,
     ssh: choice.targets.map((t) => [t.name, t.ssh] as const),
     selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),

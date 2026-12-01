@@ -93,7 +93,9 @@ const connectSecs = (answerMs: number) => Math.max(1, Math.ceil(answerMs / 1000)
  *  its own keepalive, or none, and a call through it ignores this one's. OpenSSH takes the FIRST
  *  value of an option, so these come right after the program, BEFORE the user's own words: a
  *  user's `-o ServerAliveInterval=0` or `-o ControlPath=...` cannot undo them (and they come before
- *  the host, so they win over the user's config file too). Every ssh dvitest starts gets this line:
+ *  the host, so they win over the user's config file too). NO FORWARDING: the agent is never
+ *  forwarded and no port is, whatever the user's config says, so a shared target cannot use this
+ *  machine's agent during a run (rtest uses no forwarding). Every ssh dvitest starts gets this line:
  *  the probe, the history push, rsync's, the run, and rtest's own (RTEST_SSH). */
 export const sshLine = (t: Target, answerMs: number): string[] => {
   const [program, ...words] = sshWords(t)
@@ -110,6 +112,10 @@ const mandatory = (answerMs: number): string[] => [
   'ControlMaster=no',
   '-o',
   'ControlPath=none',
+  '-o',
+  'ForwardAgent=no',
+  '-o',
+  'ClearAllForwardings=yes',
 ]
 
 interface Done {

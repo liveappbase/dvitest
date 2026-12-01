@@ -235,17 +235,23 @@ Anything else stays here, and one line names the first item that failed:
    git does not ignore (more in "What a target gets" and "The send check").
 3. Every test file vitest finds here is in the list that is sent: a test file git ignores, or one
    outside the git work tree (`--dir`, `--root` above it), would run here and not there. A file is
-   the path vitest found: a link git ignores is not sent, even when the file it points to is.
+   the path vitest found, read part by part: every link on it (the file, or a folder above it) must
+   be sent, with a relative path that stays inside the tree, and so must the file it reaches. A link
+   git ignores is not sent, even when the file it points to is; a link to a file outside the tree,
+   or one with an absolute path, would reach another file on the target, or none.
 4. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
    `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
    `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
    message names it: `-S` and `-M` would share a connection that has no keepalive (a run on a
    target that freezes would never end), and a jump host (`-J`, `ProxyJump`) gets none of
    dvitest's options. Put a jump host in your ssh config instead.
-5. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
+5. No project sets an `allowOnly` of its own that differs from the root's: the root's value goes
+   on the target's command line (see "What a target gets"), and vitest gives it to every project
+   there.
+6. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
    pick files from this checkout's changes and results, which a target does not have (its tree is
    clean at the snapshot).
-6. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
+7. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
    folder are not the queue folder (`DVITEST_QUEUE_DIR`) or inside it, because the queue folder
    may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
    config loads.
@@ -337,8 +343,11 @@ A PARTIAL clone (`--filter=blob:none` and the like) keeps the run here, and one 
 check needs every blob of the remote ref's history to know what is shared already. Use a full clone.
 Every git command dvitest runs in your repository ignores grafts and replace refs, and the merge
 base must be an ancestor of the remote sha by its real parents, or the run stays here. It gets no
-`GIT_*` variable of the process that started vitest (only `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`
-and `GIT_CONFIG_NOSYSTEM`, which say where your config is), and reads attributes from the work
+`GIT_*` variable of the process that started vitest but your own: `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM` (which files hold your config), and
+`GIT_CEILING_DIRECTORIES` and `GIT_DISCOVERY_ACROSS_FILESYSTEM` (where git looks for a repository).
+Config an outer `git -c` puts in the environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) does
+not apply. It reads attributes from the work
 tree (`GIT_ATTR_SOURCE` and `attr.tree` do not apply), so a run started from a git hook sees your
 repository as git does, and no setting can hide a filter attribute.
 A repository another user owns runs remotely when your git trusts it (`safe.directory`); when it
@@ -409,7 +418,10 @@ says `redirectFailed: true` and one line says so.
   come first on every ssh line, before your own `ssh` words and before any config file: OpenSSH
   takes the first value of an option, so your ssh config (`ControlMaster`, `ControlPath`,
   `ServerAliveInterval 0`) cannot undo them. `-S` and `-M` are the exception (they set their value
-  each time), so they are not allowed in `ssh` (the supported shape, item 4).
+  each time), so they are not allowed in `ssh` (the supported shape, item 4). In the same way,
+  `ForwardAgent=no` and `ClearAllForwardings=yes` come first: your agent and your ports are never
+  forwarded to a target, whatever your ssh config says (a shared target could use your agent
+  while a run is there).
 - A run whose exit code or report does not come back (no report, a report that does not parse,
   a report of another vitest version, a lost connection) is RED and names the target. A target
   that exits non-zero with a report that has no failure is RED too.

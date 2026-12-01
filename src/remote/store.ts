@@ -64,11 +64,19 @@ export const OWN_CONFIG: readonly string[] = [
 /** What every git call in a repository reads besides its own: no grafts file, no replace refs. */
 export const USER_GIT_ENV: Readonly<Record<string, string>> = { GIT_GRAFT_FILE: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' }
 
-/** The git variables of this process a call in the user's repository keeps: which config FILES are
- *  the user's (as HOME says where the global one is). Every other GIT_* variable is a setting of
- *  the process that started this one (a hook's GIT_DIR, GIT_INDEX_FILE, GIT_ATTR_SOURCE, an outer
- *  `git -c`'s GIT_CONFIG_PARAMETERS), and is not passed on. */
+/** The git variables of this process a call in the user's repository keeps, as the user's own
+ *  settings, the way HOME is kept:
+ *  - the config FILES: GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYSTEM name which files
+ *    hold the user's config. Dropped, git would read ~/.gitconfig and the system file instead, which
+ *    are just as much the user's: so the names the user chose are the ones read.
+ *  - DISCOVERY: GIT_CEILING_DIRECTORIES and GIT_DISCOVERY_ACROSS_FILESYSTEM bound where git looks
+ *    for a repository. Dropped, a call could find an outer repository the user's git does not.
+ *  Every other GIT_* variable is a setting of the process that started this one (a hook's GIT_DIR,
+ *  GIT_INDEX_FILE, GIT_ATTR_SOURCE; config an outer `git -c` puts in the ENVIRONMENT:
+ *  GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT with its GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n), and
+ *  is not passed on. */
 const USER_CONFIG_FILES = new Set(['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM'])
+const USER_DISCOVERY = new Set(['GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM'])
 
 /** The options of every git call in the user's repository: attributes from the work tree, never
  *  from a tree a config names (`attr.tree`; an empty value is no tree, and an old git ignores the
@@ -76,10 +84,11 @@ const USER_CONFIG_FILES = new Set(['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GI
 export const USER_GIT: readonly string[] = ['-c', 'attr.tree=']
 
 /** This process's environment for a git call in the USER'S repository: no git variable of the
- *  process that started this one (but the config files), the real history only; then `extra`. */
+ *  process that started this one (but the user's own: the config files and discovery), the real
+ *  history only; then `extra`. */
 export function userEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_') || USER_CONFIG_FILES.has(k)) env[k] = v
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_') || USER_CONFIG_FILES.has(k) || USER_DISCOVERY.has(k)) env[k] = v
   return { ...env, ...USER_GIT_ENV, ...extra }
 }
 

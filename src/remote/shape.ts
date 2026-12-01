@@ -10,19 +10,24 @@
 // (b) TREE: no path with a `filter` attribute other than `lfs`, and no nested repository or
 //     submodule git does not ignore (their files could be neither scanned nor sent as listed).
 // (c) SPECS: every test file vitest resolved here is in the list that is sent: a file git ignores,
-//     or one outside the git work tree, would run here and not there. A spec is compared by the path
-//     vitest GLOBBED (its folders resolved, never its last part): a link git ignores, to a tracked
-//     file, is not sent, and the target would not glob it.
+//     or one outside the git work tree, would run here and not there. A spec is read on the path
+//     vitest GLOBBED, part by part (`specPath`): every LINK on it (the file itself, or a folder) must
+//     be sent, with relative text that stays inside the tree, and the file it reaches must be sent
+//     too. A link git ignores is not on the target, and a link that leaves the tree reaches there
+//     whatever the target has at that place (or nothing).
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
 //     `vitest related`): the target's tree is clean at the snapshot and has no results cache.
 // (f) FOLDERS: no content folder (the stage, the history store, the known strings, the temp
 //     folder) is the queue folder or inside it: the queue folder may be shared on purpose.
+// (g) allowOnly, checked after (d): no project resolved an allowOnly other than the root's. The
+//     target gets the root's value on its command line (script.ts), and vitest gives it to every
+//     project there.
 //
 // The merge base being an ancestor of the remote sha by real parents is checked in the store, as a
 // guard behind (a) (sendcheck.ts).
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { sshWordProblem } from './config.js'
 
@@ -48,7 +53,61 @@ export function realPath(p: string): string {
  *  another spelling compares equal), its last part as it is (a link is the link, not its target). */
 export const globbedPath = (p: string): string => join(realPath(dirname(p)), basename(p))
 
-export type ShapeItem = 'history' | 'tree' | 'specs' | 'ssh' | 'selection' | 'folders'
+/** Where a test file's path leads in the tree at `top` (a real path):
+ *  - `in`: to `rel`, every link on the way followed, each one sent, relative, inside the tree;
+ *  `spelled` is the path as vitest globbed it, from the top (no link followed);
+ *  - `outside`: the path is not under the tree at all;
+ *  - `link`: through `link` (relative to the top), a link that is not sent, or whose text is
+ *    absolute or leaves the tree (`leaves`). */
+export type SpecPath = { kind: 'outside' } | ({ kind: 'in'; rel: string } | { kind: 'link'; link: string; why: 'not sent' | 'leaves' }) & { spelled: string }
+
+/** Read `p` (a test file's absolute path as vitest globbed it) part by part from the tree at `top`
+ *  (a real path): the folder above it that IS the top (by real path; the first from the root, so a
+ *  link inside the tree to the top is still a link), then every part below it, a link followed as
+ *  the target will follow it (its text, from its own folder), and checked. */
+export function specPath(top: string, p: string, sent: ReadonlySet<string>, real: (p: string) => string = realPath): SpecPath {
+  const parts = p.split(/[\\/]+/).filter(Boolean)
+  let i = 0
+  const root = isAbsolute(p) ? '/' : ''
+  for (; i < parts.length; i++) if (real(join(root, ...parts.slice(0, i))) === top) break
+  if (i >= parts.length) return { kind: 'outside' }
+  let rest = parts.slice(i)
+  const spelled = rest.join('/')
+  let lastLink = ''
+  for (let hops = 0; hops <= 40; hops++) {
+    const done: string[] = []
+    let next: string[] | null = null
+    for (let k = 0; k < rest.length; k++) {
+      const c = rest[k]!
+      if (c === '.') continue
+      if (c === '..') {
+        if (done.length === 0) return { kind: 'link', link: lastLink, why: 'leaves', spelled }
+        done.pop()
+        continue
+      }
+      done.push(c)
+      const sub = done.join('/')
+      let isLink = false
+      try {
+        isLink = lstatSync(join(top, sub)).isSymbolicLink()
+      } catch {
+        // not there: it is no link, and the sent list answers for it
+      }
+      if (!isLink) continue
+      lastLink = sub
+      const text = readlinkSync(join(top, sub))
+      if (!sent.has(sub)) return { kind: 'link', link: sub, why: 'not sent', spelled }
+      if (isAbsolute(text)) return { kind: 'link', link: sub, why: 'leaves', spelled }
+      next = [...done.slice(0, -1), ...text.split(/[\\/]+/).filter(Boolean), ...rest.slice(k + 1)]
+      break
+    }
+    if (next === null) return { kind: 'in', rel: done.join('/'), spelled }
+    rest = next
+  }
+  return { kind: 'link', link: lastLink, why: 'leaves', spelled }
+}
+
+export type ShapeItem = 'history' | 'tree' | 'specs' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
 
 export interface ShapeFacts {
   /** Why the history is not a full one (store.ts `historyProblem`), or null. */
@@ -59,8 +118,10 @@ export interface ShapeFacts {
   filters: readonly (readonly [string, string])[]
   /** The top of the git work tree (a real path). */
   top: string
-  /** Every test file vitest resolved here (`globbedPath`). */
+  /** Every test file vitest resolved here: its absolute path as vitest globbed it (read with `specPath`). */
   specs: readonly string[]
+  /** The projects whose resolved allowOnly is not the root's (their names). */
+  ownAllowOnly: readonly string[]
   /** The files that are sent, relative to `top`. */
   sent: readonly string[]
   /** Each target the run may go to: its name and its ssh words (the program first). */
@@ -101,9 +162,27 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
   const sent = new Set(f.sent)
   const outside: string[] = []
   const missing: string[] = []
+  const linked: string[] = []
+  const reals = new Map<string, string>()
+  const real = (p: string) => reals.get(p) ?? (reals.set(p, realPath(p)), reals.get(p)!)
   for (const s of new Set(f.specs)) {
-    if (!within(s, f.top)) outside.push(s)
-    else if (!sent.has(relative(f.top, s).split('\\').join('/'))) missing.push(relative(f.top, s))
+    const at = specPath(f.top, s, sent, real)
+    if (at.kind === 'outside') {
+      outside.push(s)
+      continue
+    }
+    const shown = at.spelled
+    const named = at.kind === 'link' && at.link !== shown ? `${shown} (link ${at.link})` : shown
+    if (at.kind === 'link') (at.why === 'leaves' ? linked : missing).push(named)
+    else if (!sent.has(at.rel)) missing.push(named)
+  }
+  if (linked.length > 0) {
+    const list = few(linked)
+    return {
+      item: 'specs',
+      line: `a test file is reached through a link whose text is absolute or leaves the git work tree, so the target would reach another file, or none: ${list}. Make the link relative and inside the tree, or run here.`,
+      journal: `specs through a link: ${list}`,
+    }
   }
   if (outside.length > 0) {
     return { item: 'specs', line: `a test file is outside the git work tree, so it is not sent: ${few(outside)}. Run here.`, journal: `specs: ${outside.length} outside the git work tree` }
@@ -115,6 +194,14 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
   for (const [name, words] of f.ssh) {
     const why = sshWordProblem((words ?? ['ssh']).slice(1))
     if (why !== null) return { item: 'ssh', line: `target "${name}": ${why}`, journal: `ssh: target ${name}` }
+  }
+  if (f.ownAllowOnly.length > 0) {
+    const list = few(f.ownAllowOnly)
+    return {
+      item: 'allowOnly',
+      line: `a project sets its own allowOnly (${list}), and the target would run every project with this run's value. Run here, or set allowOnly at the root only.`,
+      journal: `allowOnly: ${list}`,
+    }
   }
   if (f.selection !== null) {
     return { item: 'selection', line: `${f.selection} picks its files from this checkout, so it runs here (the target's tree is clean at the snapshot, and has no results cache)`, journal: `selection: ${f.selection}` }
