@@ -21,7 +21,7 @@
 //   naming the cause, before any transport call: an unpushed commit a graft makes the merge base is
 //   in NO object on the target. CONTROL: a full clone of the same history goes. Every git call in the
 //   user's repository reads no grafts: the merge base under a grafts file is the real one.
-// - FOLDERS (architect's condition, 4): no content folder (the stage, the store, the known strings,
+// - FOLDERS (4): no content folder (the stage, the store, the known strings,
 //   the temp folders) is under the queue folder: with the cache and the queue under ONE parent the
 //   run goes and the walk finds every content folder outside the queue folder; with the cache in the
 //   queue folder the run stays here. A target's run or history folder inside its queue folder is
