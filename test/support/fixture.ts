@@ -190,7 +190,8 @@ export type Cli = 'vitest' | 'dvitest' | 'dvitest-witness'
 export interface RunOptions {
   cli?: Cli
   args?: string[]
-  env?: Record<string, string>
+  /** More variables; one given as `undefined` is removed from the run's environment. */
+  env?: Record<string, string | undefined>
   timeoutMs?: number
   /** Replace the default reporters (default, json, pool-reporter); no JSON report then. */
   reporters?: string[]
@@ -237,7 +238,7 @@ function lines(file: string): string[] {
   return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : []
 }
 
-export function fixtureEnv(dir: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+export function fixtureEnv(dir: string, extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env }
   delete env.DVITEST_CHILD
   // the outer vitest run marks its own workers; the fixture run must not inherit that
@@ -249,7 +250,7 @@ export function fixtureEnv(dir: string, extra: Record<string, string> = {}): Nod
   delete env.DVITEST_QUEUE_HELD
   delete env.DVITEST_QUEUE_DIR
   delete env.DVITEST_QUEUE_SLOTS
-  return {
+  const out: NodeJS.ProcessEnv = {
     ...env,
     NO_COLOR: '1',
     DVITEST_QUEUE_DIR: join(dir, 'queue'),
@@ -264,6 +265,8 @@ export function fixtureEnv(dir: string, extra: Record<string, string> = {}): Nod
     DVT_FILEPOOL: join(dir, 'out.filepool'),
     ...extra,
   }
+  for (const [k, v] of Object.entries(extra)) if (v === undefined) delete out[k]
+  return out
 }
 
 export function commandFor(cli: Cli): string {

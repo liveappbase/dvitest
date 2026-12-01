@@ -22,6 +22,7 @@
 //   rc1-green    the target says exit code 1 with a report that has no failure
 //   drop-file    one of the report's test files is dropped (a report that lost a file)
 //   throw        the transport throws before it calls the target
+// DVT_FAKE_CI=<value>: the target's own environment sets CI to it, as rtest's server sets CI=true.
 // DVT_FAKE_STALL_MS=<ms>: after `die-after` set its kill, this process's event loop is blocked for
 // that long, as on a busy host: the run on the target may end before the kill is due.
 import { spawn, execFileSync } from 'node:child_process'
@@ -124,7 +125,7 @@ export function localTransport() {
       mkdirSync(cwd, { recursive: true })
       const child = spawn('bash', ['-c', r.script], {
         cwd,
-        env: { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, HOME: process.env.HOME },
+        env: { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, HOME: process.env.HOME, ...(process.env.DVT_FAKE_CI ? { CI: process.env.DVT_FAKE_CI } : {}) },
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       })

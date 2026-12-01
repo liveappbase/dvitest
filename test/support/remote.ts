@@ -75,7 +75,7 @@ export function freshRemote(spec: RemoteSpec = {}): string {
   return dir
 }
 
-export function remoteEnv(dir: string, extra: Record<string, string> = {}): Record<string, string> {
+export function remoteEnv(dir: string, extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
   return {
     DVITEST_TARGET: 't1',
     DVT_TRANSPORT_LOG: join(dir, 'out.transport'),
