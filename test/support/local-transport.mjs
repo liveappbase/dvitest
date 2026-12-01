@@ -135,7 +135,16 @@ export function localTransport() {
         r.onStderr(c)
         if (p === 'die-after' && !died && c.toString().includes(`dvitest: started ${r.run}`)) {
           died = true
-          setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 200)
+          setTimeout(() => {
+            // the run may have ended by itself before the kill was due (a late event loop here): a
+            // group of only an unreaped leader then refuses the kill (EPERM on macOS), and an
+            // error thrown from this timer would end the run's process before its cleanup
+            try {
+              process.kill(-child.pid, 'SIGKILL')
+            } catch {
+              /* gone already */
+            }
+          }, 200)
           const stall = Number(process.env.DVT_FAKE_STALL_MS ?? 0)
           if (stall > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stall)
         }
