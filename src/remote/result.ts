@@ -10,7 +10,8 @@
 // that into a RED run that names the target.
 //
 // THE PATHS. The report names the target's paths; each is rewritten to the local root, so the
-// local reporters print the same paths as a local run.
+// local reporters print the same paths as a local run. Both roots are written as JSON string
+// content before they are replaced, so a path with a `"` or a backslash stays valid JSON.
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -73,6 +74,9 @@ export function blobVersion(text: string): string | null {
   return typeof version === 'string' && /^\d+\.\d+\.\d+/.test(version) ? version : null
 }
 
+/** A string as the content of a JSON string (no quotes around it). */
+const asJson = (s: string): string => JSON.stringify(s).slice(1, -1)
+
 /** Read the result tar into `into`; the report goes to `into/blob`, paths rewritten. */
 export function readResult(tar: Buffer, into: string, localVersion: string, localTop: string): Result {
   const files = untar(tar)
@@ -89,7 +93,9 @@ export function readResult(tar: Buffer, into: string, localVersion: string, loca
     const version = blobVersion(text)
     if (version === null) return { ok: false, why: `the test report ${name.slice(5)} does not parse` }
     if (version !== localVersion) return { ok: false, why: `the test report is from vitest ${version}, and this vitest is ${localVersion}` }
-    if (targetTop !== localTop) text = text.split(targetTop).join(localTop)
+    // the report is JSON: each root is matched and written as JSON string content (a `"` or a
+    // backslash in a path is escaped there)
+    if (targetTop !== localTop) text = text.split(asJson(targetTop)).join(asJson(localTop))
     writeFileSync(join(blobDir, name.slice(5)), text)
   }
   return { ok: true, blobDir, rc: Number(rcText) }
