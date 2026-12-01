@@ -264,13 +264,13 @@ describe("round 14, B: pnpm's deep links", () => {
       expect(tree({ 'pnpm-workspace.yaml': 'packageExtensions:\n  dep:\n    dependencies:\n      y: "file:../y"\n' })).toEqual(['y (file:../y, pnpm-workspace.yaml)'])
       expect(tree({ 'package.json': JSON.stringify({ pnpm: { packageExtensions: { dep: { dependencies: { z: 'link:../z' } } } } }) })).toEqual(['z (link:../z, package.json)'])
     })
-    it('CONTROLS: every link:/file: inside the tree; a v6 `/dep@1.0.0` value; a version; a workspace glob `../x/*` and settings in pnpm-workspace.yaml: none named', () => {
+    it('CONTROLS: every link:/file: inside the tree; a v6 `/dep@1.0.0` value; a version; a workspace glob `packages/*` inside (one outside is named since round 18) and settings in pnpm-workspace.yaml: none named', () => {
       expect(
         tree({
           ...lock(
             'overrides:\n  x: link:packages/x\n\nimporters:\n\n  .:\n    dependencies:\n      dep:\n        specifier: file:./vendor/dep\n        version: file:vendor/dep\n      a:\n        specifier: ^1.0.0\n        version: /a@1.0.0\n\npackages:\n\n  dep@file:vendor/dep:\n    resolution: {directory: vendor/dep, type: directory}\n\nsnapshots:\n\n  dep@file:vendor/dep:\n    dependencies:\n      x: link:packages/x\n',
           ),
-          'pnpm-workspace.yaml': "packages:\n  - '../x/*'\nstoreDir: ../store\noverrides:\n  x: link:./packages/x\n",
+          'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\nstoreDir: ../store\noverrides:\n  x: link:./packages/x\n",
           'packages/x/package.json': '{}',
           'vendor/dep/package.json': '{}',
         }),

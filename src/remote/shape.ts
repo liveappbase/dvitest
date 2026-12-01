@@ -53,7 +53,11 @@
 //     dependency keeps the run here unless a lockfile these readers read is sent for it. A manifest
 //     can name a folder by a grammar with no end (`workspace:../x`, a catalog, a path yarn 1 takes
 //     as a folder); the lockfile is the package manager's own output, each local package written in
-//     its standard form. The manifest readers stay, as the more specific line.
+//     its standard form. The manifest readers stay, as the more specific line. yarn 1 does not
+//     check a workspace member against yarn.lock, even with `--frozen-lockfile`, so a yarn 1
+//     lockfile must also HOLD each dependency of the root and its members (`yarn1Missing`). And no
+//     WORKSPACE MEMBER is outside the tree (an importer, a `packages` or `workspaces` entry): the
+//     install runs its scripts, though nothing depends on it.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -347,6 +351,76 @@ function yamlScalars(text: string): { keys: string[]; value: string }[] {
   return out
 }
 
+/** The key lines and list items of a YAML file, read with the same stack as `yamlScalars`: `keys`,
+ *  each key line's key path (a key whose value is a flow map, `{}`, too); `items`, each list item
+ *  (`- x`, at the list's indent or deeper; or a flow list `[a, b]` as a value) with the keys of its
+ *  list. A list item that is a map is read as its text. */
+function yamlKeys(text: string): { keys: string[][]; items: { keys: string[]; value: string }[] } {
+  const keys: string[][] = []
+  const items: { keys: string[]; value: string }[] = []
+  const stack: { indent: number; key: string }[] = []
+  const unquote = (v: string) => v.trim().replace(/^'(.*)'$|^"(.*)"$/s, '$1$2')
+  /** A scalar with its comment cut: a quoted one ends at its quote. */
+  const scalar = (v: string) => unquote(/^(['"]).*?\1/s.exec(v.trim())?.[0] ?? v.replace(/(?:^|\s)#.*$/s, ''))
+  for (const line of text.split('\n')) {
+    const item = /^( *)-(?:\s+(.*?))?\s*$/.exec(line)
+    if (item !== null) {
+      const indent = item[1]!.length
+      while (stack.length > 0 && stack[stack.length - 1]!.indent > indent) stack.pop()
+      if (item[2] !== undefined && item[2] !== '' && !item[2].startsWith('#')) items.push({ keys: stack.map((e) => e.key), value: scalar(item[2]) })
+      continue
+    }
+    const m = /^( *)([^\s#-][^]*?):(?:\s+(.*?))?\s*$/.exec(line)
+    if (m === null) continue
+    const indent = m[1]!.length
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) stack.pop()
+    stack.push({ indent, key: unquote(m[2]!) })
+    const path = stack.map((e) => e.key)
+    keys.push(path)
+    const value = m[3]?.replace(/\s+#.*$/s, '')
+    if (value !== undefined && value.startsWith('[') && value.endsWith(']')) {
+      for (const v of value.slice(1, -1).split(',')) if (v.trim() !== '') items.push({ keys: path, value: unquote(v) })
+    }
+  }
+  return { keys, items }
+}
+
+/** Does the workspace entry `entry` (a folder, or a glob), read from `from`, reach outside the tree?
+ *  A glob by its fixed part: `**` is no folder, any other part with a glob character one folder (and
+ *  outside when it holds `..`), so the folder the entry can reach first is what is read. */
+function memberOutside(top: string, from: string, entry: string): boolean {
+  const parts: string[] = []
+  for (const part of entry.split('/')) {
+    if (part === '**') continue
+    if (/[*?[{(]/.test(part)) {
+      if (part.includes('..')) return true
+      parts.push('_')
+    } else parts.push(part)
+  }
+  return outsideOf(top, from, parts.join('/') === '' ? '.' : parts.join('/'))
+}
+
+/** The entries of `workspaces` in a package.json: an array, or `{packages: [...]}`. */
+const workspacesOf = (pkg: Record<string, unknown>): string[] => {
+  const w = pkg.workspaces
+  const list = Array.isArray(w) ? w : w !== null && typeof w === 'object' && Array.isArray((w as { packages?: unknown }).packages) ? (w as { packages: unknown[] }).packages : []
+  return list.filter((e): e is string => typeof e === 'string')
+}
+
+/** Each key of a yarn.lock (yarn 1, or berry's), as written: an entry line's keys, comma-joined,
+ *  each maybe quoted, `name@spec`. */
+function yarnKeys(text: string): { name: string; spec: string }[] {
+  const out: { name: string; spec: string }[] = []
+  for (const line of text.split('\n')) {
+    if (/^\s/.test(line) || line.startsWith('#') || !line.trim().endsWith(':')) continue
+    for (const entry of line.trim().slice(0, -1).split(/,\s*/)) {
+      const m = /^"?((?:@[^/@]+\/)?[^@"]+)@(.+?)"?$/.exec(entry.trim())
+      if (m !== null) out.push({ name: m[1]!, spec: m[2]! })
+    }
+  }
+  return out
+}
+
 /** The keys of a pnpm lockfile that say what a value IS, not which package: skipped for the name. */
 const PNPM_META = new Set(['specifier', 'version', 'resolution', 'directory', 'tarball', ...FIELDS])
 
@@ -363,16 +437,26 @@ const PNPM_META = new Set(['specifier', 'version', 'resolution', 'directory', 't
  *    folder), and a v1 `dependencies` tree;
  *  - in a sent yarn.lock: each key's spec (yarn 1 keeps it as written, relative to the workspace
  *    that wrote it: a spec a sent manifest declares inside the tree is not named).
- *  An install that COPIES such a folder leaves no link to see, and the target copies its own. A
- *  file under node_modules is an installed package's, not the tree's: not read. One entry per
- *  package name, the manifests' first. */
+ *  An install that COPIES such a folder leaves no link to see, and the target copies its own.
+ *  Also every WORKSPACE MEMBER outside the tree (named `a workspace member`, its entry the spec): a
+ *  package.json or package.yaml `workspaces` entry (an array, or `{packages: [...]}`), a
+ *  pnpm-workspace.yaml `packages` entry (each from its file's folder; a glob by its fixed part,
+ *  `memberOutside`; a `!` entry is not read), a pnpm-lock.yaml importer key (from the lockfile's
+ *  folder). A file under node_modules is an installed package's, not the tree's: not read. One
+ *  entry per package name (per member folder), the manifests' first. */
 export function declaredPackages(top: string, sent: readonly string[]): Declared[] {
   const out: Declared[] = []
   const seen = new Set<string>()
-  const add = (name: string, spec: string, file: string) => {
-    if (seen.has(name)) return
-    seen.add(name)
+  const add = (name: string, spec: string, file: string, key = name) => {
+    if (seen.has(key)) return
+    seen.add(key)
     out.push({ name, spec, file })
+  }
+  /** A workspace member `entry` (a folder or a glob) listed in `file`, read from `from`: named when
+   *  it reaches outside. The install reads it as a project of its own (pnpm runs its scripts). */
+  const member = (entry: string, file: string, from: string) => {
+    if (entry.startsWith('!') || !memberOutside(top, from, entry)) return
+    add('a workspace member', entry, file, `member ${posix.join(from, entry)}`)
   }
   const read = (rel: string): string | null => {
     try {
@@ -420,6 +504,14 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
     const pnpm = p.pnpm as Record<string, unknown> | undefined
     deep(pnpm?.overrides, '', file, from, true)
     deep(pnpm?.packageExtensions, '', file, from, true)
+    for (const w of workspacesOf(p)) member(w, file, from)
+  }
+  for (const file of mine.filter((f) => posix.basename(f) === 'package.yaml')) {
+    const text = read(file)
+    if (text === null) continue
+    for (const { keys, value } of yamlKeys(text).items) {
+      if (keys[0] === 'workspaces' && (keys.length === 1 || (keys.length === 2 && keys[1] === 'packages'))) member(value, file, folderOf(file))
+    }
   }
   for (const file of mine.filter((f) => posix.basename(f) === 'pnpm-workspace.yaml')) {
     const text = read(file)
@@ -427,6 +519,7 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
     for (const { keys, value } of yamlScalars(text)) {
       if (keys[0] === 'overrides' || keys[0] === 'packageExtensions') spec(nameOf(keys[keys.length - 1]!), value, file, folderOf(file))
     }
+    for (const { keys, value } of yamlKeys(text).items) if (keys.length === 1 && keys[0] === 'packages') member(value, file, folderOf(file))
   }
   const locks = mine.filter((f) => (READ_LOCKS as readonly string[]).includes(posix.basename(f))).sort()
   for (const file of locks) {
@@ -445,25 +538,22 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
           if (outsideOf(top, from, value)) add(name, `directory ${value}`, file)
         } else if (LINKED.test(value)) spec(name, value, file, from)
       }
+      // an importer is a workspace member: its key is its folder, from the lockfile's
+      for (const keys of yamlKeys(text).keys) if (keys.length === 2 && keys[0] === 'importers' && outsideOf(top, here, keys[1]!)) add('a workspace member', keys[1]!, file, `member ${posix.join(here, keys[1]!)}`)
       // a package or snapshot key `name@file:…` / `name@link:…` (peer suffixes cut), from the lockfile's folder
       for (const line of text.split('\n')) {
         const k = /^ {2}'?((?:@[^/@\s]+\/)?[^@\s']+)@((?:link|file):[^(\s']*?)(?:\(.*)?'?:\s*$/.exec(line)
         if (k !== null) spec(k[1]!, k[2]!, file, here)
       }
     } else if (base === 'yarn.lock') {
-      for (const line of text.split('\n')) {
-        if (/^\s/.test(line) || !line.trim().endsWith(':')) continue
-        for (const entry of line.trim().slice(0, -1).split(/,\s*/)) {
-          const m = /^"?((?:@[^/@]+\/)?[^@"]+)@(.+?)"?$/.exec(entry.trim())
-          if (m === null) continue
-          const s = m[2]!.replace(/::.*$/, '')
-          if (inside.has(s)) continue
-          // yarn 1 reads a spec with no protocol that is no range as a folder when one with a
-          // package.json is there (`x/../../helper`), and keeps it as written: read as a path
-          if (!s.includes(':') && localPath(s) === null) {
-            if (outsideOf(top, here, s)) add(m[1]!, s, file)
-          } else spec(m[1]!, s, file, here)
-        }
+      for (const k of yarnKeys(text)) {
+        const s = k.spec.replace(/::.*$/, '')
+        if (inside.has(s)) continue
+        // yarn 1 reads a spec with no protocol that is no range as a folder when one with a
+        // package.json is there (`x/../../helper`), and keeps it as written: read as a path
+        if (!s.includes(':') && localPath(s) === null) {
+          if (outsideOf(top, here, s)) add(k.name, s, file)
+        } else spec(k.name, s, file, here)
       }
     } else {
       let lock: unknown
@@ -516,6 +606,99 @@ const MANIFESTS = ['package.json', 'package.yaml', 'package.json5']
 export interface Unlocked {
   manifest: string
   unread: string[]
+  /** A yarn 1 lockfile IS sent for it, and does not hold these dependencies (`yarn1Missing`). */
+  missing?: { lock: string; deps: string[] }
+}
+
+/** The yarn 1 dependency fields: a peer dependency is not installed, so not written. */
+const YARN1_FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies'] as const
+
+/** A glob of `workspaces` as a regex on a folder relative to the root: `**` any folders, `*` and
+ *  `?` within one, `{a,b}`, `[…]`. */
+function globRegex(glob: string): RegExp {
+  const g = glob.replace(/^\.\//, '').replace(/\/+$/, '')
+  let out = ''
+  let depth = 0
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i]!
+    if (c === '*' && g[i + 1] === '*') {
+      out += g[i + 2] === '/' ? '(?:.*/)?' : '.*'
+      i += g[i + 2] === '/' ? 2 : 1
+    } else if (c === '*') out += '[^/]*'
+    else if (c === '?') out += '[^/]'
+    else if (c === '{') {
+      out += '(?:'
+      depth++
+    } else if (c === '}' && depth > 0) {
+      out += ')'
+      depth--
+    } else if (c === ',' && depth > 0) out += '|'
+    else if (c === '[') {
+      const end = g.indexOf(']', i + 1)
+      if (end < 0) out += '\\['
+      else {
+        out += `[${g.slice(i + 1, end).replace(/^!/, '^').replace(/\\/g, '\\\\')}]`
+        i = end
+      }
+    } else out += c.replace(/[.+^$(){}|\\]/g, '\\$&')
+  }
+  try {
+    return new RegExp(`^${out}${')'.repeat(depth)}$`)
+  } catch {
+    // a glob this cannot read matches every folder: a member too many is checked, never one too few
+    return /^/
+  }
+}
+
+/** yarn 1 does not check a WORKSPACE MEMBER against yarn.lock, even with `--frozen-lockfile`: it
+ *  resolves a member's dependency the lockfile does not hold anew. So for each sent yarn.lock that is
+ *  not yarn berry's (berry's has `__metadata`, and `--immutable` checks every workspace; an empty
+ *  file is yarn 1's), each dependency (`YARN1_FIELDS`) that the root manifest beside it, or a sent
+ *  member its `workspaces` globs match, declares must be a key `name@spec` as written. A member's
+ *  dependency on another member by a range is linked and never written, so it is not asked for.
+ *  By manifest: the lockfile, and the dependencies it does not hold. */
+function yarn1Missing(top: string, mine: readonly string[]): Map<string, { lock: string; deps: string[] }> {
+  const out = new Map<string, { lock: string; deps: string[] }>()
+  const json = (rel: string): Record<string, unknown> | null => {
+    try {
+      const o = JSON.parse(readFileSync(join(top, rel), 'utf8')) as unknown
+      return o !== null && typeof o === 'object' && !Array.isArray(o) ? (o as Record<string, unknown>) : null
+    } catch {
+      return null
+    }
+  }
+  for (const lock of mine.filter((f) => posix.basename(f) === 'yarn.lock').sort()) {
+    let text: string
+    try {
+      text = readFileSync(join(top, lock), 'utf8')
+    } catch {
+      continue
+    }
+    if (/^"?__metadata"?:/m.test(text)) continue
+    const keys = new Set(yarnKeys(text).map((k) => `${k.name}@${k.spec}`))
+    const dir = posix.dirname(lock) === '.' ? '' : `${posix.dirname(lock)}/`
+    const rootFile = `${dir}package.json`
+    const root = mine.includes(rootFile) ? json(rootFile) : null
+    if (root === null) continue
+    const globs = workspacesOf(root).filter((g) => !g.startsWith('!')).map(globRegex)
+    const members = mine.filter((f) => f !== rootFile && posix.basename(f) === 'package.json' && f.startsWith(dir) && globs.some((g) => g.test(posix.dirname(f.slice(dir.length)))))
+    const pkgs = new Map([rootFile, ...members].map((f) => [f, f === rootFile ? root : json(f)] as const))
+    const names = new Set(members.map((f) => pkgs.get(f)?.name).filter((n): n is string => typeof n === 'string'))
+    for (const [file, pkg] of pkgs) {
+      if (pkg === null || out.has(file)) continue
+      const deps: string[] = []
+      for (const field of YARN1_FIELDS) {
+        const d = pkg[field]
+        if (d === null || typeof d !== 'object') continue
+        for (const [name, s] of Object.entries(d)) {
+          if (typeof s !== 'string' || (names.has(name) && !/[/:]/.test(s))) continue
+          if (!keys.has(`${name}@${s}`) && !deps.includes(name)) deps.push(name)
+        }
+      }
+      if (deps.length > 0) out.set(file, { lock, deps })
+    }
+  }
+  return out
 }
 
 /** Does the manifest text `text` (named `base`) declare a dependency: a dependency field
@@ -543,10 +726,12 @@ function declares(base: string, text: string): boolean {
  *  folder above it inside the tree. With the lockfile sent, the package manager has written each
  *  local package in its own form, and the lockfile readers name one outside; with none, the install
  *  resolves the manifests anew, by a grammar that has no end (`workspace:../x`, a catalog, a path
- *  yarn reads as a folder), so the run stays here. Sorted by path. */
+ *  yarn reads as a folder), so the run stays here. Also, with `missing`, a manifest whose yarn 1
+ *  lockfile is sent and does not hold a dependency it declares (`yarn1Missing`). Sorted by path. */
 export function unlockedManifests(top: string, sent: readonly string[]): Unlocked[] {
   const mine = sent.filter((f) => !f.split('/').includes('node_modules'))
   const have = new Set(mine)
+  const stale = yarn1Missing(top, mine)
   const out: Unlocked[] = []
   for (const file of mine.filter((f) => MANIFESTS.includes(posix.basename(f))).sort()) {
     let text: string
@@ -561,7 +746,11 @@ export function unlockedManifests(top: string, sent: readonly string[]): Unlocke
       above.push(d === '.' ? '' : `${d}/`)
       if (d === '.') break
     }
-    if (above.some((d) => READ_LOCKS.some((l) => have.has(`${d}${l}`)))) continue
+    if (above.some((d) => READ_LOCKS.some((l) => have.has(`${d}${l}`)))) {
+      const missing = stale.get(file)
+      if (missing !== undefined) out.push({ manifest: file, unread: [], missing })
+      continue
+    }
     out.push({ manifest: file, unread: above.flatMap((d) => UNREAD_LOCKS.filter((l) => have.has(`${d}${l}`)).map((l) => `${d}${l}`)) })
   }
   return out
@@ -769,11 +958,20 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
       journal: `install code: ${few([...new Set(f.code.map((c) => c.file))])}`,
     }
   }
-  if (f.unlocked.length > 0) {
+  const noLock = f.unlocked.filter((u) => u.missing === undefined)
+  if (noLock.length > 0) {
     return {
       item: 'packages',
-      line: `a manifest declares a dependency, and no lockfile this module reads was sent for it (pnpm-lock.yaml, package-lock.json, npm-shrinkwrap.json or yarn.lock, in its folder or a folder above it in the tree), so the target's install would resolve it anew, and a dependency on a folder outside the tree can hide there: ${few(f.unlocked.map((u) => `${u.manifest} (no lockfile sent${u.unread.length > 0 ? `; ${u.unread.join(', ')} is not read` : ''})`))}. Send its lockfile, or run here.`,
-      journal: `no lockfile: ${few(f.unlocked.map((u) => u.manifest))}`,
+      line: `a manifest declares a dependency, and no lockfile this module reads was sent for it (pnpm-lock.yaml, package-lock.json, npm-shrinkwrap.json or yarn.lock, in its folder or a folder above it in the tree), so the target's install would resolve it anew, and a dependency on a folder outside the tree can hide there: ${few(noLock.map((u) => `${u.manifest} (no lockfile sent${u.unread.length > 0 ? `; ${u.unread.join(', ')} is not read` : ''})`))}. Send its lockfile, or run here.`,
+      journal: `no lockfile: ${few(noLock.map((u) => u.manifest))}`,
+    }
+  }
+  const stale = f.unlocked.filter((u) => u.missing !== undefined)
+  if (stale.length > 0) {
+    return {
+      item: 'packages',
+      line: `a manifest declares a dependency that the yarn 1 lockfile sent for it does not hold (yarn 1 installs a workspace member's dependencies without checking them against yarn.lock, even with --frozen-lockfile), so the target's install would resolve it anew, and a dependency on a folder outside the tree can hide there: ${few(stale.map((u) => `${u.manifest} (${u.missing!.deps.join(', ')} not in ${u.missing!.lock})`))}. Update the lockfile (yarn install), or run here.`,
+      journal: `not in yarn.lock: ${few(stale.map((u) => u.manifest))}`,
     }
   }
   for (const [name, words] of f.ssh) {

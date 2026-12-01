@@ -265,14 +265,22 @@ Anything else stays here, and one line names the first item that failed:
    `npm-shrinkwrap.json` or `yarn.lock` is sent in its folder or a folder above it (another
    lockfile, such as `bun.lock`, is not read). A manifest can name a folder in more ways than a
    check can list, and the lockfile is where the package manager has already written each such
-   package in its own form, which this check reads. (c) No sent lockfile resolves or links a
+   package in its own form, which this check reads. yarn 1 does not check a workspace member
+   against `yarn.lock`, even with `--frozen-lockfile`, so a `yarn.lock` that is not yarn berry's
+   must hold, as a key `name@spec`, each dependency that the `package.json` beside it or a
+   workspace member its `workspaces` globs match declares (a member's range on another member
+   excepted), or the run stays here. (c) No sent lockfile resolves or links a
    package to a folder outside the tree, at any depth, and no sent `package.json` (its dependency
    fields, `overrides`, `resolutions`, `pnpm.overrides`, `pnpm.packageExtensions`) or
    `pnpm-workspace.yaml` (`overrides`, `packageExtensions`) declares one: an install that copies
-   the folder, or links it deep in pnpm's store, leaves no link at the top to see. Make your
+   the folder, or links it deep in pnpm's store, leaves no link at the top to see. No workspace
+   member is outside the tree either: a `pnpm-lock.yaml` importer, a `pnpm-workspace.yaml`
+   `packages` entry, or a `package.json` or `package.yaml` `workspaces` entry (a glob by its fixed
+   part; a `!` entry is not read), since the install runs that folder's own scripts. Make your
    `install` command a frozen install (`npm ci`, `pnpm install --frozen-lockfile`,
    `yarn install --frozen-lockfile` or `--immutable`): a lockfile that no longer matches its
-   manifests then fails the install on the target, instead of being resolved anew there. (d) No
+   manifests then fails the install on the target, instead of being resolved anew there (for a
+   yarn 1 workspace member, the check in (b) does this here). (d) No
    sent file can change what the install resolves by code,
    which cannot be read for what it adds: a pnpmfile (`.pnpmfile.cjs`, `.pnpmfile.mjs`), a
    `pnpmfile` or `global-pnpmfile` setting in a `.npmrc` (`pnpmfile` or `globalPnpmfile` in a
