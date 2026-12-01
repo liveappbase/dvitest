@@ -15,13 +15,14 @@
 //   that cannot be read (a folder in its place), or is open to others (mode 0644), refuses, with a
 //   line. CONTROL: the same run with a sound cache goes.
 // - NO REMOTE REF: every match refuses (nothing to compare with), and the reason says so.
-// - A FILE WITH A CLEAN FILTER OR AN EOL ATTRIBUTE is compared the way git would store it: with
-//   `*.txt text eol=crlf` and a clean tree, the CRLF file is not scanned and the snapshot IS the
-//   merge base. A file behind a clean filter (an LFS-like pointer) whose working copy is over the
-//   scan limit is not "too big to scan" while it is unchanged. CONTROLS: a real edit to the eol file
-//   is scanned and is the one file in the snapshot's diff; a real edit to the big file is too big.
-//   The STORED form is scanned too: a clean filter that writes a token into the blob is found;
-//   CONTROL: the same filter writing a plain value is not.
+// - A FILE WITH A CLEAN FILTER OR AN EOL ATTRIBUTE: its SNAPSHOT blob is the way git would store
+//   it; what is SCANNED is decided from its raw bytes (round 4: remote-raw). With `*.txt text
+//   eol=crlf` and a clean tree, the CRLF files are scanned, nothing is found, and the snapshot IS
+//   the merge base. A file behind a verified REAL LFS pointer whose working copy is over the scan
+//   limit is not "too big to scan" while it is unchanged. CONTROLS: a real edit to the eol file is
+//   the one file in the snapshot's diff, stored as LF; a real edit to the big file is too big. The
+//   STORED form is scanned too: a clean filter that writes a token into the blob is found; CONTROL:
+//   the same filter writing a plain value is not.
 // - THE FAST MATCHER of the two slow patterns (a URL with a password, an assigned secret) finds the
 //   same matches as `matchAll`, on edge strings and on a generated text of many shapes. CONTROL: the
 //   generated text holds matches of both (the comparison is not of two empty lists). And EVERY
@@ -29,11 +30,25 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { allMatches, prepareSend, SCAN_MAX_BYTES, SECRET_PATTERNS } from '../src/remote/sendcheck.js'
-import { cleanupFixtures, tempDir } from './support/fixture.js'
+import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 
-afterAll(cleanupFixtures)
+// the cells' git, and the send check's, read no global or system config: a machine with git-lfs
+// installed has a `filter.lfs.process` there, which would run in place of the cells' own filter
+const saved = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM }
+beforeAll(() => {
+  const empty = join(tempDir(), 'gitconfig')
+  writeFileSync(empty, '')
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: empty, GIT_CONFIG_NOSYSTEM: '1' })
+})
+afterAll(() => {
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  cleanupFixtures()
+})
 
 const git = (dir: string, ...a: string[]): string =>
   execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -209,7 +224,7 @@ describe('round 3, P2-a: the known set is cached as hashes, 0600, keyed on the r
 })
 
 describe('round 3, P2-b: a file is compared the way git would store it', () => {
-  it('*.txt text eol=crlf, a clean tree, HEAD = remote: the CRLF file is not scanned and the snapshot IS the base', () => {
+  it('*.txt text eol=crlf, a clean tree, HEAD = remote: the CRLF files are scanned (raw bytes), nothing is found, and the snapshot IS the base', () => {
     const dir = repo({ '.gitattributes': '*.txt text eol=crlf\n', 'b.txt': 'one\ntwo\n' })
     // the work tree as git checks it out: CRLF
     rmSync(join(dir, 'b.txt'))
@@ -218,7 +233,9 @@ describe('round 3, P2-b: a file is compared the way git would store it', () => {
     expect(readFileSync(join(dir, 'b.txt'), 'latin1')).toBe('one\r\ntwo\r\n')
     expect(git(dir, 'status', '--porcelain')).toBe('')
     const set = check(dir, head(dir))
-    expect(set.scan).toEqual([])
+    // the raw bytes differ, so both are scanned (round 4); the stored form is the base's
+    expect(set.scan).toEqual(['a.txt', 'b.txt'])
+    expect(set.findings).toEqual([])
     expect(set.snapshot).toBe(head(dir))
   })
 
@@ -229,18 +246,19 @@ describe('round 3, P2-b: a file is compared the way git would store it', () => {
     git(dir, 'checkout', '--', 'a.txt', 'b.txt')
     writeFileSync(join(dir, 'b.txt'), 'one\r\ntwo\r\nthree\r\n')
     const set = check(dir, head(dir))
-    expect(set.scan).toEqual(['b.txt'])
+    expect(set.scan).toContain('b.txt')
     const store = set.store ?? join(dir, '.git')
     expect(execFileSync('git', ['--git-dir', store, 'diff', '--name-only', head(dir), set.snapshot!], { encoding: 'utf8' }).trim()).toBe('b.txt')
     // stored as git stores it: LF
     expect(execFileSync('git', ['--git-dir', store, 'cat-file', 'blob', `${set.snapshot!}:b.txt`], { encoding: 'latin1' })).toBe('one\ntwo\nthree\n')
   })
 
-  // an LFS-like clean filter: the blob is a short pointer, the working copy is big
+  // a clean filter that writes a REAL Git LFS pointer (spec v1): the blob is the pointer, the
+  // working copy is big
   const pointerRepo = (): string => {
-    const dir = repo({ '.gitattributes': '*.bin filter=ptr\n' })
-    git(dir, 'config', 'filter.ptr.clean', 'git hash-object --stdin')
-    git(dir, 'config', 'filter.ptr.smudge', 'cat')
+    const dir = repo({ '.gitattributes': '*.bin filter=lfs diff=lfs merge=lfs -text\n' })
+    git(dir, 'config', 'filter.lfs.clean', `node ${JSON.stringify(join(REPO, 'test', 'support', 'lfs-clean.mjs'))}`)
+    git(dir, 'config', 'filter.lfs.smudge', 'cat')
     const big = Buffer.alloc(SCAN_MAX_BYTES + 1024, 7)
     writeFileSync(join(dir, 'big.bin'), big)
     git(dir, 'add', '.')
@@ -248,7 +266,7 @@ describe('round 3, P2-b: a file is compared the way git would store it', () => {
     return dir
   }
 
-  it('an unchanged file behind a clean filter, over the scan limit, is not scanned and not "too big"', () => {
+  it('an unchanged file behind a verified LFS pointer, over the scan limit, is not scanned and not "too big"', () => {
     const dir = pointerRepo()
     const set = check(dir, head(dir))
     expect(set.scan).toEqual([])
@@ -265,11 +283,12 @@ describe('round 3, P2-b: a file is compared the way git would store it', () => {
 
   it('the STORED form is scanned too: a clean filter that writes a token into the blob is found; CONTROL: a plain value is not', () => {
     const tok = GH()
-    const dir = repo({ '.gitattributes': '*.cfg filter=fill\n' })
-    git(dir, 'config', 'filter.fill.clean', `sed s/PLACEHOLDER/${tok}/`)
+    // the one filter name that does not keep a run here by itself (round 4)
+    const dir = repo({ '.gitattributes': '*.cfg filter=lfs\n' })
+    git(dir, 'config', 'filter.lfs.clean', `sed s/PLACEHOLDER/${tok}/`)
     writeFileSync(join(dir, 'app.cfg'), 'key=PLACEHOLDER\n')
     expect(check(dir, head(dir)).findings).toEqual([{ file: 'app.cfg', rule: 'content: GitHub token' }])
-    git(dir, 'config', 'filter.fill.clean', 'sed s/PLACEHOLDER/plain/')
+    git(dir, 'config', 'filter.lfs.clean', 'sed s/PLACEHOLDER/plain/')
     expect(check(dir, head(dir)).findings).toEqual([])
   })
 })

@@ -55,14 +55,17 @@
 //   just before the history push, or before the tree's sync (rsync; rtest's sync), moves the run
 //   here within the bound. CONTROL: the freeze cell with no master (above).
 // - A target script killed by SIGKILL prints no variable value here, and no run prints one.
+// - REVIEW ROUND 4 (ssh-container only: it needs the image): a repository another user owns that
+//   root's git trusts through `safe.directory` goes (a snapshot, a push from the store); CONTROL:
+//   with no entry, git refuses it and the reason names the dubious ownership.
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { cleanupFixtures, tempDir } from './support/fixture.js'
+import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 import { freshE2E, runE2E, startE2E, writeE2EConfig, type E2ERun, type E2ESpec } from './support/e2e.js'
 import { git } from './support/remote.js'
-import { startTarget, wanted, type E2ETarget, type Kind } from './support/targets.js'
+import { startTarget, targetImage, wanted, type E2ETarget, type Kind } from './support/targets.js'
 
 afterAll(cleanupFixtures)
 
@@ -860,4 +863,71 @@ it('waits', async () => {
       }
     })
   })
+})
+
+// REVIEW ROUND 4, P2-2: a repository git trusts through `safe.directory` (owned by another user, as
+// in a devcontainer, a CI container or a bind mount). In a Linux container, root runs the send
+// check on a repository the `runner` user owns, with the send check's own built code. With the
+// entry in root's global config, the run goes: a snapshot is made in the store, and a push of it
+// from the store works. CONTROL: with no entry, git itself refuses the repository, and the reason
+// the run stays here names the cause (dubious ownership).
+describe.skipIf(!kinds.includes('ssh-container'))('remote e2e: a repository trusted through safe.directory (ssh-container)', () => {
+  const script = (trust: boolean) =>
+    [
+      'set -e',
+      'install -d -o runner -g runner /work/r',
+      `runuser -u runner -- bash -c 'cd /work/r && git init -q && git symbolic-ref HEAD refs/heads/main && echo hello > a.txt && git add . && git -c user.email=t@example.com -c user.name=t commit -qm first && git update-ref refs/remotes/origin/main HEAD && echo changed > a.txt'`,
+      ...(trust ? ['git config --global --add safe.directory /work/r'] : []),
+      'git init -q --bare /work/t.git',
+      'cd /work/r',
+      `node --input-type=module -e '
+        const g = await import("/dvitest/dist/src/remote/git.js")
+        const info = g.gitInfo("/work/r")
+        const out = { info: info !== null, refusal: typeof g.gitRefusal === "function" ? g.gitRefusal("/work/r") : null }
+        if (info !== null) {
+          const { prepareSend } = await import("/dvitest/dist/src/remote/sendcheck.js")
+          const { ownGit } = await import("/dvitest/dist/src/remote/store.js")
+          const { mkdtempSync } = await import("node:fs")
+          try {
+            const set = prepareSend(info.top, info.base.sha, mkdtempSync("/tmp/stage-"), mkdtempSync("/tmp/cache-"))
+            out.findings = set.findings
+            out.snapshot = set.snapshot
+            if (set.snapshot !== null) {
+              ownGit(set.store, ["push", "-q", "/work/t.git", set.snapshot + ":refs/heads/run"])
+              out.pushed = true
+            }
+          } catch (e) {
+            out.error = String(e.message).split("\\n").slice(0, 4).join(" | ")
+          }
+        }
+        console.log(JSON.stringify(out))
+      '`,
+      'git --git-dir /work/t.git show run:a.txt 2>/dev/null || true',
+    ].join('\n')
+  const inContainer = (trust: boolean): { out: Record<string, unknown>; target: string } => {
+    const stdout = execFileSync(
+      'docker',
+      ['run', '--rm', '--entrypoint', 'bash', '-v', `${join(REPO, 'dist')}:/dvitest/dist:ro`, '-v', `${join(REPO, 'package.json')}:/dvitest/package.json:ro`, targetImage(), '-c', script(trust)],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 },
+    )
+    const lines = stdout.trim().split('\n')
+    const at = lines.findIndex((l) => l.startsWith('{'))
+    return { out: JSON.parse(lines[at]!), target: lines.slice(at + 1).join('\n') }
+  }
+
+  it('with the entry in the global config: the run goes, a snapshot is made, the push works', () => {
+    const { out, target } = inContainer(true)
+    expect(out.error, JSON.stringify(out)).toBeUndefined()
+    expect(out.info).toBe(true)
+    expect(out.findings).toEqual([])
+    expect(out.snapshot).toMatch(/^[0-9a-f]{40}$/)
+    expect(out.pushed).toBe(true)
+    expect(target).toBe('changed')
+  }, 300_000)
+
+  it('CONTROL: with no entry, git refuses the repository, and the reason names it (dubious ownership)', () => {
+    const { out } = inContainer(false)
+    expect(out.info).toBe(false)
+    expect(out.refusal).toMatch(/dubious ownership/)
+  }, 300_000)
 })

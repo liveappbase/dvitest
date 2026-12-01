@@ -26,6 +26,15 @@
 //   Ctrl-C, and a lost connection. CONTROL: while a run is away, both exist.
 // - A plugin after dvitest() that sets the include changes what a run with targets, on an auto
 //   route that stays here, runs exactly as it does with no targets (narrowed and widened).
+// - REVIEW ROUND 4: a redacting clean filter whose clean form of the working copy IS the base blob
+//   does not hide a NEW token in that copy (the line names the file and the rule); a git-crypt-like
+//   filter on a file holding a secret no pattern knows keeps the run here (the line names the path
+//   and the attribute, never content); a blobless partial clone keeps the run here, and the line
+//   names it. Nothing reaches the target in each. CONTROLS: an lfs file whose committed blob is a
+//   verified pointer to its working bytes goes, and the bytes arrive; a full clone of the same
+//   history goes.
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -350,6 +359,96 @@ describe('round 3: a known fixture string goes, a new one stays here; the line n
     expect(r.calls).toEqual(['probe t1', 'run t1'])
     expect(r.code, r.output).toBe(0)
     expect(state()).toEqual(before)
+  })
+})
+
+describe('round 4: what is sent is what is scanned, and a filter attribute keeps the run here', () => {
+  // no global or system git config: a machine with git-lfs installed has a `filter.lfs.process`
+  // there, which the cells' own git (and the fake target's `git reset`) would run
+  const noGlobal = () => {
+    const f = join(tempDir(), 'gitconfig')
+    writeFileSync(f, '')
+    return { GIT_CONFIG_GLOBAL: f, GIT_CONFIG_NOSYSTEM: '1' }
+  }
+
+  it('a redacting clean filter whose clean form of the working copy IS the base blob: a NEW token in it keeps the run here, named; nothing reaches the target', async () => {
+    const tok = GH()
+    const dir = freshRemote()
+    git(dir, 'config', 'filter.redact.clean', 'sed "s/^TOKEN=.*/TOKEN=REDACTED/"')
+    git(dir, 'config', 'filter.redact.smudge', 'cat')
+    writeFileSync(join(dir, '.gitattributes'), 'app.cfg filter=redact\n')
+    writeFileSync(join(dir, 'app.cfg'), 'TOKEN=REDACTED\n')
+    commit(dir, 'redacted config')
+    pushed(dir)
+    writeFileSync(join(dir, 'app.cfg'), `TOKEN=${tok}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/dvitest: this run stays here.*app\.cfg \(content: GitHub token\)/)
+    expect(r.output).not.toContain(tok.slice(0, 10))
+    gone(dir)
+  })
+
+  it('a git-crypt-like filter on a file holding a secret no pattern knows keeps the run here; the line names the path and the attribute; nothing reaches the target', async () => {
+    const secret = `launch code ${id()}-alpha-zulu`
+    const dir = freshRemote()
+    git(dir, 'config', 'filter.crypt.clean', 'tr A-Za-z N-ZA-Mn-za-m')
+    git(dir, 'config', 'filter.crypt.smudge', 'tr A-Za-z N-ZA-Mn-za-m')
+    writeFileSync(join(dir, '.gitattributes'), 'vault/* filter=crypt\n')
+    mkdirSync(join(dir, 'vault'))
+    writeFileSync(join(dir, 'vault', 'keys.conf'), `${secret}\n`)
+    commit(dir, 'vault')
+    pushed(dir)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/dvitest: this run stays here.*vault\/keys\.conf \(filter=crypt\)/)
+    expect(r.output).not.toContain(secret)
+    gone(dir)
+  })
+
+  it('CONTROL: an lfs-filtered file with a verified pointer goes, and its working bytes arrive', async () => {
+    const env = noGlobal()
+    const big = `big ${id()}\n`.repeat(4096)
+    const dir = freshRemote()
+    // the pointer as git-lfs commits it, then the file as git-lfs checks it out
+    writeFileSync(join(dir, 'big.bin'), `version https://git-lfs.github.com/spec/v1\noid sha256:${createHash('sha256').update(big).digest('hex')}\nsize ${Buffer.byteLength(big)}\n`)
+    writeFileSync(join(dir, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n')
+    const g = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, env: { ...process.env, ...env }, stdio: 'ignore' })
+    g('add', '-A')
+    g('commit', '-q', '-m', 'lfs')
+    pushed(dir)
+    writeFileSync(join(dir, 'big.bin'), big)
+    const r = await runRemote(dir, { args: GREEN, env: { ...KEEP, ...env } })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+    expect(readFileSync(join(runDir(dir), 'big.bin'), 'utf8')).toBe(big)
+  })
+
+  it('a blobless partial clone keeps the run here, and the line names it; CONTROL: a full clone of the same history goes', async () => {
+    const up = freshRemote()
+    // a blob of an older commit is not in a blobless clone
+    writeFileSync(join(up, 'tests', 'notes.txt'), 'one\n')
+    commit(up, 'second')
+    writeFileSync(join(up, 'tests', 'notes.txt'), 'two\n')
+    commit(up, 'third')
+    git(up, 'config', 'uploadpack.allowFilter', 'true')
+    for (const [how, args] of [
+      ['partial', ['--filter=blob:none']],
+      ['full', []],
+    ] as const) {
+      const dir = join(tempDir(), 'clone')
+      git(up, '-c', 'protocol.file.allow=always', 'clone', '-q', ...args, `file://${up}`, dir)
+      writeFileSync(join(dir, 'tests', 'notes.txt'), `changed ${id()}\n`)
+      const r = await runRemote(dir, { args: GREEN, env: KEEP })
+      if (how === 'partial') {
+        expect(r.calls).toEqual([])
+        expect(r.output).toMatch(/dvitest: this run stays here.*partial clone/)
+        expect(r.output).not.toMatch(/could not list the tree/)
+        gone(dir)
+      } else {
+        expect(r.calls, r.output).toEqual(['probe t1', 'run t1'])
+        expect(r.code, r.output).toBe(0)
+      }
+    }
   })
 })
 
