@@ -3,6 +3,7 @@
 //
 // 1. All its own output goes to stderr; stdout is kept for ONE thing, the result tar at the end.
 // 2. THE ENV ALLOWLIST is exported first, so a target's own values (a PATH) apply to every step.
+//    `CI` is this machine's, and is unset when it is unset here.
 // 3. PREFLIGHT: the Node.js major version and the tools the project requires. A target that does
 //    not have them is NOT READY: exit 125 with one line, before the run starts, so the run moves.
 // 4. HISTORY: `.git` is rebuilt from the pushed history (a transport never sends `.git`): HEAD is
@@ -68,6 +69,8 @@ export function targetScript(p: ScriptParts): string {
   ]
   // the environment first: a target's own values (a PATH, a queue folder) apply to every step
   for (const [n, v] of p.env) lines.push(`export ${n}=${q(v)}`)
+  // CI is this machine's (config.ts): unset when it is not set here, whatever the target set
+  if (!p.env.some(([n]) => n === 'CI')) lines.push('unset CI')
   if (p.requires.node !== undefined) {
     const want = q(String(p.requires.node))
     lines.push(

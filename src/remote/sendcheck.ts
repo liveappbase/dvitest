@@ -36,6 +36,11 @@
 // A PARTIAL CLONE keeps the run here, and the line says so: the known set needs every blob of the
 // remote ref's history, and a partial clone does not have them.
 //
+// In a remote run the filter attribute, a nested repository and the history (partial, shallow,
+// grafts, replace refs) are items of THE SUPPORTED SHAPE (shape.ts), decided before anything is
+// staged; `scanStaged` is the scan after it. Its guard: a merge base that is not an ancestor of the
+// remote sha in the store, by real parents, stops the check with nothing scanned or kept.
+//
 // THE SNAPSHOT is made IN THE HISTORY STORE dvitest owns (store.ts), never in the user's
 // repository, and only after the scan passed: the staged copies as a tree (written through an
 // index of its own, in the store; the blobs are the base's own, fetched from the remote ref, or
@@ -57,7 +62,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { KnownCacheError, knownFile, knownSet, type KnownBuild } from './known.js'
-import { fetchRemote, filterAttrs, keepObjects, objectFormat, openStore, ownEnv, ownGit, ownGitBytes, partialClone, runObjects, storedIds, userGit } from './store.js'
+import { fetchRemote, filterAttrs, isAncestor, keepObjects, objectFormat, openStore, ownEnv, ownGit, ownGitBytes, partialClone, runObjects, storedIds, userGit } from './store.js'
 
 export interface Finding {
   /** The file, relative to the top of the tree. */
@@ -104,6 +109,14 @@ export interface SendSet extends SendList {
   knownError: string | null
   /** The checkout is a partial clone (what says so): the run stays here. Null: it is not. */
   partial: string | null
+  /** Why the merge base is not an ancestor of the remote sha in the store, by real parents (the
+   *  history the target would get is not the remote's): the run stays here. Null: it is. */
+  ancestry: string | null
+}
+
+/** The one list, staged: `files` are the ones copied into `dir`. */
+export interface Staged extends SendList {
+  dir: string
 }
 
 /** File names that are credentials by their name. */
@@ -623,34 +636,49 @@ export function snapshotOf(list: Pick<SendList, 'base'>, store: string, entries:
   }
 }
 
-/** The one list of `top`, staged into `dir`, scanned there, and, when clean, its snapshot in the
- *  store (under `cache`). With a nested repository nothing is staged or scanned: the run stays
- *  here. Throws only when git cannot list the tree or make the snapshot. */
-export function prepareSend(top: string, remote: string | null, dir: string, cache: string): SendSet {
-  const list = listSend(top, remote)
-  const none = { scan: [], findings: [], snapshot: null, store: null, known: null, knownError: null, partial: null }
-  if (list.nested.length > 0) return { ...list, dir, ...none }
-  const partial = partialClone(top)
-  if (partial !== null) return { ...list, dir, ...none, partial }
-  const files = stageSend(list, dir)
-  const sent = { ...list, files }
-  const store = openStore(cache, top)
-  if (remote !== null) fetchRemote(store, top, remote)
+/** The staged list `s` scanned, and, when clean, its snapshot in the store (under `cache`). The
+ *  remote ref's history is brought into the store first; THE GUARD BEHIND THE HISTORY CHECK: a merge
+ *  base that is not an ancestor of the remote sha in the store (by real parents) stops here, with
+ *  nothing scanned. Throws only when git cannot make the snapshot. */
+export function scanStaged(s: Staged, cache: string, o: { refused?: boolean } = {}): SendSet {
+  const none = { scan: [], findings: [], snapshot: null, known: null, knownError: null, partial: null, ancestry: null }
+  const store = openStore(cache, s.top)
+  if (s.remote !== null) fetchRemote(store, s.top, s.remote)
+  if (s.base !== null && s.remote !== null && !isAncestor(store, s.base, s.remote)) {
+    return { ...s, ...none, store, ancestry: 'the merge base here is not an ancestor of the remote branch by its real parents, so the history the target would get is not the remote one' }
+  }
   // THE RUN'S OWN OBJECTS: written here, copied into the store only when the scan passed
   const objects = runObjects()
   try {
-    const { entries, scan, filtered } = staged(sent, dir, store, objects)
-    const { findings: content, known, knownError } = scanFiles(scan, dir, store, objects, filtered, remote, cache)
-    const findings = [...filterFindings(top, dir, files), ...content]
+    const { entries, scan, filtered } = staged(s, s.dir, store, objects)
+    const { findings, known, knownError } = scanFiles(scan, s.dir, store, objects, filtered, s.remote, cache)
     let snapshot: string | null = null
-    if (findings.length === 0) {
+    // `refused`: the caller refuses the run already; nothing of it goes into the store
+    if (findings.length === 0 && o.refused !== true) {
       keepObjects(objects, store)
-      snapshot = snapshotOf(sent, store, entries)
+      snapshot = snapshotOf(s, store, entries)
     }
-    return { ...sent, dir, scan, findings, snapshot, store, known, knownError, partial: null }
+    return { ...s, scan, findings, snapshot, store, known, knownError, partial: null, ancestry: null }
   } finally {
     rmSync(objects, { recursive: true, force: true })
   }
+}
+
+/** The one list of `top`, staged into `dir`, scanned there, and, when clean, its snapshot in the
+ *  store (under `cache`); a filter attribute is a finding. With a nested repository nothing is
+ *  staged or scanned. A remote run decides these through the supported shape (shape.ts) and
+ *  `scanStaged`; this is the same check as one call. Throws only when git cannot list the tree or
+ *  make the snapshot. */
+export function prepareSend(top: string, remote: string | null, dir: string, cache: string): SendSet {
+  const list = listSend(top, remote)
+  const none = { scan: [], findings: [], snapshot: null, store: null, known: null, knownError: null, partial: null, ancestry: null }
+  if (list.nested.length > 0) return { ...list, dir, ...none }
+  const partial = partialClone(top)
+  if (partial !== null) return { ...list, dir, ...none, partial }
+  const s: Staged = { ...list, files: stageSend(list, dir), dir }
+  const marked = filterFindings(top, dir, s.files)
+  const set = scanStaged(s, cache, { refused: marked.length > 0 })
+  return { ...set, findings: [...marked, ...set.findings] }
 }
 
 /** The variables whose VALUE looks like a credential: names and rules, never a value. */

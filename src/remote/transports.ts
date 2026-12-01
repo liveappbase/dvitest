@@ -49,7 +49,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { shellQuote } from './script.js'
-import { OWN_CONFIG, ownEnv } from './store.js'
+import { OWN_CONFIG, ownEnv, USER_GIT_ENV, userEnv } from './store.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
 
 const sshWords = (t: Target): string[] => t.ssh ?? ['ssh']
@@ -225,7 +225,7 @@ export function rtestTransport(): Transport {
       if (early !== null) return early
       let gitDir: string
       try {
-        gitDir = execFileSync('git', ['-C', r.top, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+        gitDir = execFileSync('git', ['-C', r.top, 'rev-parse', '--absolute-git-dir'], { env: userEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
       } catch {
         return notReady(r, 'the git folder of the tree could not be found')
       }
@@ -235,6 +235,8 @@ export function rtestTransport(): Transport {
       mkdirSync(cwd, { recursive: true })
       const env: NodeJS.ProcessEnv = {
         ...envWithoutGit(),
+        // rtest's own git calls read the real history too (store.ts)
+        ...USER_GIT_ENV,
         GIT_DIR: gitDir,
         GIT_WORK_TREE: r.send.dir,
         RTEST_SSH: sshLine(t, r.answerMs).join(' '),

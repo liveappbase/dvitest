@@ -27,7 +27,7 @@
 //   queue folder the run stays here. A target's run or history folder inside its queue folder is
 //   refused when the config loads. CONTROL: the default folders load.
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { checkRemoteOptions, targetEnv } from '../src/remote/config.js'
@@ -153,7 +153,9 @@ describe('round 6, 2: every spec resolved here is sent', () => {
     const r = await runRemote(dir, { args: ['--dir', outside] })
     expect(r.calls).toEqual([])
     expect(r.output).toMatch(/dvitest: this run stays here — .*outside the git work tree/)
-    expect(r.output).toContain('outside the tree')
+    // the local run ran the file outside
+    expect(r.code, r.output).toBe(0)
+    expect(r.output).toMatch(/z\.test\.mjs \(1 test\)/)
   })
 
   /** A config that adds `ci/` only when CI is set, as many projects pick files from it. */
@@ -238,7 +240,7 @@ describe('round 6, 3: a history the target cannot rebuild stays here', () => {
   it('CONTROL: the same history with no grafts file goes, and the unpushed commit is in no object on the target', async () => {
     const canary = `c6graft${Date.now()}`
     const { dir } = grafted(canary)
-    writeFileSync(join(dir, '.git', 'info', 'grafts'), '')
+    unlinkSync(join(dir, '.git', 'info', 'grafts'))
     const r = await runRemote(dir, { args: ['tests/b.test.mjs'] })
     expect(r.calls).toEqual(['probe t1', 'run t1'])
     expect(r.code, r.output).toBe(0)

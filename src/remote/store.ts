@@ -27,6 +27,14 @@
 // `.git`. A clean filter is a command the user configured; it runs here as it runs on `git add`.
 // What is SCANNED is never decided from these ids (sendcheck.ts): a filter's output is not what a
 // transport sends.
+//
+// EVERY GIT CALL IN THE USER'S REPOSITORY READS THE REAL HISTORY (`USER_GIT_ENV`): no grafts file
+// and no replace refs. A graft can make a local, never pushed commit the merge base (and the
+// history the pack carries), and a replace ref can show other objects than the ones that are
+// there. A checkout that HAS grafts, replace refs, a shallow history or missing blobs (a partial
+// clone) stays here anyway (`historyProblem`, part of the supported shape: shape.ts); this is the
+// second wall. The third is in the store, where no graft or replace ref exists: the merge base must
+// be an ancestor of the remote sha by real parents (`isAncestor`).
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
@@ -48,12 +56,18 @@ export const OWN_CONFIG: readonly string[] = [
   'commit.gpgSign=false',
 ]
 
+/** What every git call in a repository reads besides its own: no grafts file, no replace refs. */
+export const USER_GIT_ENV: Readonly<Record<string, string>> = { GIT_GRAFT_FILE: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' }
+
+/** This process's environment for a git call in the USER'S repository: the real history only. */
+export const userEnv = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({ ...process.env, ...USER_GIT_ENV, ...extra })
+
 /** This process's environment with none of git's own variables, the user's global and system git
- *  config shut out, no prompt, and no replace refs; then `extra`. */
+ *  config shut out, no prompt, no grafts and no replace refs; then `extra`. */
 export function ownEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
   for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_')) env[k] = v
-  return { ...env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', ...extra }
+  return { ...env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', ...USER_GIT_ENV, ...extra }
 }
 
 const BIG = 1024 * 1024 * 1024
@@ -74,9 +88,10 @@ export function ownGitBytes(store: string, args: readonly string[], input: strin
   return execFileSync('git', ['--git-dir', store, ...OWN_CONFIG, ...args], { env: ownEnv(), input, maxBuffer: BIG, stdio: ['pipe', 'pipe', 'pipe'] })
 }
 
-/** A git command in the user's repository at `top`, as the user would run it: READ-ONLY calls. */
+/** A git command in the user's repository at `top`, as the user would run it but on the real
+ *  history (no grafts, no replace refs): READ-ONLY calls. */
 export function userGit(top: string, args: readonly string[]): string {
-  return execFileSync('git', ['-C', top, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+  return execFileSync('git', ['-C', top, ...args], { env: userEnv(), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
 }
 
 /** The object format of the repository at `top` (sha1 or sha256). */
@@ -139,7 +154,7 @@ export function fetchRemote(store: string, top: string, remote: string): void {
     try {
       r = spawnSync('git', ['-C', top, 'pack-objects', '--revs', '--stdout', '-q'], {
         input: `${remote}\n${old === null ? '' : `--not\n${old}\n`}`,
-        env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+        env: userEnv({ GIT_NO_LAZY_FETCH: '1' }),
         stdio: ['pipe', out, 'pipe'],
         maxBuffer: BIG,
       })
@@ -157,6 +172,52 @@ export function fetchRemote(store: string, top: string, remote: string): void {
     rmSync(dir, { recursive: true, force: true })
   }
   ownGit(store, ['update-ref', 'refs/dvitest/remote', remote])
+}
+
+/** Is `base` an ancestor of `remote` (or `remote` itself) IN THE STORE, by real parents? The store
+ *  has no grafts and no replace refs; a commit the store does not have is not. */
+export function isAncestor(store: string, base: string, remote: string): boolean {
+  try {
+    ownGit(store, ['merge-base', '--is-ancestor', base, remote])
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Why the history of the checkout at `top` is not one a target can be given as it is here, or
+ *  null: a SHALLOW clone (its history stops), a PARTIAL clone (blobs missing), a GRAFTS file, or
+ *  REPLACE REFS (each shows a history other than the objects hold). */
+export function historyProblem(top: string): string | null {
+  let shallow = ''
+  try {
+    shallow = userGit(top, ['rev-parse', '--is-shallow-repository']).trim()
+  } catch {
+    /* an old git: no answer */
+  }
+  if (shallow === 'true') return 'this checkout is a shallow clone: its history stops, and the target needs the history of the remote branch. Fetch the whole history (git fetch --unshallow), or run here.'
+  const partial = partialClone(top)
+  if (partial !== null) {
+    return `this checkout is a partial clone (${partial}): the send check needs every blob of the remote branch's history to know what is shared already, and a partial clone does not have them. Use a full clone, or run here.`
+  }
+  let common = ''
+  try {
+    common = resolve(top, userGit(top, ['rev-parse', '--git-common-dir']).trim())
+  } catch {
+    /* no answer: no grafts file to find */
+  }
+  const own = process.env.GIT_GRAFT_FILE
+  if ((common !== '' && existsSync(join(common, 'info', 'grafts'))) || (own !== undefined && own !== '' && own !== '/dev/null' && existsSync(own))) {
+    return 'this checkout has a grafts file (info/grafts, or GIT_GRAFT_FILE): it changes which commits git sees as parents, so what a merge base is here is not what it is on the remote. Remove the grafts file, or run here.'
+  }
+  let replace = ''
+  try {
+    replace = userGit(top, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/']).trim()
+  } catch {
+    /* no answer */
+  }
+  if (replace !== '') return 'this checkout has replace refs (refs/replace/): they show other objects than the ones the history holds. Remove them (git replace -d), or run here.'
+  return null
 }
 
 /** Why the checkout at `top` cannot give the store every blob of the remote ref's history, or null:
@@ -187,7 +248,7 @@ function userRepoEnv(top: string, root: string, objects?: string): NodeJS.Proces
   const gitDir = userGit(top, ['rev-parse', '--absolute-git-dir']).trim()
   const env: NodeJS.ProcessEnv = {}
   for (const [k, v] of Object.entries(process.env)) if (!REPO_VARS.includes(k)) env[k] = v
-  Object.assign(env, { GIT_DIR: gitDir, GIT_WORK_TREE: root }, objects === undefined ? {} : { GIT_OBJECT_DIRECTORY: objects })
+  Object.assign(env, USER_GIT_ENV, { GIT_DIR: gitDir, GIT_WORK_TREE: root }, objects === undefined ? {} : { GIT_OBJECT_DIRECTORY: objects })
   return env
 }
 

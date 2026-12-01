@@ -4,21 +4,25 @@
 // 1. chooseRoute (route.ts): local, no question asked, or the targets to try.
 // 2. THE POLICY, with the target in its context, BEFORE ANY TRANSPORT CALL: a refusal is journaled
 //    and the run does not run (a run the policy refuses cannot leave by DVITEST_TARGET).
-// 3. THE SEND CHECK (sendcheck.ts): a credential-like file that is not on the remote branch keeps
+// 3. THE SUPPORTED SHAPE (shape.ts), one check before anything is staged, packed, probed or pushed:
+//    a full clone, a tree with no filter attribute and no nested repository, every resolved spec in
+//    the sent list, ssh words in the allowlist, no selection from this checkout, no content folder
+//    in the queue folder. Anything else stays here, one line naming the first item that failed.
+// 4. THE SEND CHECK (sendcheck.ts): a credential-like file that is not on the remote branch keeps
 //    the run here. What goes is the staged list, and as history ONE snapshot commit of it on top
 //    of the remote branch's own history.
-// 4. The remote run (run.ts). On a result: the target's root is rewritten to the local root in the
+// 5. The remote run (run.ts). On a result: the target's root is rewritten to the local root in the
 //    report, and `vitest.config.mergeReports` is set to it, so this vitest MERGES the result into
 //    the project's own reporters instead of running anything: no local globalSetup, no local
 //    worker, no local slot (vitest reads mergeReports after every configureVitest hook; the merge
 //    end checks that it did, plugin.ts).
-// 5. A result that is not whole is RED: the start fails with one line that names the target.
+// 6. A result that is not whole is RED: the start fails with one line that names the target.
 //
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
 import { queueConfig, type QueueConfig } from '../queue/config.js'
@@ -29,7 +33,9 @@ import { cacheDir, park, parkedUntil, parkKey } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
-import { prepareSend, scanValues, type SendSet } from './sendcheck.js'
+import { listSend, scanStaged, scanValues, stageSend, type SendList, type SendSet } from './sendcheck.js'
+import { supportedShape } from './shape.js'
+import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
 
@@ -108,6 +114,24 @@ async function localSlotFree(opts: { queue?: RemoteOptions & { dir?: string } } 
 
 const say = (line: string) => process.stderr.write(`${line}\n`)
 
+/** The real path of `p`: of its nearest folder that exists, with the rest joined on (a folder made
+ *  later compares as it will be). */
+function realPath(p: string): string {
+  let at = p
+  const rest: string[] = []
+  while (!existsSync(at)) {
+    const up = dirname(at)
+    if (up === at) return p
+    rest.unshift(basename(at))
+    at = up
+  }
+  try {
+    return join(realpathSync(at), ...rest)
+  } catch {
+    return p
+  }
+}
+
 /** The file filters of this process's vitest command line, or null when it cannot be read. */
 export function cliFilters(argv: readonly string[]): string[] | null {
   try {
@@ -181,7 +205,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     }
     return specs
   }
-  const choice = await chooseRoute(opts, runShape(vitest), {
+  const shape = runShape(vitest)
+  const choice = await chooseRoute(opts, shape, {
     env,
     localTraits: [process.platform, process.arch],
     localSlotFree: async () => {
@@ -219,6 +244,44 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     stayHere(`a variable's value looks like a credential: ${list}. Remove the name from env, or run here.`, `env: ${list}`)
     return
   }
+  // THE SUPPORTED SHAPE (shape.ts): one check, before anything is staged, packed, probed or pushed
+  const history = historyProblem(g.top)
+  let list: SendList
+  try {
+    list = listSend(g.top, g.base?.sha ?? null)
+  } catch (e) {
+    say(`dvitest: this run stays here — the send check could not list the tree (${(e as Error).message.split('\n')[0]})`)
+    return
+  }
+  let attrs: [string, string][] = []
+  try {
+    if (history === null && list.nested.length === 0) attrs = [...filterAttrs(g.top, g.top, list.files)]
+  } catch (e) {
+    say(`dvitest: this run stays here — the send check could not read the filter attributes (${(e as Error).message.split('\n')[0]})`)
+    return
+  }
+  let cfg: QueueConfig | null = null
+  try {
+    cfg = queueConfig(opts.queue ?? {}, env)
+  } catch {
+    cfg = null
+  }
+  const failed = supportedShape({
+    history,
+    nested: list.nested,
+    filters: attrs,
+    top: realPath(g.top),
+    specs: all.map((s) => realPath(s.moduleId)),
+    sent: list.files,
+    ssh: choice.targets.map((t) => [t.name, t.ssh] as const),
+    selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),
+    folders: { content: [join(cache, 'stage'), join(cache, 'history'), join(cache, 'known'), tmpdir()].map(realPath), queue: cfg?.enabled === true ? realPath(cfg.dir) : null },
+  })
+  if (failed !== null) {
+    say(`dvitest: this run stays here — ${failed.line}`)
+    run.keepHere(failed.journal)
+    return
+  }
   const stage = await openStage(cache, g.top, g.key)
   const into = mkdtempSync(join(tmpdir(), 'dvitest-result-'))
   let keepInto = false
@@ -227,37 +290,18 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     // THE SEND CHECK: the one list, staged and scanned; names and rules, never a value
     let set: SendSet
     try {
-      set = prepareSend(g.top, g.base?.sha ?? null, stage.dir, cache)
+      set = scanStaged({ ...list, files: stageSend(list, stage.dir), dir: stage.dir }, cache)
     } catch (e) {
-      say(`dvitest: this run stays here — the send check could not list the tree (${(e as Error).message.split('\n')[0]})`)
+      say(`dvitest: this run stays here — the send check could not read the tree (${(e as Error).message.split('\n')[0]})`)
       return
     }
-    if (set.nested.length > 0) {
-      const list = set.nested.join(', ')
-      stayHere(`a nested git repository or submodule is in the tree, and is not sent: ${list}. Ignore it in .gitignore, or run here.`, `nested: ${list}`)
-      return
-    }
-    if (set.partial !== null) {
-      stayHere(
-        `this checkout is a partial clone (${set.partial}): the send check needs every blob of the remote branch's history to know what is shared already, and a partial clone does not have them. Use a full clone, or run here.`,
-        `partial clone: ${set.partial}`,
-      )
+    if (set.ancestry !== null) {
+      stayHere(`${set.ancestry}. Run here.`, 'history: merge base not on the remote branch')
       return
     }
     if (set.since !== 'merge-base') {
       const why = set.since === 'no-remote' ? 'no remote ref to compare with' : 'no history in common with the remote branch'
       say(`dvitest: ${why} — every file was scanned, and the target gets no history before this run's snapshot`)
-    }
-    const marked = set.findings.filter((f) => f.rule.startsWith('attribute: '))
-    if (marked.length > 0) {
-      // a path its owner marked with a filter: its plain text would be sent; names path and attribute
-      const list = marked.map((f) => `${f.file} (${f.rule.slice('attribute: '.length)})`).join(', ')
-      const other = set.findings.filter((f) => !marked.includes(f)).map((f) => `${f.file} (${f.rule})`).join(', ')
-      stayHere(
-        `a file has a filter attribute (git-crypt, a redacting filter): its plain text would be sent as it is here: ${list}.${other === '' ? '' : ` Also not on the remote branch and looks like a credential: ${other}.`} Run here.`,
-        `filter attribute: ${list}${other === '' ? '' : `; send check: ${other}`}`,
-      )
-      return
     }
     if (set.findings.length > 0) {
       const list = set.findings.map((f) => `${f.file} (${f.rule})`).join(', ')
@@ -276,12 +320,6 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     const command = ['node', ...targetCommand(process.argv)]
     const ctl = new AbortController()
     const onSignal = () => ctl.abort()
-    let cfg: QueueConfig | null = null
-    try {
-      cfg = queueConfig(opts.queue ?? {}, env)
-    } catch {
-      cfg = null
-    }
     // THE HISTORY: the snapshot of what was scanned and sent, on top of the remote branch's own
     // history (sendcheck.ts); never HEAD, whose commits may hold what the scan never read
     const head = set.snapshot

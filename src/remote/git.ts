@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
+import { userEnv } from './store.js'
 
 export interface GitInfo {
   top: string
@@ -15,7 +16,8 @@ export interface GitInfo {
 
 function git(cwd: string, ...args: string[]): string | null {
   try {
-    return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    // the real history: no grafts, no replace refs (store.ts)
+    return execFileSync('git', ['-C', cwd, ...args], { env: userEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
   } catch {
     return null
   }
@@ -27,7 +29,7 @@ const sanitize = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+
  *  user owns that the user's git does not trust (`safe.directory`). */
 export function gitRefusal(cwd: string): string | null {
   try {
-    execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { stdio: ['ignore', 'ignore', 'pipe'] })
+    execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { env: userEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
     return null
   } catch (e) {
     const err = String((e as { stderr?: Buffer | string }).stderr ?? '')

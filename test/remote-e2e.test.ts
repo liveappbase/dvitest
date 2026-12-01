@@ -60,9 +60,13 @@
 //   the target the runs folder or rtest's run copy and mirror, the run's `.git`, and the history
 //   repositories (the queue folder is left out: it may be shared on purpose). CONTROL: the walks
 //   saw the staged tree, the store, the run's tree, its `.git` and a history repository, and the
-//   test there read the sent data. And the user's own ssh words with a shared master and
-//   `ServerAliveInterval=0`: a target that freezes after the start still ends RED within the
-//   bound, and is parked.
+//   test there read the sent data. No folder either walk saw is under the queue folder here or there
+//   (the cache and the queue folder here are under one parent).
+// - REVIEW ROUND 6: the user's own ssh words that would share a connection (`-S <path>` to a master
+//   with no keepalive made first; `-o ControlPath=`, `ServerAliveInterval=0`): the config does not
+//   load, the message names the word, and no canary of the tree is on the target. A config file that
+//   shares connections (`-F`, as `~/.ssh/config` is read) still loads, and its freeze ends RED within
+//   the bound (round 2, K1).
 // - REVIEW ROUND 4 (ssh-container only: it needs the image): a repository another user owns that
 //   root's git trusts through `safe.directory` goes (a snapshot, a push from the store); CONTROL:
 //   with no entry, git refuses it and the reason names the dubious ownership.
@@ -852,44 +856,51 @@ it('waits until it is let go, and its data arrived', async () => {
         expect(there.seen.some((p) => p.endsWith('.git/objects/pack') && !p.startsWith(top)), there.seen.join('\n')).toBe(true)
         expect(here.open).toEqual([])
         expect(there.open).toEqual([])
+        // round 6: no folder of the run is under the queue folder: the walks above saw none, and the
+        // queue folders (here under the same parent as the cache and the temp folder; there the
+        // target's own) hold no folder of a copy, a store or a result
+        const content = /[\\/](stage|history|known|runs|git|tests|blob|\.git|\.dvitest-run|dvitest-[^\\/]*)$/
+        const queueHere = join(dir, 'queue')
+        expect(here.seen.filter((p) => p === queueHere || p.startsWith(`${queueHere}/`))).toEqual([])
+        expect(walkHere([queueHere]).seen.filter((p) => content.test(p))).toEqual([])
+        const queueThere = kind === 'rtest' ? null : kind === 'ssh-container' ? '/home/runner/.dvitest/queue' : (target as { env?: Record<string, string> }).env?.DVITEST_QUEUE_DIR ?? null
+        if (queueThere !== null) {
+          expect(there.seen.filter((p) => p === queueThere || p.startsWith(`${queueThere}/`))).toEqual([])
+          expect(walkThere([queueThere]).seen.filter((p) => content.test(p))).toEqual([])
+        }
       } finally {
         t.sh(`touch ${go}`)
         await s.done
       }
     })
 
-    it("round 5, 7: the user's own ssh words share a connection with no keepalive (ControlPath, ServerAliveInterval=0): a target that freezes after the start still ends RED within the bound, and is parked", async () => {
+    it("round 6, 1: the user's own ssh words that share a connection (`-S <path>` to a master with no keepalive, made first; `-o ControlPath=`, `ServerAliveInterval=0`): the config does not load, the word is named, and nothing reaches the target", async () => {
       const d = mkdtempSync('/tmp/dvt-uw-')
       const words = (t.target as { ssh: string[] }).ssh
-      const user = [...words, '-o', 'ControlMaster=auto', '-o', `ControlPath=${d}/%C`, '-o', 'ControlPersist=120', '-o', 'ServerAliveInterval=0']
       const host = String((t.target as { host: string }).host)
-      // the master, made first, with no keepalive
-      execFileSync(user[0]!, [...user.slice(1), '-o', 'BatchMode=yes', '-M', '-N', '-f', host], { stdio: 'ignore' })
-      const pids = `${t.scratch}/pids-uw-${rid()}`
-      const dir = fresh({ opts: { health: { answerMs: 6_000 } }, target: { ssh: user } })
-      writeFileSync(join(dir, 'tests', 'quiet.test.mjs'), QUIET(pids, 30_000))
-      const s = startE2E(dir, ['tests/quiet.test.mjs'], {}, 90_000)
-      let pid = ''
+      const ctl = `${d}/ctl`
+      // the master, made first, with no keepalive: what a user's `-S` would share
+      execFileSync(words[0]!, [...words.slice(1), '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=0', '-M', '-S', ctl, '-N', '-f', host], { stdio: 'ignore' })
       try {
-        await waitPid(pids, s.output)
-        pid = t.sh(`head -1 ${pids}`).trim()
-        t.pause!()
-        const t0 = Date.now()
-        const r = await s.done
-        const took = Date.now() - t0
-        expect(r.output).toMatch(/dvitest: target "box": .*the run is RED/)
-        expect(r.output).toMatch(/parked for/)
-        expect(took, r.output).toBeLessThan(20_000)
+        for (const [user, named] of [
+          [[...words, '-S', ctl], '-S'],
+          [[...words, '-o', `ControlPath=${d}/%C`, '-o', 'ServerAliveInterval=0'], `ControlPath=${d}/%C`],
+        ] as const) {
+          const canary = `c6ssh${rid()}`
+          const dir = fresh({ target: { ssh: user } })
+          writeFileSync(join(dir, 'canary.txt'), `${canary}\n`)
+          const r = await runE2E(dir, GREEN)
+          expect(r.code, r.output).not.toBe(0)
+          expect(r.output).toContain(`ssh word "${named}"`)
+          expect(r.output).not.toContain('to target "box"')
+          expect(found(canary)).toBe('')
+        }
       } finally {
-        t.unpause!()
         try {
-          execFileSync(user[0]!, [...user.slice(1), '-O', 'exit', host], { stdio: 'ignore' })
+          execFileSync(words[0]!, [...words.slice(1), '-S', ctl, '-O', 'exit', host], { stdio: 'ignore' })
         } catch {
           /* gone */
         }
-        rmSync(d, { recursive: true, force: true })
-        const end = Date.now() + 90_000
-        while (pid !== '' && alive(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 500))
       }
     })
 

@@ -7,6 +7,25 @@
 // and the message names the name, never a value. The values travel in the script the target runs
 // (the transport hands it over as an argument), so a value must never be a secret; the name check
 // is what keeps one out.
+//
+// CI IS THE LAPTOP'S: a config may pick its files from `CI` (and vitest itself acts on it), so the
+// target's `CI` is this machine's value, or unset when it is unset here, whatever the target's own
+// environment says (rtest's server sets CI=true).
+//
+// THE USER'S SSH WORDS ARE AN ALLOWLIST (`sshWordProblem`), read the way ssh reads them (getopt: an
+// option letter may carry its value in the same word or take the next one, and letters may be
+// bundled): `-p`, `-l`, `-i`, `-F` and `-o` with a key from `SSH_KEYS`; nothing else. OpenSSH keeps
+// the FIRST value of an option, so dvitest's own options, which come first on every ssh line, win
+// over a user's `-o` and over every config file (`-F`, `~/.ssh/config`: read after the whole command
+// line). But `-S` (a control path) and `-M` (a master) set their field each time they appear, so
+// with them a user's word wins, and a call shares a master that has no keepalive: a run on a target
+// that freezes then never ends. A jump host (`-J`, `ProxyJump`) is refused too: its own connection
+// gets none of dvitest's options.
+//
+// NO CONTENT FOLDER IN THE QUEUE FOLDER: the queue folder may be shared on purpose (one budget for a
+// machine), so a target's run folder (`dir`) or history folder (`gitDir`) inside the target's queue
+// folder is refused (here, the same rule is part of the supported shape: shape.ts).
+import { isAbsolute, posix } from 'node:path'
 import type { RemoteOptions, Target } from './types.js'
 
 export const BASE_ENV: readonly string[] = ['TZ', 'LANG', 'LC_ALL', 'NO_COLOR', 'FORCE_COLOR', 'TERM']
@@ -24,6 +43,55 @@ function checkName(name: unknown, where: string): void {
   if (CREDENTIAL_NAME.test(name as string)) {
     fail(`${where}: "${name as string}" looks like a credential, and a credential never goes to a target. Remove it from the list.`)
   }
+}
+
+/** The `-o` keys a user's ssh words may set: none of them can share a connection, change the
+ *  keepalive or the connect bound, or add a hop. */
+export const SSH_KEYS: readonly string[] = ['Port', 'User', 'IdentityFile', 'IdentitiesOnly', 'HostKeyAlias', 'StrictHostKeyChecking', 'UserKnownHostsFile', 'LogLevel']
+const SSH_KEY = new Set(SSH_KEYS.map((k) => k.toLowerCase()))
+/** The option letters a user's ssh words may use; each takes a value. */
+const SSH_FLAGS = new Set(['p', 'l', 'i', 'F', 'o'])
+
+/** The first of the user's ssh words (after the program) that is outside the allowlist, with why,
+ *  or null. Read as ssh's getopt reads them. */
+export function sshWordProblem(words: readonly string[]): string | null {
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!
+    if (!w.startsWith('-') || w === '-' || w.startsWith('--')) return `ssh word "${w}" is not an option dvitest allows (ssh would read it as the host, or the end of the options)`
+    const flag = w[1]!
+    if (!SSH_FLAGS.has(flag)) return `ssh word "${w}" sets -${flag}, which dvitest does not allow (allowed: -p, -l, -i, -F, and -o with ${SSH_KEYS.join(', ')})`
+    let value = w.slice(2)
+    // the word a refusal names: the value's own word, or this one when the value is bundled in it
+    let named = w
+    if (value === '') {
+      if (i + 1 >= words.length) return `ssh word "${w}" has no value`
+      value = words[++i]!
+      named = value
+    }
+    if (flag === 'o') {
+      const m = /^([A-Za-z]+)=(.+)$/.exec(value)
+      if (m === null || !SSH_KEY.has(m[1]!.toLowerCase())) {
+        return `ssh word "${named}" sets an option dvitest does not allow (allowed with -o: ${SSH_KEYS.join(', ')}; written Key=value)`
+      }
+    }
+  }
+  return null
+}
+
+/** Where the folder `p` of a target is, in one of two spaces: absolute, or under the home folder
+ *  (`~/x`, or a relative `x`); normalised. */
+function placeOf(p: string): { abs: boolean; path: string } {
+  if (isAbsolute(p)) return { abs: true, path: posix.normalize(p) }
+  return { abs: false, path: posix.normalize(p.replace(/^~(\/|$)/, '')) }
+}
+
+/** Is the folder `p` the folder `dir` or inside it? Only when both are in the same space. */
+function inside(p: string, dir: string): boolean {
+  const a = placeOf(p)
+  const b = placeOf(dir)
+  if (a.abs !== b.abs) return false
+  const rel = posix.relative(b.path, a.path)
+  return rel === '' || (!rel.startsWith('..') && !posix.isAbsolute(rel))
 }
 
 /** Throws a config error for options that cannot work; names, never values. */
@@ -49,6 +117,12 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     if (t.ssh !== undefined && (!Array.isArray(t.ssh) || t.ssh.length === 0 || t.ssh.some((w) => typeof w !== 'string' || w === '' || /[\s\u0085]/.test(w)))) {
       fail(`target "${t.name}": ssh must be a list of words, none with a space (rtest gets them as one line, split on spaces)`)
     }
+    const words = sshWordProblem((t.ssh ?? ['ssh']).slice(1))
+    if (words !== null) fail(`target "${t.name}": ${words}`)
+    const queue = t.env?.DVITEST_QUEUE_DIR ?? '.dvitest/queue'
+    for (const [field, p] of [['dir', t.dir], ['gitDir', t.gitDir]] as const) {
+      if (typeof p === 'string' && inside(p, queue)) fail(`target "${t.name}": ${field} is inside the target's queue folder, which may be shared; a copy of the tree is never put there. Use another folder.`)
+    }
     for (const n of Object.keys(t.env ?? {})) checkName(n, `target "${t.name}" env`)
   }
 }
@@ -66,5 +140,8 @@ export function targetEnv(o: RemoteOptions, t: Target, env: Record<string, strin
     if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || typeof v !== 'string') continue
     out.set(n, v)
   }
+  // CI is this machine's, whatever the target's own values say (the script unsets it when absent)
+  out.delete('CI')
+  if (env.CI !== undefined) out.set('CI', env.CI)
   return [...out]
 }

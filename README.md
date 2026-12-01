@@ -219,11 +219,40 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
   needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
   its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).
 - ALWAYS LOCAL: watch mode, `--ui`, `-u`, coverage, `--merge-reports`, `--standalone`, browser
-  mode, typecheck mode, a `blob` reporter given here, `--changed` (any form) and `--last-failed`
-  (they pick files from this checkout's changes and results, which a target does not have: its
-  tree is clean at the snapshot), any command that is not a run (`vitest list`, `vitest bench`,
-  `vitest related`), a run that a test starts (a nested run), `DVITEST_LOCAL=1`, and every run
-  when no target is configured or `route: 'local'`.
+  mode, typecheck mode, a `blob` reporter given here, any command that is not a run (`vitest
+  list`, `vitest bench`), a run that a test starts (a nested run), `DVITEST_LOCAL=1`, and every
+  run when no target is configured or `route: 'local'`.
+
+### The supported shape
+
+A run goes to a target only in ONE shape, checked once before anything is copied, packed or sent.
+Anything else stays here, and one line names the first item that failed:
+
+1. A full clone: not shallow, not partial (`--filter=blob:none`), no grafts file
+   (`.git/info/grafts`), no replace refs. Each of these makes the history here differ from the
+   objects that would be sent.
+2. No file with a `filter` attribute other than `lfs`, and no nested repository or submodule that
+   git does not ignore (more in "What a target gets" and "The send check").
+3. Every test file vitest finds here is in the list that is sent: a test file git ignores, or one
+   outside the git work tree (`--dir`, `--root` above it), would run here and not there.
+4. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
+   `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
+   `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
+   message names it: `-S` and `-M` would share a connection that has no keepalive (a run on a
+   target that freezes would never end), and a jump host (`-J`, `ProxyJump`) gets none of
+   dvitest's options. Put a jump host in your ssh config instead.
+5. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
+   pick files from this checkout's changes and results, which a target does not have (its tree is
+   clean at the snapshot).
+6. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
+   folder are not the queue folder (`DVITEST_QUEUE_DIR`) or inside it, because the queue folder
+   may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
+   config loads.
+
+A gap this does not close: a test that IMPORTS a file git ignores because it is generated (built
+JavaScript, generated code) runs on the target against the target's own build of it, made by your
+`install` command, which can differ from yours. For a project that generates files, a run here and
+a run there of the same commit (a parity run) is the proof.
 
 ### What a target gets
 
@@ -267,8 +296,10 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
   refused, also when it is listed: the config fails to load and names it, never its value. Each
   VALUE goes through the same content scan as the files: a value that looks like a credential (a
   password in a URL, a token) keeps the run here, and the line and the journal row name the
-  variable and the rule, never the value. A transport may add its own (rtest sets `CI=true` and
-  its cache folders).
+  variable and the rule, never the value. A transport may add its own (rtest sets its cache
+  folders). `CI` is always this machine's: set to the same value, or unset when it is unset here
+  (also when the target sets it, as rtest's server does), because a config may pick its files from
+  it, and vitest acts on it too.
 - Values can still be seen by other users of either machine: rtest passes the script (and so the
   values) as a command-line argument, which `ps` shows here and on the target. The ssh transport
   sends the script over the connection into a file only the user can read, so on the target it is
@@ -296,6 +327,8 @@ knows would leave in clear. One line names the file and the attribute.
 
 A PARTIAL clone (`--filter=blob:none` and the like) keeps the run here, and one line says so: the
 check needs every blob of the remote ref's history to know what is shared already. Use a full clone.
+Every git command dvitest runs in your repository ignores grafts and replace refs, and the merge
+base must be an ancestor of the remote sha by its real parents, or the run stays here.
 A repository another user owns runs remotely when your git trusts it (`safe.directory`); when it
 does not, the line says that git refuses it.
 
@@ -356,8 +389,10 @@ says `redirectFailed: true` and one line says so.
   `ControlMaster=no` and `ControlPath=none`: a connection shared by your ssh config
   (`ControlMaster auto`, `ControlPersist`) keeps the keepalive of the call that made it, or none,
   and would wait for a frozen target forever. Its connect is bounded by `answerMs` too. These options
-  come first on every ssh line, before your own `ssh` words: OpenSSH takes the first value of an
-  option, so a `-o ServerAliveInterval=0` or `-o ControlPath=...` of yours cannot undo them.
+  come first on every ssh line, before your own `ssh` words and before any config file: OpenSSH
+  takes the first value of an option, so your ssh config (`ControlMaster`, `ControlPath`,
+  `ServerAliveInterval 0`) cannot undo them. `-S` and `-M` are the exception (they set their value
+  each time), so they are not allowed in `ssh` (the supported shape, item 4).
 - A run whose exit code or report does not come back (no report, a report that does not parse,
   a report of another vitest version, a lost connection) is RED and names the target. A target
   that exits non-zero with a report that has no failure is RED too.
@@ -396,7 +431,7 @@ says `redirectFailed: true` and one line says so.
 
 Not yet: `dvitest targets --check`, a remote run from `dvitest run` without the plugin in the
 config, `vitest related`, `--changed` and `--last-failed` on a target (the selection made here would
-have to go with the run), and a run split across targets.
+have to go with the run), a shallow or partial clone, and a run split across targets.
 
 ## Known differences from the default pool
 

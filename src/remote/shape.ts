@@ -1,0 +1,108 @@
+// THE SUPPORTED SHAPE: v1 sends a run to a target only when ALL of these hold, checked in ONE place
+// at the start of a remote run, before anything is packed, probed or pushed. Anything else stays
+// here, with one line that names the FIRST item that failed (and a journal row with no path and no
+// value). Each item is a class of run whose result on a target could differ from the result here,
+// or whose history could carry what the scan never read; v1 narrows to the shape it can prove,
+// instead of patching each member of a class.
+//
+// (a) HISTORY: a full clone: not shallow, not partial, no grafts file, no replace refs
+//     (store.ts `historyProblem`).
+// (b) TREE: no path with a `filter` attribute other than `lfs`, and no nested repository or
+//     submodule git does not ignore (their files could be neither scanned nor sent as listed).
+// (c) SPECS: every test file vitest resolved here is in the list that is sent: a file git ignores,
+//     or one outside the git work tree, would run here and not there.
+// (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
+//     config loads).
+// (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
+//     `vitest related`): the target's tree is clean at the snapshot and has no results cache.
+// (f) FOLDERS: no content folder (the stage, the history store, the known strings, the temp
+//     folder) is the queue folder or inside it: the queue folder may be shared on purpose.
+//
+// The merge base being an ancestor of the remote sha by real parents is checked in the store, as a
+// guard behind (a) (sendcheck.ts).
+import { isAbsolute, relative } from 'node:path'
+import { sshWordProblem } from './config.js'
+
+export type ShapeItem = 'history' | 'tree' | 'specs' | 'ssh' | 'selection' | 'folders'
+
+export interface ShapeFacts {
+  /** Why the history is not a full one (store.ts `historyProblem`), or null. */
+  history: string | null
+  /** Nested repositories and submodules git does not ignore, relative to the top. */
+  nested: readonly string[]
+  /** Sent paths whose `filter` attribute names a filter: [path, filter]. `lfs` is allowed. */
+  filters: readonly (readonly [string, string])[]
+  /** The top of the git work tree (a real path). */
+  top: string
+  /** Every test file vitest resolved here (real paths). */
+  specs: readonly string[]
+  /** The files that are sent, relative to `top`. */
+  sent: readonly string[]
+  /** Each target the run may go to: its name and its ssh words (the program first). */
+  ssh: readonly (readonly [string, readonly string[] | undefined])[]
+  /** A file selection made from this checkout (`--changed`, `--last-failed`, `vitest related`), or null. */
+  selection: string | null
+  /** The content folders (real paths), and the queue folder (null: no queue is used). */
+  folders: { content: readonly string[]; queue: string | null }
+}
+
+export interface ShapeFailure {
+  item: ShapeItem
+  /** The line: what failed, and what to do. May name a path of the tree, never a value. */
+  line: string
+  /** The journal row's reason: no absolute path, no value. */
+  journal: string
+}
+
+const within = (p: string, dir: string): boolean => {
+  const rel = relative(dir, p)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+const few = (xs: readonly string[]) => (xs.length <= 3 ? xs.join(', ') : `${xs.slice(0, 3).join(', ')} and ${xs.length - 3} more`)
+
+/** The first item of the supported shape that `f` fails, or null when the run may go. */
+export function supportedShape(f: ShapeFacts): ShapeFailure | null {
+  if (f.history !== null) return { item: 'history', line: f.history, journal: `history: ${f.history.split(':')[0]}` }
+  if (f.nested.length > 0) {
+    const list = few(f.nested)
+    return { item: 'tree', line: `a nested git repository or submodule is in the tree, and is not sent: ${list}. Ignore it in .gitignore, or run here.`, journal: `nested: ${list}` }
+  }
+  const marked = f.filters.filter(([, v]) => v !== 'lfs').map(([p, v]) => `${p} (filter=${v})`)
+  if (marked.length > 0) {
+    const list = few(marked)
+    return { item: 'tree', line: `a file has a filter attribute (git-crypt, a redacting filter): its plain text would be sent as it is here: ${list}. Run here.`, journal: `filter attribute: ${list}` }
+  }
+  const sent = new Set(f.sent)
+  const outside: string[] = []
+  const missing: string[] = []
+  for (const s of new Set(f.specs)) {
+    if (!within(s, f.top)) outside.push(s)
+    else if (!sent.has(relative(f.top, s).split('\\').join('/'))) missing.push(relative(f.top, s))
+  }
+  if (outside.length > 0) {
+    return { item: 'specs', line: `a test file is outside the git work tree, so it is not sent: ${few(outside)}. Run here.`, journal: `specs: ${outside.length} outside the git work tree` }
+  }
+  if (missing.length > 0) {
+    const list = few(missing)
+    return { item: 'specs', line: `a test file is not sent (git ignores it, or it is not in the tree as git lists it): ${list}. Track it, or run here.`, journal: `specs not sent: ${list}` }
+  }
+  for (const [name, words] of f.ssh) {
+    const why = sshWordProblem((words ?? ['ssh']).slice(1))
+    if (why !== null) return { item: 'ssh', line: `target "${name}": ${why}`, journal: `ssh: target ${name}` }
+  }
+  if (f.selection !== null) {
+    return { item: 'selection', line: `${f.selection} picks its files from this checkout, so it runs here (the target's tree is clean at the snapshot, and has no results cache)`, journal: `selection: ${f.selection}` }
+  }
+  if (f.folders.queue !== null) {
+    const q = f.folders.queue
+    if (f.folders.content.some((c) => within(c, q))) {
+      return {
+        item: 'folders',
+        line: 'the cache folder (DVITEST_CACHE_DIR) or the temp folder is the queue folder (DVITEST_QUEUE_DIR) or inside it, and the queue folder may be shared: a copy of the tree is never put there. Point them at different folders.',
+        journal: 'folders: content inside the queue folder',
+      }
+    }
+  }
+  return null
+}

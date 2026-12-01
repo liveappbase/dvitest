@@ -405,7 +405,10 @@ describe('round 4: what is sent is what is scanned, and a filter attribute keeps
     writeFileSync(join(dir, 'app.cfg'), `TOKEN=${tok}\n`)
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
     expect(r.calls).toEqual([])
-    expect(r.output).toMatch(/dvitest: this run stays here.*app\.cfg \(content: GitHub token\)/)
+    // round 6: a filter attribute is an item of the supported shape, checked before the scan, so the
+    // line names the attribute; that the scan still finds the new token is pinned in remote-raw
+    // ("a redacting filter: the working copy holds a NEW token ...")
+    expect(r.output).toMatch(/dvitest: this run stays here.*app\.cfg \(filter=redact\)/)
     expect(r.output).not.toContain(tok.slice(0, 10))
     gone(dir)
   })
