@@ -720,20 +720,22 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
           // sending side reads this line: before it, a failure may move the run; after it, never.
           sayStarted()
         },
-        onTestRunEnd: (_modules: unknown, _errors: unknown, reason?: string) => {
-          // ON A TARGET: THE MODULE NET (remote/modules.ts), from this main process
-          // (a list that cannot be written is missing, and a result without it is RED)
-          if (process.env.DVITEST_ROLE === 'target' && process.env.DVITEST_MODULES) {
+        onTestRunEnd: (_modules: unknown, _errors: unknown, reason?: string) => run.onTestRunEnd(reason),
+      })
+      if (prior === undefined) {
+        // ON A TARGET: THE MODULE NET (remote/modules.ts), from this main process, when vitest
+        // closes: after the global teardown, which may import a module too (vitest runs the onClose
+        // hooks after it). A list that cannot be written is missing, and a result without it is RED
+        const modules = process.env.DVITEST_ROLE === 'target' ? process.env.DVITEST_MODULES : undefined
+        if (modules) {
+          vitest.onClose(() => {
             try {
-              writeModules(vitest as never, process.env.DVITEST_MODULES)
+              writeModules(vitest as never, modules)
             } catch {
               // see above
             }
-          }
-          return run.onTestRunEnd(reason)
-        },
-      })
-      if (prior === undefined) {
+          })
+        }
         vitest.onClose(() => hooked.get(vitest)?.run.close())
         process.once('exit', () => hooked.get(vitest)?.run.close())
       }

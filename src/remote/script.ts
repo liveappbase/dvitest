@@ -13,10 +13,20 @@
 //    the same branch name (detached when HEAD is detached here); the default branch is
 //    origin/<name> at the real remote sha; the index is from HEAD, so the tree shows as clean. The run's refs are deleted at the end, and refs of
 //    runs older than a day at every start.
-// 5. The project's INSTALL command (not ready, 125, when it fails).
-// 6. The run itself in the TARGET ROLE (DVITEST_ROLE=target: it never
+// 5. THE TREE CHECK (`TREE_CHECK`, with the target's node): the target's copy of the tree must be
+//    the tree that was sent, file for file, as the list of what was sent says (`SENT_FILE`: the
+//    path, mode and raw blob id of every sent file, written next to them, sendcheck.ts): a sent file
+//    missing (rtest leaves out what a `.rtestignore` names, and deletes it from its mirror) or
+//    changed (a mirror that kept an older copy), or any file that was not sent (an ignored file a
+//    mirror kept from an earlier run, a generated module), is NOT READY: 125, with one line naming
+//    up to three paths, so the run moves. Not compared: node_modules at any depth (what the install
+//    makes; a mirror may keep it), and at the top `.git` (the history, step 4) and `.dvitest-run`
+//    (this run's own folder). The raw bytes are compared, never git's stored form, so a filter or
+//    an eol rule (a Git LFS file) does not need the same git setup on the target.
+// 6. The project's INSTALL command (not ready, 125, when it fails).
+// 7. The run itself in the TARGET ROLE (DVITEST_ROLE=target: it never
 //    routes again), with vitest's default reporter (on stderr, live) and the blob reporter.
-// 7. The result folder (exit code, the target's root, the blob, and the list of modules the run
+// 8. The result folder (exit code, the target's root, the blob, and the list of modules the run
 //    loaded: modules.ts) as a tar on stdout.
 // Everything it writes stays under the run's folder.
 
@@ -38,6 +48,8 @@ export interface ScriptParts {
   localTop: string
   /** The command, from `node` on: each word may hold `localTop`. */
   command: string[]
+  /** Check the target's tree against the list of what was sent (`SENT_FILE`) before the install. */
+  treeCheck?: boolean
   /** What vitest derives from CI, as resolved here, so the target's environment cannot change it:
    *  allowOnly (on the command line), the snapshot update mode (UPDATE_SNAPSHOT), and the CI
    *  provider variables that are not set here (unset there). */
@@ -61,6 +73,53 @@ export function mapWord(word: string, localTop: string): string {
 }
 
 const SHA = /^[0-9a-f]{40,64}$/
+
+/** The list of what was sent, from the top of the tree (written there by sendcheck.ts's
+ *  `writeSent`; in the run's own folder, which the check does not compare). */
+export const SENT_FILE = '.dvitest-run/sent.json'
+
+/** THE TREE CHECK, node code run on the target as `node -e TREE_CHECK <top>` (CommonJS: no file of
+ *  its own on the target). Exit 0: the tree is the tree that was sent; 125 with one line: it is not,
+ *  or it could not be checked. */
+export const TREE_CHECK = `
+const fs = require('fs'), path = require('path'), crypto = require('crypto')
+const say = (why) => { process.stderr.write('dvitest: target not ready: ' + why + '\\n'); process.exit(125) }
+try {
+  const top = process.argv[1]
+  const sent = JSON.parse(fs.readFileSync(path.join(top, ${JSON.stringify(SENT_FILE)}), 'utf8'))
+  const want = new Map(sent.files.map((f) => [f[0], f[1] + ' ' + f[2]]))
+  const bad = []
+  const fileId = (file, size) => {
+    const h = crypto.createHash(sent.format).update('blob ' + size + '\\0')
+    const fd = fs.openSync(file, 'r'), buf = Buffer.alloc(1 << 20)
+    let n, read = 0
+    try { while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) { h.update(buf.subarray(0, n)); read += n } } finally { fs.closeSync(fd) }
+    return read === size ? h.digest('hex') : ''
+  }
+  for (const [rel, mode] of want) {
+    const file = path.join(top, rel)
+    let st
+    try { st = fs.lstatSync(file) } catch { bad.push(rel + ' (missing)'); continue }
+    let got = ''
+    if (st.isSymbolicLink()) { const t = fs.readlinkSync(file, { encoding: 'buffer' }); got = '120000 ' + crypto.createHash(sent.format).update('blob ' + t.length + '\\0').update(t).digest('hex') }
+    else if (st.isFile()) got = ((st.mode & 0o111) !== 0 ? '100755' : '100644') + ' ' + fileId(file, st.size)
+    if (got !== mode) bad.push(rel + ' (changed)')
+  }
+  const walk = (rel) => {
+    for (const d of fs.readdirSync(path.join(top, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if (rel === '' && (d.name === '.git' || d.name === '.dvitest-run')) continue
+      if (d.name === 'node_modules' && !want.has(rel === '' ? d.name : rel + '/' + d.name)) continue
+      const r = rel === '' ? d.name : rel + '/' + d.name
+      if (d.isDirectory()) walk(r)
+      else if (!want.has(r)) bad.push(r + ' (not sent)')
+    }
+  }
+  walk('')
+  if (bad.length > 0) say('its copy of the tree is not the tree that was sent: ' + bad.slice(0, 3).join(', ') + (bad.length > 3 ? ' and ' + (bad.length - 3) + ' more' : '') + '. A file it kept from an earlier run, or one its transport left out (rtest leaves out what a .rtestignore names)')
+} catch (e) {
+  say('the tree could not be checked (' + String(e && e.message || e).split('\\n')[0] + ')')
+}
+`
 
 export function targetScript(p: ScriptParts): string {
   const q = shellQuote
@@ -115,6 +174,10 @@ export function targetScript(p: ScriptParts): string {
         'git reset -q) || notready "the history could not be set up"',
       ].join(' && '),
     )
+  }
+  if (p.treeCheck === true) {
+    // the check prints its own line and ends with 125; any other failure (no node) is not ready too
+    lines.push(`node -e ${q(TREE_CHECK)} "$T"; c=$?`, `[ "$c" = 0 ] || { [ "$c" = 125 ] || notready "the tree could not be checked (exit $c)"; exit 125; }`)
   }
   if (p.install !== undefined && p.install.trim() !== '') lines.push(`( ${p.install}\n) || notready 'the install command failed'`)
   lines.push('export DVITEST_ROLE=target DVITEST_RUN="$RUN" DVITEST_MODULES="$O/modules"')

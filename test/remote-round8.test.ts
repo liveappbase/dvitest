@@ -27,7 +27,7 @@ import { sentLinks, specPath } from '../src/remote/shape.js'
 import { sshLine } from '../src/remote/transports.js'
 import { fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, freshFixture, tempDir } from './support/fixture.js'
-import { freshRemote, git, GITIGNORE, runRemote, writeRemoteConfig } from './support/remote.js'
+import { freshRemote, git, GITIGNORE, outsideRoot, runRemote, writeRemoteConfig } from './support/remote.js'
 
 afterAll(cleanupFixtures)
 
@@ -85,7 +85,7 @@ describe('round 8, B: every link on the way to a test file is sent, and stays in
   const RED = `it('red', () => { expect('here').toBe('fixed') })`
 
   it('a tracked RELATIVE link to a test file outside the tree (the target has a green file at that place): the run stays here, naming the file', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const name = `shared-${Math.random().toString(16).slice(2, 8)}`
     testFile(join(dirname(dir), name), 'x.test.mjs', RED)
     // the target runs in <dir>/target-root/run-<id>: a sibling of it holds a green copy

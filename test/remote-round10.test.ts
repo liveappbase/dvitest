@@ -34,7 +34,7 @@ import { linksMoved, sentLinks, supportedShape, type ShapeFacts } from '../src/r
 import type { TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
-import { freshRemote, git, runRemote } from './support/remote.js'
+import { freshRemote, git, outsideRoot, runRemote } from './support/remote.js'
 
 afterAll(cleanupFixtures)
 
@@ -207,7 +207,7 @@ describe('round 10, A: whole runs of the link rule', () => {
   const helper = (v: string) => `export const value = '${v}'\n`
 
   it('`lib/helper.mjs -> ../ignored/../../shared-x/helper.mjs`: the run stays here, naming the link', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const name = outside(dir, 'helper.mjs', helper)
     put(join(dir, 'ignored', 'x.txt'), 'x\n')
     link(dir, 'lib/helper.mjs', `../ignored/../../${name}/helper.mjs`)
@@ -220,7 +220,7 @@ describe('round 10, A: whole runs of the link rule', () => {
   })
 
   it('the same through node_modules, which the install step makes on the target: the run stays here', async () => {
-    const dir = freshRemote({ opts: { install: 'mkdir -p node_modules' } })
+    const dir = freshRemote({ opts: { install: 'mkdir -p node_modules' } }, outsideRoot())
     const name = outside(dir, 'helper.mjs', helper)
     put(join(dir, 'node_modules', '.keep'), '')
     link(dir, 'lib/helper.mjs', `../node_modules/../../${name}/helper.mjs`)
@@ -232,7 +232,7 @@ describe('round 10, A: whole runs of the link rule', () => {
   })
 
   it('`deep -> a/b/c` and `h.mjs -> deep/../../h-x.mjs`, imported by a test: the run stays here', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const name = `h-${id()}.mjs`
     put(join(dirname(dir), name), helper('here'))
     put(join(dir, 'target-root', name), helper('fixed'))
@@ -261,7 +261,7 @@ describe('round 10, A: whole runs of the link rule', () => {
   })
 
   it('a tracked `lib/a\\b.txt -> ../../shared-x/h.txt`, read by a test: the run stays here', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const name = outside(dir, 'h.txt', (v) => v)
     link(dir, 'lib/a\\b.txt', `../../${name}/h.txt`)
     put(
@@ -427,7 +427,7 @@ describe('round 10, D: THE MODULE NET, a module the target loaded from outside i
   }
 
   it('a test imports `../../shared-x/helper.mjs`, which the target has with OLDER content (green there, red here): the run is RED, naming the file from the top', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const name = outsideBoth(dir, 'helper.mjs', `export const value = 'new'\n`, `export const value = 'old'\n`)
     put(join(dir, 'tests', 'imp.test.mjs'), `import { it, expect } from 'vitest'\nimport { value } from '../../${name}/helper.mjs'\nit('the old helper', () => { expect(value).toBe('old') })\n`)
     commit(dir, 'an import out of the tree')
@@ -442,7 +442,7 @@ describe('round 10, D: THE MODULE NET, a module the target loaded from outside i
   })
 
   it('a setupFiles entry out of the tree: the run is RED, naming it', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const name = outsideBoth(dir, 'setup.mjs', `globalThis.__setup = 'here'\n`, `globalThis.__setup = 'there'\n`)
     writeFileSync(join(dir, 'base.mjs'), `export const base = { include: ['tests/**/*.test.mjs'], globalSetup: ['./global-setup.mjs'], setupFiles: ['./setup-file.mjs', '../${name}/setup.mjs'] }\n`)
     put(join(dir, 'tests', 's.test.mjs'), `import { it, expect } from 'vitest'\nit('the setup ran', () => { expect(typeof globalThis.__setup).toBe('string') })\n`)
@@ -464,7 +464,7 @@ describe('round 10, D: THE MODULE NET, a module the target loaded from outside i
   })
 
   it('CONTROL: a dependency in a node_modules ABOVE the top (hoisted): the run goes, green', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const pkg = `hoisted-${id()}`
     // above the tree here, and above the target's run folder too (node walks up from both)
     put(join(dirname(dir), 'node_modules', pkg, 'package.json'), JSON.stringify({ name: pkg, type: 'module', main: 'index.mjs' }))

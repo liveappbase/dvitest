@@ -85,11 +85,16 @@ function writeMultiConfig(dir: string, root: MultiRoot): void {
   writeFileSync(join(dir, 'vitest.config.mjs'), lines.join('\n') + '\n')
 }
 
-export function tempDir(): string {
-  mkdirSync(TMP_ROOT, { recursive: true })
-  const dir = realpathSync(mkdtempSync(join(TMP_ROOT, 'run-')))
+export function tempDir(parent: string = TMP_ROOT): string {
+  mkdirSync(parent, { recursive: true })
+  const dir = realpathSync(mkdtempSync(join(parent, 'run-')))
   created.push(dir)
   return dir
+}
+
+/** Remove `dir` (one the caller made) with the cells' own temp dirs. */
+export function registerTemp(dir: string): void {
+  created.push(dir)
 }
 
 const created: string[] = []
@@ -147,8 +152,8 @@ export function writeQueueConfig(dir: string, spec: QueueSpec): void {
   writeFileSync(join(dir, 'vitest.config.mjs'), lines.join('\n') + '\n')
 }
 
-export function freshFixture(spec: ConfigSpec = {}): string {
-  const dir = tempDir()
+export function freshFixture(spec: ConfigSpec = {}, parent?: string): string {
+  const dir = tempDir(parent)
   cpSync(join(FIXTURES, 'basic'), dir, { recursive: true })
   writeConfig(dir, spec)
   return dir

@@ -59,9 +59,10 @@
 // UTF-16 (a byte order mark, or NUL bytes) is scanned as UTF-16 text too.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync } from 'node:fs'
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { KnownCacheError, knownFile, knownSet, type KnownBuild } from './known.js'
+import { SENT_FILE } from './script.js'
 import { fetchRemote, filterAttrs, isAncestor, keepObjects, objectFormat, openStore, ownEnv, ownGit, ownGitBytes, partialClone, runObjects, storedIds, userGit } from './store.js'
 
 export interface Finding {
@@ -112,6 +113,9 @@ export interface SendSet extends SendList {
   /** Why the merge base is not an ancestor of the remote sha in the store, by real parents (the
    *  history the target would get is not the remote's): the run stays here. Null: it is. */
   ancestry: string | null
+  /** WHAT WAS SENT, as the target must have it: the raw blob id and mode of every staged copy (the
+   *  target's tree check, script.ts). Empty when nothing was staged. */
+  sent: readonly SentEntry[]
 }
 
 /** The one list, staged: `files` are the ones copied into `dir`. */
@@ -383,6 +387,9 @@ interface Entry {
   sha: string
 }
 
+/** One sent file: its path, mode and the blob id of its RAW bytes (a link: of its text). */
+export type SentEntry = Readonly<Entry>
+
 const blobId = (format: string, bytes: Buffer) => createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
 
 /** The blob id of the file at `path` of `size` bytes, read a piece at a time (any size). */
@@ -493,7 +500,7 @@ function verifiedLfs(store: string, root: string, cands: readonly Entry[], at: M
  *  (filters, eol rules), written into the run's own `objects` folder (never the store);
  *  `filtered`: the copies whose stored blob is not their raw bytes (their stored form is scanned
  *  too). A copy not scanned is the base's blob. */
-function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string, objects: string): { entries: Entry[]; scan: string[]; filtered: Map<string, string> } {
+function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string, objects: string): { raw: Entry[]; entries: Entry[]; scan: string[]; filtered: Map<string, string> } {
   const raw = rawEntriesOf(list, root)
   const at = list.base === null ? new Map<string, string>() : treeOf(store, list.base)
   const differ = raw.filter((e) => at.get(e.rel) !== e.sha)
@@ -518,7 +525,7 @@ function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, st
     filtered.set(e.rel, id)
     return { ...e, sha: id }
   })
-  return { entries, scan: scanned.map((e) => e.rel), filtered }
+  return { raw, entries, scan: scanned.map((e) => e.rel), filtered }
 }
 
 /** A file's rule: by name, unreadable or too big (never compared with the known set), or the
@@ -641,7 +648,7 @@ export function snapshotOf(list: Pick<SendList, 'base'>, store: string, entries:
  *  base that is not an ancestor of the remote sha in the store (by real parents) stops here, with
  *  nothing scanned. Throws only when git cannot make the snapshot. */
 export function scanStaged(s: Staged, cache: string, o: { refused?: boolean } = {}): SendSet {
-  const none = { scan: [], findings: [], snapshot: null, known: null, knownError: null, partial: null, ancestry: null }
+  const none = { scan: [], findings: [], snapshot: null, known: null, knownError: null, partial: null, ancestry: null, sent: [] }
   const store = openStore(cache, s.top)
   if (s.remote !== null) fetchRemote(store, s.top, s.remote)
   if (s.base !== null && s.remote !== null && !isAncestor(store, s.base, s.remote)) {
@@ -650,7 +657,7 @@ export function scanStaged(s: Staged, cache: string, o: { refused?: boolean } = 
   // THE RUN'S OWN OBJECTS: written here, copied into the store only when the scan passed
   const objects = runObjects()
   try {
-    const { entries, scan, filtered } = staged(s, s.dir, store, objects)
+    const { raw, entries, scan, filtered } = staged(s, s.dir, store, objects)
     const { findings, known, knownError } = scanFiles(scan, s.dir, store, objects, filtered, s.remote, cache)
     let snapshot: string | null = null
     // `refused`: the caller refuses the run already; nothing of it goes into the store
@@ -658,7 +665,7 @@ export function scanStaged(s: Staged, cache: string, o: { refused?: boolean } = 
       keepObjects(objects, store)
       snapshot = snapshotOf(s, store, entries)
     }
-    return { ...s, scan, findings, snapshot, store, known, knownError, partial: null, ancestry: null }
+    return { ...s, scan, findings, snapshot, store, known, knownError, partial: null, ancestry: null, sent: raw }
   } finally {
     rmSync(objects, { recursive: true, force: true })
   }
@@ -671,7 +678,7 @@ export function scanStaged(s: Staged, cache: string, o: { refused?: boolean } = 
  *  make the snapshot. */
 export function prepareSend(top: string, remote: string | null, dir: string, cache: string): SendSet {
   const list = listSend(top, remote)
-  const none = { scan: [], findings: [], snapshot: null, store: null, known: null, knownError: null, partial: null, ancestry: null }
+  const none = { scan: [], findings: [], snapshot: null, store: null, known: null, knownError: null, partial: null, ancestry: null, sent: [] }
   if (list.nested.length > 0) return { ...list, dir, ...none }
   const partial = partialClone(top)
   if (partial !== null) return { ...list, dir, ...none, partial }
@@ -689,4 +696,22 @@ export function scanValues(pairs: readonly (readonly [string, string])[]): { nam
     if (rule !== null && !out.some((o) => o.name === name)) out.push({ name, rule })
   }
   return out
+}
+
+/** THE LIST OF WHAT WAS SENT, written into the staged folder `dir` for the target's tree check
+ *  (script.ts), and THE TIME OF EVERY STAGED FILE set FROM ITS CONTENT: rsync (rtest's sync) skips
+ *  a file whose size and time match its copy in the mirror, so a changed file of the same size with
+ *  the time it had (a time copied from here, which an edit can keep) would keep the mirror's old
+ *  copy. A time made from the blob id is the same for the same content (an unchanged file is still
+ *  skipped) and another for other content. Returns the list's path in `dir`. */
+export function writeSent(dir: string, sent: readonly SentEntry[]): string {
+  for (const e of sent) {
+    if (e.mode === '120000') continue
+    const t = 1_000_000_000 + Number.parseInt(e.sha.slice(0, 7), 16)
+    utimesSync(join(dir, e.rel), t, t)
+  }
+  const format = sent[0]?.sha.length === 64 ? 'sha256' : 'sha1'
+  mkdirSync(join(dir, dirname(SENT_FILE)), { recursive: true, mode: 0o700 })
+  writeFileSync(join(dir, SENT_FILE), JSON.stringify({ format, files: sent.map((e) => [e.rel, e.mode, e.sha]) }), { mode: 0o600 })
+  return SENT_FILE
 }

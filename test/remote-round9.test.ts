@@ -27,7 +27,7 @@ import { sentLinks, specPath } from '../src/remote/shape.js'
 import type { TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
-import { freshRemote, git, runRemote } from './support/remote.js'
+import { freshRemote, git, outsideRoot, runRemote } from './support/remote.js'
 
 afterAll(cleanupFixtures)
 
@@ -51,7 +51,7 @@ describe('round 9, A: a sent link that leaves the tree, on no test path', () => 
   const IMPORTS = `import { it, expect } from 'vitest'\nimport { value } from '../lib/helper.mjs'\nit('helper says fixed', () => { expect(value).toBe('fixed') })\n`
 
   it('a tracked RELATIVE link out of the tree, imported by a test (the target has a green copy at that place): the run stays here, naming the link', async () => {
-    const dir = freshRemote()
+    const dir = freshRemote({}, outsideRoot())
     const name = `shared-${id()}`
     put(join(dirname(dir), name, 'helper.mjs'), `export const value = 'here'\n`)
     // the target runs in <dir>/target-root/run-<id>: a sibling of it holds a green copy

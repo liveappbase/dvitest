@@ -344,7 +344,8 @@ function history(format: 'sha1' | 'sha256' = 'sha1'): { gitDir: string; head: st
 function headThere(branch: string | null): { symbolic: string; head: string; want: string } {
   const h = history()
   const tree = tempDir()
-  const out = join(tree, '..', `${Math.random().toString(16).slice(2)}.head`)
+  // next to the tree, in a temp dir of its own (removed with the others)
+  const out = join(tempDir(), 'head')
   const record = `git symbolic-ref -q HEAD > ${JSON.stringify(out)} || echo DETACHED > ${JSON.stringify(out)}; git rev-parse HEAD >> ${JSON.stringify(out)}`
   const script = targetScript({ run: 'r', up: '.', requires: {}, install: undefined, env: [], localTop: '/t', command: ['bash', '-c', record], history: { gitDir: h.gitDir, branch, head: h.head, base: null } })
   execFileSync('bash', ['-c', script], { cwd: tree, stdio: ['ignore', 'ignore', 'pipe'] })

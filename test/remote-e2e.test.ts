@@ -72,11 +72,18 @@
 //   load, the message names the word, and no canary of the tree is on the target. A config file that
 //   shares connections (`-F`, as `~/.ssh/config` is read) still loads, and its freeze ends RED within
 //   the bound (round 2, K1).
+// - REVIEW ROUND 11, THE TARGET'S TREE IS THE TREE THAT WAS SENT: a tracked `.rtestignore` that
+//   names the snapshots (rtest leaves them out and deletes them from its mirror; the missing
+//   snapshot would be WRITTEN there, green, while here is red): on rtest the target is not ready,
+//   names the file, and the run runs here RED; on the ssh kinds it goes, RED there as here. A test
+//   changed to red with the same size and its time put back, after a first run filled rtest's
+//   mirror: RED, never green. CONTROLS: no `.rtestignore`, the run goes, RED there as here; the same
+//   change with a new time, RED.
 // - REVIEW ROUND 4 (ssh-container only: it needs the image): a repository another user owns that
 //   root's git trusts through `safe.directory` goes (a snapshot, a push from the store); CONTROL:
 //   with no entry, git refuses it and the reason names the dubious ownership.
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
@@ -959,6 +966,68 @@ it('waits', async () => {
 }, 120_000)
 `
     const alive = (pid: string) => t.sh(`kill -0 ${pid} 2>/dev/null && echo yes || echo no`).trim() === 'yes'
+
+    const SNAP = '// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\nexports[`snap 1`] = `"old"`;\n'
+    const snapFixture = (rtestignore: boolean) => {
+      const dir = fresh()
+      writeFileSync(join(dir, 'tests', 's.test.mjs'), `import { it, expect } from 'vitest'\nit('snap', () => { expect('new').toMatchSnapshot() })\n`)
+      mkdirSync(join(dir, 'tests', '__snapshots__'))
+      writeFileSync(join(dir, 'tests', '__snapshots__', 's.test.mjs.snap'), SNAP)
+      if (rtestignore) writeFileSync(join(dir, '.rtestignore'), '__snapshots__/\n')
+      commitAll(dir, 'a snapshot')
+      return dir
+    }
+
+    it('round 11: a tracked .rtestignore that names the snapshots: never green (rtest: not ready, naming the file, the run runs here RED)', async () => {
+      const dir = snapFixture(true)
+      const here = await runE2E(dir, ['s.test'], { DVITEST_LOCAL: '1' })
+      const away = await runE2E(dir, ['s.test'])
+      expect(here.code, here.output).toBe(1)
+      expect(away.output).toContain('to target "box"')
+      expect(away.code, away.output).toBe(1)
+      if (kind === 'rtest') {
+        expect(away.output).toMatch(/target "box" could not start the run \(not ready: its copy of the tree is not the tree that was sent: [^\n]*tests\/__snapshots__\/s\.test\.mjs\.snap \(missing\)/)
+        expect(away.output).toMatch(/dvitest: this run stays here — no target could start the run/)
+      } else wentAway(away)
+    }, 600_000)
+
+    it('round 11 CONTROL: no .rtestignore: the run goes, RED there as here', async () => {
+      const away = await runE2E(snapFixture(false), ['s.test'])
+      wentAway(away)
+      expect(away.code, away.output).toBe(1)
+    }, 600_000)
+
+    const sameSize = async (keepTime: boolean) => {
+      const dir = fresh()
+      const f = join(dir, 'tests', 'q.test.mjs')
+      writeFileSync(f, `import { it, expect } from 'vitest'\nit('q', () => { expect(1).toBe(1) })\n`)
+      commitAll(dir, 'green')
+      const first = await runE2E(dir, ['q.test'])
+      const m = statSync(f).mtime
+      writeFileSync(f, `import { it, expect } from 'vitest'\nit('q', () => { expect(1).toBe(2) })\n`)
+      if (keepTime) utimesSync(f, m, m)
+      const here = await runE2E(dir, ['q.test'], { DVITEST_LOCAL: '1' })
+      const away = await runE2E(dir, ['q.test'])
+      return { first, here, away }
+    }
+
+    it('round 11: a test changed to red with the same size and its time put back, after a first run filled the mirror: RED, never green', async () => {
+      const r = await sameSize(true)
+      expect(r.first.code, r.first.output).toBe(0)
+      wentAway(r.first)
+      expect(r.here.code, r.here.output).toBe(1)
+      expect(r.away.output).toContain('to target "box"')
+      expect(r.away.code, r.away.output).toBe(1)
+      // the staged file's time comes from its content: rtest's sync updates the mirror, and the run goes
+      expect(r.away.output).toMatch(/dvitest: started \S+/)
+      expect(r.away.output).not.toMatch(/this run stays here/)
+    }, 900_000)
+
+    it('round 11 CONTROL: the same change with a new time: RED', async () => {
+      const r = await sameSize(false)
+      expect(r.first.code, r.first.output).toBe(0)
+      expect(r.away.code, r.away.output).toBe(1)
+    }, 900_000)
 
     it('cell 11: Ctrl-C leaves no process of the run and no run folder on the target', async () => {
       const pids = `${t.scratch}/pids-${Date.now()}`

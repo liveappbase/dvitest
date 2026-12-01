@@ -37,7 +37,7 @@ import { sshLine } from '../src/remote/transports.js'
 import type { Target } from '../src/remote/types.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { waitFor } from './support/queue.js'
-import { freshRemote, git, runRemote, startRemote, writeRemoteConfig, type RemoteRun } from './support/remote.js'
+import { copyHarness, freshRemote, git, runRemote, startRemote, writeRemoteConfig, type RemoteRun } from './support/remote.js'
 
 afterAll(cleanupFixtures)
 
@@ -273,6 +273,7 @@ describe('round 6, 3: a history the target cannot rebuild stays here', () => {
     const src = origin()
     const dir = tempDir()
     git(dir, 'clone', '-q', '--depth', '1', `file://${src}`, '.')
+    copyHarness(dir)
     expect(git(dir, 'rev-parse', '--is-shallow-repository').trim()).toBe('true')
     const r = await runRemote(dir, { args: ['tests/b.test.mjs'] })
     expect(r.calls).toEqual([])
@@ -284,6 +285,7 @@ describe('round 6, 3: a history the target cannot rebuild stays here', () => {
     const src = origin()
     const dir = tempDir()
     git(dir, 'clone', '-q', `file://${src}`, '.')
+    copyHarness(dir)
     const r = await runRemote(dir, { args: ['tests/b.test.mjs'] })
     expect(r.calls, r.output).toEqual(['probe t1', 'run t1'])
     expect(r.code, r.output).toBe(0)

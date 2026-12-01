@@ -33,7 +33,7 @@ import { cacheDir, park, parkedUntil, parkKey } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
-import { listSend, scanStaged, scanValues, stageSend, type SendList, type SendSet } from './sendcheck.js'
+import { listSend, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
 import { linksMoved, realPath, sentLinks, supportedShape } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
@@ -51,6 +51,9 @@ interface VitestLike {
   _shardSpecifications?: (specs: TestSpecification[]) => Promise<TestSpecification[]>
   onClose: (fn: () => void) => void
 }
+
+/** The test seam's name (`globalThis[AFTER_LIST]`, called between the list and the staging). */
+const AFTER_LIST = Symbol.for('dvitest.test.afterList')
 
 const ENTRIES = new Set(['vitest.mjs', 'vitest', 'vitest.js', 'vitest.cjs', 'dvitest.js', 'dvitest'])
 const COMMANDS = new Set(['run', 'watch', 'dev', 'related', 'bench', 'list', 'init', 'typecheck', 'doctor', 'status'])
@@ -278,6 +281,14 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     run.keepHere(failed.journal)
     return
   }
+  // THE RUN'S OWN FOLDER on the target (the list of what was sent, the result): a sent file there
+  // would be written over, and the tree check does not compare it
+  const own = list.files.filter((f) => f === '.dvitest-run' || f.startsWith('.dvitest-run/'))
+  if (own.length > 0) {
+    const named = own.slice(0, 3).join(', ') + (own.length > 3 ? ` and ${own.length - 3} more` : '')
+    stayHere(`a sent file is in \`.dvitest-run/\`, the folder the run uses on the target: ${named}. Move it, or run here.`, `run folder: ${named}`)
+    return
+  }
   // THE FILES THE TARGET MUST RUN: the resolved specs, after --shard as vitest applies it before a run
   let ran: TestSpecification[] = all
   if (vitest.config.shard) {
@@ -298,6 +309,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     // THE SEND CHECK: the one list, staged and scanned; names and rules, never a value
     let set: SendSet
     try {
+      // a TEST SEAM: what a cell runs between the list and the staging (a link it changes there)
+      ;(globalThis as Record<symbol, (() => void) | undefined>)[AFTER_LIST]?.()
       const files = stageSend(list, stage.dir)
       // A LINK CHANGED SINCE THE SHAPE CHECK READ IT: the staged copy is what goes
       const moved = linksMoved(links, stage.dir, files)
@@ -351,6 +364,14 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       return
     }
     const history = { head, base: g.base, repo: set.store }
+    // THE LIST OF WHAT WAS SENT goes with it, for the target's tree check (script.ts)
+    let sentFile: string
+    try {
+      sentFile = writeSent(set.dir, set.sent)
+    } catch (e) {
+      say(`dvitest: this run stays here — the list of what is sent could not be written (${(e as Error).message.split('\n')[0]})`)
+      return
+    }
     // CTRL-C WAITS FOR THE TARGET: vitest's own handlers would exit at once and leave the run going
     // on the target, so while the run is away they are set aside, and put back after it, on every
     // path
@@ -369,7 +390,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
           cwd: process.cwd(),
           run: runId,
           history,
-          send: { dir: set.dir, files: set.files },
+          send: { dir: set.dir, files: [...set.files, sentFile] },
           gitDir: (t: Target) => defaultGitDir(t, g.key),
           localVersion: vitest.version,
           expected,
@@ -385,6 +406,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
               localTop: g.top,
               command,
               ci,
+              treeCheck: true,
             }),
         },
         {

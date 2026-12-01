@@ -44,7 +44,7 @@ import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { cleanupFixtures, freshQueueFixture, REPO, runFixture, tempDir } from './support/fixture.js'
 import { holder, killChildren, waitFor } from './support/queue.js'
-import { freshRemote, git, runRemote, startRemote } from './support/remote.js'
+import { copyHarness, freshRemote, git, runRemote, startRemote } from './support/remote.js'
 
 afterEach(killChildren)
 afterAll(cleanupFixtures)
@@ -463,6 +463,7 @@ describe('round 4: what is sent is what is scanned, and a filter attribute keeps
     ] as const) {
       const dir = join(tempDir(), 'clone')
       git(up, '-c', 'protocol.file.allow=always', 'clone', '-q', ...args, `file://${up}`, dir)
+      copyHarness(dir)
       writeFileSync(join(dir, 'tests', 'notes.txt'), `changed ${id()}\n`)
       const r = await runRemote(dir, { args: GREEN, env: KEEP })
       if (how === 'partial') {

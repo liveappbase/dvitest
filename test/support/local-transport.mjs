@@ -24,6 +24,9 @@
 //   throw        the transport throws before it calls the target
 // DVT_FAKE_CI=<value>: the target's own environment sets CI to it, as rtest's server sets CI=true.
 // DVT_FAKE_ENV=<JSON object>: more variables of the target's own environment (a CI provider's, ...).
+// DVT_FAKE_TREE_<NAME>=<JSON {drop?: [path], write?: {path: text}}>: after the copy, the run folder of
+// that target loses the files `drop` names and gets the files `write` names (a mirror that kept an
+// old copy, a file its transport left out, an ignored file from an earlier run).
 // DVT_FAKE_STALL_MS=<ms>: after `die-after` set its kill, this process's event loop is blocked for
 // that long, as on a busy host: the run on the target may end before the kill is due.
 import { spawn, execFileSync } from 'node:child_process'
@@ -121,6 +124,12 @@ export function localTransport() {
       mkdirSync(runDir)
       if (r.send !== undefined) copySent(r.send, runDir)
       else copyWhole(r.top, runDir)
+      const tree = JSON.parse(process.env[`DVT_FAKE_TREE_${r.target.name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`] ?? '{}')
+      for (const rel of tree.drop ?? []) rmSync(join(runDir, rel), { force: true })
+      for (const [rel, text] of Object.entries(tree.write ?? {})) {
+        mkdirSync(dirname(join(runDir, rel)), { recursive: true })
+        writeFileSync(join(runDir, rel), text)
+      }
       pushHistory(r)
       const cwd = join(runDir, relative(r.top, r.cwd))
       mkdirSync(cwd, { recursive: true })

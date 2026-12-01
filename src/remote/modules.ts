@@ -3,10 +3,11 @@
 // The send check proves what is SENT; it cannot see what a test reaches by a path that leaves the
 // tree (`import '../../shared/helper.mjs'`, a setupFiles entry above the root). On the target such
 // a path reaches whatever the target has at that place: an older copy, another project's file. So
-// the target's MAIN process, at the end of the run, lists every module vite transformed for it
-// (`listModules`: every vite server of the run, every environment's module graph; never the
-// workers, so a worker that crashed or was killed cannot hide a module), by REAL path on the
-// target, and the list comes home in the result tar (`modules`). It is judged HERE
+// the target's MAIN process, when vitest closes (after the global teardown, which can import too),
+// lists every module vite transformed for it (`listModules`: every vite server of the run, every
+// environment's module graph, and the config file's own imports, which vite bundles into the config
+// and no graph holds; never the workers, so a worker that crashed or was killed cannot hide a
+// module), by REAL path on the target, and the list comes home in the result tar (`modules`). It is judged HERE
 // (`moduleProblem`): a module whose real path is outside the target's top, has no `node_modules`
 // part, and is not inside vitest's or dvitest's own code folder makes the run RED. The line names
 // up to three paths RELATIVE to the top (no absolute path in the line or the journal) and says what
@@ -40,6 +41,8 @@ interface GraphLike {
 interface ServerLike {
   moduleGraph?: GraphLike
   environments?: Record<string, { moduleGraph?: GraphLike }>
+  /** The config file and every file it imports (vite bundles the config: no graph holds them). */
+  config?: { configFileDependencies?: readonly string[] }
 }
 interface VitestModules {
   vite?: ServerLike
@@ -54,6 +57,7 @@ export function listModules(vitest: VitestModules): ModuleList {
   for (const s of servers) {
     const graphs = [s.moduleGraph, ...Object.values(s.environments ?? {}).map((e) => e.moduleGraph)]
     for (const g of graphs) for (const m of g?.idToModuleMap?.values() ?? []) if (typeof m.file === 'string' && isAbsolute(m.file)) files.add(m.file)
+    for (const f of s.config?.configFileDependencies ?? []) if (typeof f === 'string' && isAbsolute(f)) files.add(f)
   }
   const own = [real(fileURLToPath(new URL('..', import.meta.url)))]
   try {

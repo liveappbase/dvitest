@@ -264,9 +264,21 @@ Anything else stays here, and one line names the first item that failed:
    may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
    config loads.
 
+THE TREE CHECK, before the install: the target compares its copy of the tree with the list of what
+was sent (the path, mode and blob id of every sent file, sent with them). A sent file that is
+missing (rtest leaves out what a `.rtestignore` names, and deletes it from its mirror), a sent file
+whose content differs (a mirror that kept an older copy), or a file that was not sent (an ignored or
+generated file a mirror kept from an earlier run) makes the target not ready: the run moves to the
+next target, and after the last one it runs here, and the line names up to three paths. Only
+`node_modules` (at any depth) is not compared, besides the history and the run's own folder
+(`.dvitest-run/`: a sent file there keeps the run here). The
+time of every sent file is made from its content, so rsync's quick check (same size, same time)
+never keeps an old copy of a changed file.
+
 THE MODULE NET, after the run: the target lists every module vite transformed for the run (from
-vitest's main process, so a worker that crashed cannot hide one), by its real path there, and sends
-the list back with the result. A module outside the target's tree that has no `node_modules` part
+vitest's main process, so a worker that crashed cannot hide one), and the config file's own imports
+(vite bundles them into the config), by its real path there, when vitest closes (after the global
+teardown, which can import too), and sends the list back with the result. A module outside the target's tree that has no `node_modules` part
 of its path and is not vitest's or dvitest's own code makes the run RED; the line names up to three
 of them, as paths from the top of the tree. Move the file into the repository, or run here with
 `DVITEST_LOCAL=1`. It does not see a module vite leaves to node (vitest externalizes dependencies in
@@ -403,7 +415,7 @@ keeps the run off an rtest target, and the line names the files; track that igno
 here.
 
 rtest keeps a mirror of what it was sent on its server after the run, so this check is the only
-wall.
+wall against what is sent; the tree check (above) is the wall against what the mirror keeps.
 
 ### The slot and the journal
 
