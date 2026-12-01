@@ -29,7 +29,7 @@
 // transport sends.
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 
@@ -92,16 +92,21 @@ export function objectFormat(top: string): 'sha1' | 'sha256' {
 const sanitize = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 40) || '_'
 
 /** The store of the checkout at `top`, under `cache`, made on first use (a bare repository of the
- *  same object format). One per checkout: named after the checkout's git folder. */
+ *  same object format). One per checkout: named after the checkout's git folder. PRIVATE, whatever
+ *  the umask: `--shared=0600` makes git give every folder it adds 0700 and every file no group or
+ *  other bit, and the store's own folder is closed again on every open (an older dvitest made it
+ *  with the umask). */
 export function openStore(cache: string, top: string): string {
   const common = resolve(top, userGit(top, ['rev-parse', '--git-common-dir']).trim())
   const dir = join(cache, 'history')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
+  chmodSync(dir, 0o700)
   const store = join(dir, `${sanitize(basename(top))}-${createHash('sha256').update(common).digest('hex').slice(0, 16)}.git`)
   if (!existsSync(join(store, 'objects'))) {
     const format = objectFormat(top)
-    execFileSync('git', ['init', '-q', '--bare', ...(format === 'sha1' ? [] : [`--object-format=${format}`]), store], { env: ownEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
+    execFileSync('git', ['init', '-q', '--bare', '--shared=0600', ...(format === 'sha1' ? [] : [`--object-format=${format}`]), store], { env: ownEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
   }
+  chmodSync(store, 0o700)
   return store
 }
 
@@ -207,7 +212,7 @@ export function keepObjects(objects: string, store: string): void {
   for (const fan of readdirSync(objects)) {
     if (!/^[0-9a-f]{2}$/.test(fan)) continue
     const into = join(store, 'objects', fan)
-    mkdirSync(into, { recursive: true })
+    mkdirSync(into, { recursive: true, mode: 0o700 })
     for (const rest of readdirSync(join(objects, fan))) {
       if (!existsSync(join(into, rest))) copyFileSync(join(objects, fan, rest), join(into, rest))
     }

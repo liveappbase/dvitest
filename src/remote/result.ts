@@ -83,7 +83,7 @@ export function readResult(tar: Buffer, into: string, localVersion: string, loca
   const targetTop = files.get('top')?.toString('utf8').trim()
   if (targetTop === undefined || !targetTop.startsWith('/')) return { ok: false, why: 'the target did not say where its tree was' }
   const blobDir = join(into, 'blob')
-  mkdirSync(blobDir, { recursive: true })
+  mkdirSync(blobDir, { recursive: true, mode: 0o700 })
   for (const [name, body] of blobs) {
     let text = body.toString('utf8')
     const version = blobVersion(text)

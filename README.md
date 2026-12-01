@@ -240,7 +240,8 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
   it. The push goes from a repository dvitest owns in its cache folder (the remote ref's history
   is packed into it from your repository by your own git, by sha, with no tags; the snapshot is
   made there, only after the send check passed: a refused run leaves nothing in it), never
-  from your repository: your hooks, tags, notes, `push.*`, `remote.*` and `url.*` settings and your
+  from your repository. The packing step (`git pack-objects`, run in your repository as your git)
+  reads your repository's config, as every git command there does; it runs no hook. Apart from that step: your hooks, tags, notes, `push.*`, `remote.*` and `url.*` settings and your
   global git config play no part in what is pushed, and nothing is written into your `.git`.
   On the target: HEAD is the snapshot, on the same branch name; the default branch is `origin/<name>` at the
   real remote sha, so `git diff origin/main...HEAD` names the same files as here. No commit that
@@ -358,6 +359,13 @@ says `redirectFailed: true` and one line says so.
   after the sync) once it is an hour old; rtest's own janitor does the same for rtest.
 - Here, the staged copy and the temp folders are removed on every path: a result, a red result,
   an error, Ctrl-C.
+- Every folder dvitest makes is private (mode 0700, whatever the umask), here and on the target:
+  here the staged copy, the history repository and the other files in its cache folder, and its
+  temp folders; on the target the runs folder (ssh), the run's `.git` and result folder, and the
+  history repository (made with `--shared=0600`, so the folders a push adds are private too). A
+  copied file keeps its own mode inside them. One made by an older dvitest is closed again, or
+  made again (the history repository on a target). The queue folder is not: it may be shared on
+  purpose (one budget for every run on the machine), and holds no copy of your files.
 - Ctrl-C closes the connection to the target, which then stops the run's processes there; this
   process waits for its transport to end (not for the target to report back) and exits with 130.
 

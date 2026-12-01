@@ -221,7 +221,8 @@ export function stageSend(list: SendList, dir: string): string[] {
     const to = join(dir, rel)
     try {
       const st = lstatSync(from)
-      mkdirSync(dirname(to), { recursive: true })
+      // a private folder, whatever the umask (the file keeps its own mode inside it)
+      mkdirSync(dirname(to), { recursive: true, mode: 0o700 })
       if (st.isSymbolicLink()) symlinkSync(readlinkSync(from), to)
       else if (st.isFile()) {
         copyFileSync(from, to, constants.COPYFILE_FICLONE)

@@ -41,7 +41,10 @@
 // with the user's global and system config shut out, no hook, explicit refspecs, no tags followed,
 // no signing and no push options: nothing the user's repository or config says decides what goes.
 // A repository of an OLDER LAYOUT (no `dvitest-layout` file, or an older one) is removed and made
-// again: an older dvitest pushed HEAD with its whole history.
+// again: an older dvitest pushed HEAD with its whole history (layout 1), or made it with the umask's
+// modes (layout 2). PRIVATE FOLDERS: the history repository and the ssh transport's runs folder
+// are 0700 whatever the umask, and the repository is made with `--shared=0600`, so every folder a
+// later push adds is 0700 too (a run folder gets the staged folder's 0700 through rsync).
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
@@ -153,7 +156,7 @@ const notReady = (r: TransportRun, why: string, code = 125): TransportResult => 
 
 /** The layout of the history repository on a target: one written by an older dvitest (no
  *  layout file, or an older one) may hold commits that were never scanned, and is rebuilt. */
-export const HISTORY_LAYOUT = '2'
+export const HISTORY_LAYOUT = '3'
 
 /** What a push from the store never does, whatever a config says: follow tags, sign, send push
  *  options, or push submodules. */
@@ -171,7 +174,9 @@ async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResu
       // an older layout: its objects may hold what no scan read; a bare repository only
       `if [ -f "$G/HEAD" ] && [ -d "$G/objects" ] && [ "$(cat "$G/dvitest-layout" 2>/dev/null)" != ${HISTORY_LAYOUT} ]; then rm -rf "$G" || exit 125; fi`,
       // the layout file first: a run that comes at the same time never sees a repository without it
-      `[ -d "$G/objects" ] || { mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && git init -q --bare "$G"; }`,
+      // PRIVATE, whatever the umask: the folders up to it 0700, and `--shared=0600` makes every
+      // folder a later push adds 0700 too
+      `[ -d "$G/objects" ] || ( umask 077 && mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && git init -q --bare --shared=0600 "$G" )`,
     ].join('; '),
   )
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
@@ -240,7 +245,8 @@ export function sshTransport(): Transport {
       // the runs folder, and THE JANITOR: a run folder whose run is gone goes (its pid is dead; or
       // it has no pid and its run id is over an hour old: the connection was lost after the sync)
       const prepare = [
-        `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac; mkdir -p "$R" || exit 125`,
+        // the runs folder is private, whatever the umask (one an older dvitest made is closed again)
+        `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac; ( umask 077 && mkdir -p "$R" ) && chmod 700 "$R" || exit 125`,
         'old=$(( $(date +%s) - 3600 ))',
         `for d in "$R"/*; do [ -d "$d" ] || continue; if [ -e "$d.pid" ]; then pid=$(cat "$d.pid" 2>/dev/null); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; else s=\${d##*/}; s=\${s%%-*}; case $s in ''|*[!0-9]*) continue ;; esac; [ "$((s / 1000))" -lt "$old" ] || continue; fi; rm -rf "$d" "$d.pid" "$d.sh"; done`,
         `for p in "$R"/*.pid; do [ -e "$p" ] || continue; [ -d "\${p%.pid}" ] && continue; pid=$(cat "$p" 2>/dev/null); if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$p" "\${p%.pid}.sh"; fi; done; `,

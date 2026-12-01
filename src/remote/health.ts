@@ -43,11 +43,11 @@ export function parkedUntil(dir: string, name: string, now: number): number | nu
 
 export function park(dir: string, name: string, until: number): void {
   try {
-    mkdirSync(dir, { recursive: true })
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
     const all = read(dir)
     all[name] = until
     const tmp = `${file(dir)}.${process.pid}`
-    writeFileSync(tmp, `${JSON.stringify(all)}\n`)
+    writeFileSync(tmp, `${JSON.stringify(all)}\n`, { mode: 0o600 })
     renameSync(tmp, file(dir))
   } catch {
     /* parks nothing */

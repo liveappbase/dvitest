@@ -64,7 +64,7 @@ export function targetScript(p: ScriptParts): string {
     `notready() { printf 'dvitest: target not ready: %s\\n' "$*" >&2; exit 125; }`,
     `T=$(cd ${q(p.up)} && pwd -P) || notready 'the tree is not there'`,
     'O="$T/.dvitest-run"',
-    'mkdir -p "$O/blob" || notready "cannot write in the run folder"',
+    '( umask 077 && mkdir -p "$O/blob" ) || notready "cannot write in the run folder"',
   ]
   // the environment first: a target's own values (a PATH, a queue folder) apply to every step
   for (const [n, v] of p.env) lines.push(`export ${n}=${q(v)}`)
@@ -90,7 +90,8 @@ export function targetScript(p: ScriptParts): string {
       `old=$(( $(date +%s) - 86400 ))`,
       `git --git-dir="$G" for-each-ref --format='%(refname)' refs/dvitest/ 2>/dev/null | while read -r ref; do s=\${ref#refs/dvitest/}; s=\${s%%-*}; case $s in *[!0-9]*|'') continue ;; esac; [ "$((s / 1000))" -lt "$old" ] && git --git-dir="$G" update-ref -d "$ref" >/dev/null 2>&1; done`,
       [
-        '(cd "$T" && git -c init.defaultBranch=dvitest init -q',
+        // `.git` is private, whatever the umask
+        '(umask 077 && cd "$T" && git -c init.defaultBranch=dvitest init -q',
         `printf '%s\\n' "$G/objects" > .git/objects/info/alternates`,
         ...(h.branch === null ? [] : [`git symbolic-ref HEAD ${q(`refs/heads/${h.branch}`)}`]),
         `git update-ref HEAD ${h.head}`,

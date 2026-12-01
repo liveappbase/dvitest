@@ -16,7 +16,7 @@
 //
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import { parseCLI, type TestSpecification } from 'vitest/node'
@@ -109,10 +109,16 @@ export function cliFilters(argv: readonly string[]): string[] | null {
 
 /** A folder for the staged list: one per checkout and per run at once, at the SAME path from run
  *  to run (so a transport that keeps a mirror per folder, as rtest does, keeps one mirror per
- *  slot, not one per run). Held with a kernel lock for the run, and emptied when it ends. */
+ *  slot, not one per run). Held with a kernel lock for the run, and emptied when it ends.
+ *  PRIVATE: every folder of it is 0700, whatever the umask, so a copy of a file from a private
+ *  checkout is not readable by other users while it is staged (one an older dvitest made is
+ *  closed here). */
 async function openStage(cache: string, top: string, key: string): Promise<{ dir: string; close: () => void }> {
-  const root = join(cache, 'stage', `${key}-${createHash('sha256').update(top).digest('hex').slice(0, 8)}`)
-  mkdirSync(root, { recursive: true })
+  const stage = join(cache, 'stage')
+  const root = join(stage, `${key}-${createHash('sha256').update(top).digest('hex').slice(0, 8)}`)
+  mkdirSync(root, { recursive: true, mode: 0o700 })
+  chmodSync(stage, 0o700)
+  chmodSync(root, 0o700)
   try {
     const { tryKernelLock } = await import('../queue/kernel-lock.js')
     for (let i = 0; i < 32; i++) {
@@ -123,7 +129,7 @@ async function openStage(cache: string, top: string, key: string): Promise<{ dir
       // a run killed with its lock held left its tree: the lock is free again, the tree goes
       rmSync(slot, { recursive: true, force: true })
       const dir = join(slot, basename(top))
-      mkdirSync(dir, { recursive: true })
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
       return {
         dir,
         close: () => {
@@ -137,7 +143,7 @@ async function openStage(cache: string, top: string, key: string): Promise<{ dir
   }
   const slot = mkdtempSync(join(root, 'run-'))
   const dir = join(slot, basename(top))
-  mkdirSync(dir)
+  mkdirSync(dir, { mode: 0o700 })
   return { dir, close: () => rmSync(slot, { recursive: true, force: true }) }
 }
 
