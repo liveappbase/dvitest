@@ -30,6 +30,7 @@ const ok: ShapeFacts = {
   packages: [],
   declared: [],
   code: [],
+  unlocked: [],
   ownAllowOnly: [],
   ssh: [['box', ['ssh', '-p', '2222', '-o', 'StrictHostKeyChecking=no']]],
   selection: null,

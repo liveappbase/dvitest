@@ -79,6 +79,14 @@ describe('round 14b, A: a sent file that can change what the install resolves (a
       )
     }
     if (o.yarnrc !== undefined) put(join(dir, '.yarnrc.yml'), o.yarnrc)
+    // the controls send the lockfile pnpm writes (round 16: a manifest that declares a dependency
+    // needs one); the pnpmfile cell sends none
+    if (o.inside) {
+      put(
+        join(dir, 'pnpm-lock.yaml'),
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      dep:\n        specifier: file:./vendor/dep\n        version: file:vendor/dep\n\npackages:\n\n  dep@file:vendor/dep:\n    resolution: {directory: vendor/dep, type: directory}\n\nsnapshots:\n\n  dep@file:vendor/dep:\n    dependencies:\n      helper: link:packages/helper\n",
+      )
+    }
     put(join(dir, 'tests', 'f.test.mjs'), flagTest('dep'))
     commit(dir, 'an install hook')
     return dir
@@ -158,7 +166,7 @@ describe('round 14b, B: each file (unit)', () => {
   })
 
   it('the shape: a run with install code stays here (item packages), its line naming each file and why; CONTROL: none, it goes', () => {
-    const base: shape.ShapeFacts = { history: null, nested: [], filters: [], top: '/w/top', specs: [], sent: [], links: new Map(), configs: [], packages: [], declared: [], code: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } }
+    const base: shape.ShapeFacts = { history: null, nested: [], filters: [], top: '/w/top', specs: [], sent: [], links: new Map(), configs: [], packages: [], declared: [], code: [], unlocked: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } }
     expect(shape.supportedShape(base)).toBeNull()
     const f = shape.supportedShape({ ...base, code: [{ file: '.pnpmfile.cjs', why: 'a pnpmfile' }, { file: '.yarnrc.yml', why: 'plugins' }] })
     expect(f?.item).toBe('packages')

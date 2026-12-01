@@ -23,10 +23,12 @@
 // - cell 5: a target without a required tool is not ready: the run runs here and says why;
 //   CONTROL: a tool it has lets the run go.
 // - cell 10, HEALTH: a target that does not answer is parked (the park file says until when), and
-//   the line says so within answerMs plus a stated margin of the run's start (its probe hangs past
-//   ssh's own bound: only dvitest's bound can end it); a run in that time does not wait for it;
-//   after it, it is asked again. CONTROL: a healthy target is not parked. Each step has a budget of
-//   its own (a target's start and a cold first run have no bound of dvitest's), and names itself.
+//   the line says so within answerMs plus 3 s of the moment the probe reached it (the target's ssh
+//   wrapper writes that time; the probe hangs past ssh's own bound: only dvitest's bound can end
+//   it); a run in that time does not wait for it; after it, it is asked again. CONTROL: a healthy
+//   target is not parked. Each step has a budget of its own (a target's start, the run's staging
+//   and scan before the probe, and a cold first run have no bound of dvitest's), and names itself;
+//   a target that starts after its step ran out is stopped all the same.
 // - cell 11, CTRL-C: SIGINT leaves no process of the run on the target within 5 s, and no run
 //   folder; CONTROL: the process was alive before.
 // - cell 12: the run on the target does not route again.
@@ -91,7 +93,7 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 import { freshE2E, INSTALL, runE2E, startE2E, writeE2EConfig, type E2ERun, type E2ESpec } from './support/e2e.js'
 import { git } from './support/remote.js'
@@ -1101,11 +1103,12 @@ it('waits', async () => {
 
     it('cell 10: a target that does not answer is parked within the bound, then asked again; CONTROL: a healthy one is not', async () => {
       // EACH STEP HAS A BUDGET OF ITS OWN, and a step that runs out names itself. The steps with no
-      // bound of dvitest's (a target's start; a cold first run there, with its install) get a
-      // budget; the bounded step (the probe of a target that does not answer) is TIMED from the
-      // run's start against answerMs plus MARGIN_MS (vitest's start, the config, the shape check).
+      // bound of dvitest's (a target's start; the run's staging, scan and snapshot before the
+      // probe; a cold first run there, with its install) get a budget; the bounded step (the probe
+      // of a target that does not answer) is TIMED from the moment the probe reached the target's
+      // ssh wrapper (it writes that time) against answerMs plus SLACK_MS.
       const ANSWER_MS = 2_000
-      const MARGIN_MS = 15_000
+      const SLACK_MS = 3_000
       const step = async <T>(name: string, ms: number, p: Promise<T>, late?: () => void): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
@@ -1122,7 +1125,11 @@ it('waits', async () => {
           clearTimeout(timer)
         }
       }
-      const sleepy = await step('start the second target', 180_000, startTarget(kind, 'sleepy'))
+      const starting = startTarget(kind, 'sleepy')
+      // the cell ends only once the second target is stopped, also one that starts after its step
+      // ran out: no container is left behind
+      onTestFinished(async () => (await starting.catch(() => null))?.stop(), 90_000)
+      const sleepy = await step('start the second target', 180_000, starting)
       try {
         // while the target is paused, its PROBE hangs as a step ssh itself does not bound would (a
         // name lookup, a ProxyCommand): ssh's own connect timeout would end it at answerMs too, so
@@ -1132,7 +1139,10 @@ it('waits', async () => {
         writeFileSync(state, 'answers')
         const wrapper = join(here, 'sleepyssh')
         const words = sleepy.target.ssh as string[]
-        writeFileSync(wrapper, `#!/bin/sh\nif [ "$(cat '${state}')" = paused ]; then case "$*" in *' true') exec sleep 60 ;; esac; fi\nexec ${words[0]} "$@"\n`)
+        // the first probe that reaches it while paused writes the time (ms) it came
+        const probed = join(here, 'probed')
+        const stampIt = `[ -f '${probed}' ] || '${process.execPath}' -e 'require("fs").writeFileSync(process.argv[1], String(Date.now()))' '${probed}'`
+        writeFileSync(wrapper, `#!/bin/sh\nif [ "$(cat '${state}')" = paused ]; then case "$*" in *' true') ${stampIt}; exec sleep 60 ;; esac; fi\nexec ${words[0]} "$@"\n`)
         chmodSync(wrapper, 0o755)
         const sleepyTarget = { ...sleepy.target, ssh: [wrapper, ...words.slice(1)] }
         const key = parkKey(sleepyTarget as unknown as Target)
@@ -1147,13 +1157,27 @@ it('waits', async () => {
         sleepy.pause!()
         writeFileSync(state, 'paused')
         const PARKED = /target "sleepy" did not answer \(no answer in 2 s\) — parked for 6 s/
+        const probedAt = (): number | null => {
+          const at = Number(existsSync(probed) ? read(probed) : '')
+          return at > 0 ? at : null
+        }
         const t0 = Date.now()
         const first = startE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' })
-        while (!PARKED.test(first.output()) && first.child.exitCode === null && Date.now() - t0 < ANSWER_MS + MARGIN_MS) await new Promise((r) => setTimeout(r, 100))
-        const took = Date.now() - t0
-        if (!PARKED.test(first.output())) first.child.kill('SIGKILL')
-        expect(first.output(), `cell 10: the step "the probe of a target that does not answer" printed no parked line within ${(ANSWER_MS + MARGIN_MS) / 1000} s of the run's start`).toMatch(PARKED)
-        expect(took, first.output()).toBeLessThan(ANSWER_MS + MARGIN_MS)
+        let parkedAt: number | null = null
+        for (;;) {
+          if (PARKED.test(first.output())) {
+            parkedAt = Date.now()
+            break
+          }
+          const at = probedAt()
+          if (first.child.exitCode !== null || (at === null ? Date.now() - t0 > 120_000 : Date.now() - at > ANSWER_MS + SLACK_MS)) break
+          await new Promise((r) => setTimeout(r, 100))
+        }
+        const at = probedAt()
+        if (parkedAt === null) first.child.kill('SIGKILL')
+        expect(at, `cell 10: the step "the run's staging, scan and snapshot, up to the probe" did not reach the target in 120 s: ${first.output()}`).not.toBeNull()
+        expect(first.output(), `cell 10: the step "the probe of a target that does not answer" printed no parked line within ${(ANSWER_MS + SLACK_MS) / 1000} s of the probe reaching the target`).toMatch(PARKED)
+        expect(parkedAt! - at!, first.output()).toBeLessThan(ANSWER_MS + SLACK_MS)
         const firstRun = await step('the first run, here once the target is parked', 60_000, first.done, () => first.child.kill('SIGKILL'))
         expect(firstRun.code, firstRun.output).toBe(0)
         expect(parked()[key]).toBeGreaterThan(Date.now())

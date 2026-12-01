@@ -131,6 +131,7 @@ describe('round 13, A: a config file is read as vite loaded it, links and all', 
       packages: [],
       declared: [],
       code: [],
+      unlocked: [],
       ownAllowOnly: [],
       ssh: [],
       selection: null,
@@ -195,6 +196,8 @@ describe('round 13, B: a dependency declared on a folder outside the tree', () =
     put(join(dir, 'node_modules', 'wpkg', 'package.json'), JSON.stringify({ name: 'wpkg', type: 'module', main: 'index.mjs' }))
     put(join(dir, 'node_modules', 'wpkg', 'index.mjs'), `export const FLAG = 'old'\n`)
     declare(dir, { wpkg: 'file:./packages/wpkg' })
+    // the lockfile pnpm writes for it (round 16: a manifest that declares a dependency needs one)
+    put(join(dir, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      wpkg:\n        specifier: file:./packages/wpkg\n        version: file:packages/wpkg\n\npackages:\n\n  wpkg@file:packages/wpkg:\n    resolution: {directory: packages/wpkg, type: directory}\n")
     put(join(dir, 'tests', 'f.test.mjs'), `import { it, expect } from 'vitest'\nimport { FLAG } from 'wpkg'\nit('flag is old', () => { expect(FLAG).toBe('old') })\n`)
     commit(dir, 'a file: package inside the tree')
     const away = await runRemote(dir, { args: ['f.test'] })
@@ -240,7 +243,7 @@ describe('round 13, B: a dependency declared on a folder outside the tree', () =
       const { top, sent } = tree({ 'package.json': pj({ dependencies: { x: 'portal:../x' } }) })
       const declared = declaredPackages(top, sent)
       expect(declared).toEqual([{ name: 'x', spec: 'portal:../x', file: 'package.json' }])
-      const f = supportedShape({ history: null, nested: [], filters: [], top, specs: [], sent, links: new Map(), configs: [], packages: [], declared, code: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } })
+      const f = supportedShape({ history: null, nested: [], filters: [], top, specs: [], sent, links: new Map(), configs: [], packages: [], declared, code: [], unlocked: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } })
       expect(f?.item).toBe('packages')
       expect(f?.line).toMatch(/: x \(portal:\.\.\/x, package\.json\)\. Move the package into the repository, or run here\.$/)
       expect(f?.journal).toBe('declared: x')

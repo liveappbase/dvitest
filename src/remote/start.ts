@@ -36,7 +36,7 @@ import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
-import { declaredPackages, installCode, linkedPackages, linksMoved, realPath, sentLinks, supportedShape } from './shape.js'
+import { declaredPackages, installCode, linkedPackages, linksMoved, realPath, sentLinks, supportedShape, unlockedManifests } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
@@ -303,6 +303,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     packages: linkedPackages(realPath(g.top), list.files, [ownPackage()]),
     declared: declaredPackages(realPath(g.top), list.files),
     code: installCode(realPath(g.top), list.files),
+    unlocked: unlockedManifests(realPath(g.top), list.files),
     ssh: choice.targets.map((t) => [t.name, t.ssh] as const),
     selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),
     folders: { content: [join(cache, 'stage'), join(cache, 'history'), join(cache, 'known'), tmpdir()].map(realPath), queue: cfg?.enabled === true ? realPath(cfg.dir) : null },

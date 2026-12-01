@@ -1,7 +1,8 @@
 // The e2e fixture: the basic fixture as a git repo that a REAL target can run. A target gets no
-// file from outside the tree, so the project installs its own packages there: vitest at the same
-// version as here, and dvitest from a tarball of this build (`npm pack`), kept in the tree. Here,
-// node_modules links to this repo's vitest and dvitest.
+// file from outside the tree, so the project installs its own packages there, from its own
+// package-lock.json with a frozen install (`npm ci`), as a project that sends a run must: vitest at
+// the same version as here, and dvitest from a tarball of this build (`npm pack`), kept in the
+// tree. Here, node_modules links to this repo's vitest and dvitest.
 import { execFileSync, spawn } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -23,7 +24,22 @@ export function packDvitest(): string {
   return packed
 }
 
-export const INSTALL = 'npm install --prefer-offline --no-audit --no-fund --loglevel=error'
+export const INSTALL = 'npm ci --prefer-offline --no-audit --no-fund --loglevel=error'
+
+let locked: string | null = null
+
+/** The package-lock.json npm writes for the fixture's manifest `pkg` and this build's tarball (made
+ *  once per test file): a manifest that declares a dependency is sent with its lockfile. */
+function packageLock(pkg: string): string {
+  if (locked !== null) return locked
+  const dir = tempDir()
+  mkdirSync(join(dir, 'vendor'))
+  cpSync(packDvitest(), join(dir, 'vendor', 'dvitest.tgz'))
+  writeFileSync(join(dir, 'package.json'), pkg)
+  execFileSync('npm', ['install', '--package-lock-only', '--ignore-scripts', '--prefer-offline', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: dir, stdio: ['ignore', 'ignore', 'inherit'] })
+  locked = readFileSync(join(dir, 'package-lock.json'), 'utf8')
+  return locked
+}
 
 export interface E2ESpec {
   /** JSON-able options for dvitest(), besides the targets. */
@@ -54,10 +70,9 @@ export function freshE2E(t: E2ETarget, spec: E2ESpec = {}): string {
   const dir = freshFixture()
   mkdirSync(join(dir, 'vendor'))
   cpSync(packDvitest(), join(dir, 'vendor', 'dvitest.tgz'))
-  writeFileSync(
-    join(dir, 'package.json'),
-    `${JSON.stringify({ name: 'dvitest-e2e', private: true, type: 'module', devDependencies: { vitest: VITEST_VERSION, dvitest: 'file:./vendor/dvitest.tgz' } }, null, 2)}\n`,
-  )
+  const pkg = `${JSON.stringify({ name: 'dvitest-e2e', private: true, type: 'module', devDependencies: { vitest: VITEST_VERSION, dvitest: 'file:./vendor/dvitest.tgz' } }, null, 2)}\n`
+  writeFileSync(join(dir, 'package.json'), pkg)
+  writeFileSync(join(dir, 'package-lock.json'), packageLock(pkg))
   writeE2EConfig(dir, t, spec)
   writeFileSync(join(dir, '.gitignore'), GITIGNORE)
   mkdirSync(join(dir, 'node_modules'))

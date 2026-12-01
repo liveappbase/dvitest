@@ -49,6 +49,11 @@
 //     at the top to see. And no sent file can change what the install resolves by CODE
 //     (`installCode`: a pnpmfile, a setting that loads one, a pnpm config-dependency plugin, yarn's
 //     `packageExtensions` or `plugins`): code cannot be read for the dependency it adds.
+//     THE LOCKFILE CLOSES THE CLASS (`unlockedManifests`): a sent manifest that declares a
+//     dependency keeps the run here unless a lockfile these readers read is sent for it. A manifest
+//     can name a folder by a grammar with no end (`workspace:../x`, a catalog, a path yarn 1 takes
+//     as a folder); the lockfile is the package manager's own output, each local package written in
+//     its standard form. The manifest readers stay, as the more specific line.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -423,7 +428,7 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
       if (keys[0] === 'overrides' || keys[0] === 'packageExtensions') spec(nameOf(keys[keys.length - 1]!), value, file, folderOf(file))
     }
   }
-  const locks = mine.filter((f) => ['pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].includes(posix.basename(f))).sort()
+  const locks = mine.filter((f) => (READ_LOCKS as readonly string[]).includes(posix.basename(f))).sort()
   for (const file of locks) {
     const text = read(file)
     if (text === null) continue
@@ -452,7 +457,12 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
           const m = /^"?((?:@[^/@]+\/)?[^@"]+)@(.+?)"?$/.exec(entry.trim())
           if (m === null) continue
           const s = m[2]!.replace(/::.*$/, '')
-          if (!inside.has(s)) spec(m[1]!, s, file, here)
+          if (inside.has(s)) continue
+          // yarn 1 reads a spec with no protocol that is no range as a folder when one with a
+          // package.json is there (`x/../../helper`), and keeps it as written: read as a path
+          if (!s.includes(':') && localPath(s) === null) {
+            if (outsideOf(top, here, s)) add(m[1]!, s, file)
+          } else spec(m[1]!, s, file, here)
         }
       }
     } else {
@@ -489,6 +499,70 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
       }
       tree((lock as { dependencies?: unknown }).dependencies)
     }
+  }
+  return out
+}
+
+/** The lockfiles (j) reads (`declaredPackages`). */
+export const READ_LOCKS = ['pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'] as const
+/** Lockfiles of package managers (j) does not read: named on the line, never counted. */
+const UNREAD_LOCKS = ['bun.lock', 'bun.lockb', 'deno.lock', 'vlt-lock.json']
+/** The manifests a package manager reads: npm, yarn and pnpm's package.json, pnpm's package.yaml
+ *  and package.json5. */
+const MANIFESTS = ['package.json', 'package.yaml', 'package.json5']
+
+/** A sent manifest that declares a dependency with no lockfile (j) reads sent for it: the manifest,
+ *  and the lockfiles beside or above it that are not read. */
+export interface Unlocked {
+  manifest: string
+  unread: string[]
+}
+
+/** Does the manifest text `text` (named `base`) declare a dependency: a dependency field
+ *  (`FIELDS`) that is not empty? package.json is read as JSON (one that does not parse declares,
+ *  so it fails closed); package.yaml and package.json5 are not parsed: one that names a dependency
+ *  field as a key declares, unless the field is written empty (`{}`). */
+function declares(base: string, text: string): boolean {
+  if (base === 'package.json' || base === 'package.json5') {
+    try {
+      const o = JSON.parse(text) as unknown
+      if (o === null || typeof o !== 'object') return false
+      return FIELDS.some((f) => {
+        const v = (o as Record<string, unknown>)[f]
+        return v !== undefined && v !== null && !(typeof v === 'object' && Object.keys(v).length === 0)
+      })
+    } catch {
+      if (base === 'package.json') return true
+    }
+  }
+  return FIELDS.some((f) => new RegExp(`(?:^|[\\s{,'"])${f}['"]?[\\t ]*:(?![\\t ]*\\{[\\t ]*\\}[\\t ]*,?[\\t ]*(?:#.*)?$)`, 'm').test(text))
+}
+
+/** (j), THE LOCKFILE: every sent manifest (`MANIFESTS`, none under node_modules) that declares a
+ *  dependency (`declares`) with no lockfile this module reads (`READ_LOCKS`) sent in its folder or a
+ *  folder above it inside the tree. With the lockfile sent, the package manager has written each
+ *  local package in its own form, and the lockfile readers name one outside; with none, the install
+ *  resolves the manifests anew, by a grammar that has no end (`workspace:../x`, a catalog, a path
+ *  yarn reads as a folder), so the run stays here. Sorted by path. */
+export function unlockedManifests(top: string, sent: readonly string[]): Unlocked[] {
+  const mine = sent.filter((f) => !f.split('/').includes('node_modules'))
+  const have = new Set(mine)
+  const out: Unlocked[] = []
+  for (const file of mine.filter((f) => MANIFESTS.includes(posix.basename(f))).sort()) {
+    let text: string
+    try {
+      text = readFileSync(join(top, file), 'utf8')
+    } catch {
+      continue
+    }
+    if (!declares(posix.basename(file), text)) continue
+    const above: string[] = []
+    for (let d = posix.dirname(file); ; d = posix.dirname(d)) {
+      above.push(d === '.' ? '' : `${d}/`)
+      if (d === '.') break
+    }
+    if (above.some((d) => READ_LOCKS.some((l) => have.has(`${d}${l}`)))) continue
+    out.push({ manifest: file, unread: above.flatMap((d) => UNREAD_LOCKS.filter((l) => have.has(`${d}${l}`)).map((l) => `${d}${l}`)) })
   }
   return out
 }
@@ -576,6 +650,8 @@ export interface ShapeFacts {
   declared: readonly Declared[]
   /** (j): the sent files that can change what the install resolves by code (`installCode`). */
   code: readonly InstallCode[]
+  /** (j): the sent manifests that declare a dependency with no lockfile read (`unlockedManifests`). */
+  unlocked: readonly Unlocked[]
   /** Each target the run may go to: its name and its ssh words (the program first). */
   ssh: readonly (readonly [string, readonly string[] | undefined])[]
   /** A file selection made from this checkout (`--changed`, `--last-failed`, `vitest related`), or null. */
@@ -691,6 +767,13 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
       item: 'packages',
       line: `a sent file can change what the install resolves (a pnpmfile, a setting that loads one, a pnpm config-dependency plugin, or yarn's packageExtensions or plugins), and code cannot be read for what it adds, such as a dependency on a folder outside the tree: ${few(f.code.map((c) => `${c.file} (${c.why})`))}. Remove it, or run here.`,
       journal: `install code: ${few([...new Set(f.code.map((c) => c.file))])}`,
+    }
+  }
+  if (f.unlocked.length > 0) {
+    return {
+      item: 'packages',
+      line: `a manifest declares a dependency, and no lockfile this module reads was sent for it (pnpm-lock.yaml, package-lock.json, npm-shrinkwrap.json or yarn.lock, in its folder or a folder above it in the tree), so the target's install would resolve it anew, and a dependency on a folder outside the tree can hide there: ${few(f.unlocked.map((u) => `${u.manifest} (no lockfile sent${u.unread.length > 0 ? `; ${u.unread.join(', ')} is not read` : ''})`))}. Send its lockfile, or run here.`,
+      journal: `no lockfile: ${few(f.unlocked.map((u) => u.manifest))}`,
     }
   }
   for (const [name, words] of f.ssh) {

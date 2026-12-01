@@ -18,7 +18,7 @@
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import * as shape from '../src/remote/shape.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { freshRemote, git, outsideRoot, runRemote } from './support/remote.js'
@@ -88,6 +88,8 @@ describe('round 14, A: a local spec is read with the package managers\' own gram
       put(join(dir, 'node_modules', 'wpkg', f), b)
     }
     setDeps(dir, { dependencies: { wpkg: './packages/wpkg' } })
+    // the lockfile pnpm writes for it (round 16: a manifest that declares a dependency needs one)
+    put(join(dir, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      wpkg:\n        specifier: ./packages/wpkg\n        version: file:packages/wpkg\n\npackages:\n\n  wpkg@file:packages/wpkg:\n    resolution: {directory: packages/wpkg, type: directory}\n")
     put(join(dir, 'tests', 'f.test.mjs'), flagTest('wpkg'))
     commit(dir, 'a bare spec inside the tree')
     const away = await runRemote(dir, { args: ['f.test'] })
@@ -136,16 +138,18 @@ describe('round 14, A: a local spec is read with the package managers\' own gram
       expect(named({ 'npm-shrinkwrap.json': JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'top', dependencies: { r: '../r' } } } }) })).toEqual(['r (../r, npm-shrinkwrap.json)'])
     })
 
-    it('`~` is the home folder: `~/x` is named only when that folder is outside the tree (a tree under the home folder, the spec into it: not named)', () => {
+    it('`~` is the home folder: `~/x` is named only when that folder is outside the tree (the home folder pointed above the tree: a spec into it is not named; CONTROL: one beside it is)', () => {
       const { top, sent } = tree({ 'package.json': '{}' })
-      const home = homedir()
-      if (!top.startsWith(`${home}/`)) {
-        // the temp folder is not under the home folder here: `~/<rel>` cannot reach the tree
+      vi.stubEnv('HOME', dirname(top))
+      try {
+        expect(homedir()).toBe(dirname(top))
+        writeFileSync(join(top, 'package.json'), pj({ dependencies: { x: `~/${relative(homedir(), join(top, 'x'))}` } }))
         expect(shape.declaredPackages(top, sent)).toEqual([])
-        return
+        writeFileSync(join(top, 'package.json'), pj({ dependencies: { x: '~/beside/x' } }))
+        expect(shape.declaredPackages(top, sent).map((d) => d.spec)).toEqual(['~/beside/x'])
+      } finally {
+        vi.unstubAllEnvs()
       }
-      writeFileSync(join(top, 'package.json'), pj({ dependencies: { x: `~/${relative(home, join(top, 'x'))}` } }))
-      expect(shape.declaredPackages(top, sent)).toEqual([])
     })
 
     it('CONTROLS: a bare `./packages/x` and `.` inside the tree, `file:./x` inside, a registry range, `npm:`, `github:o/r`, `workspace:*`, a tag, a url: none named', () => {

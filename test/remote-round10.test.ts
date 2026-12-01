@@ -81,6 +81,7 @@ const facts = (top: string, sent: string[], specs: string[] = []): ShapeFacts =>
     packages: [],
     declared: [],
     code: [],
+    unlocked: [],
     ownAllowOnly: [],
     ssh: [],
     selection: null,

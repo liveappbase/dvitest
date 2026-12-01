@@ -259,16 +259,21 @@ Anything else stays here, and one line names the first item that failed:
    the module net below can see, so this is checked here, before anything is sent.)
 6. No package comes from a folder outside the tree. (a) No package in a `node_modules` folder of
    the tree (at the top, or next to a sent file; `node_modules/@scope/<name>` too) is a link to a
-   folder outside the tree that is in no `node_modules` folder. (b) No sent `package.json` declares
-   a dependency on a folder outside the tree (in `dependencies`, `devDependencies`,
-   `optionalDependencies`, `peerDependencies`, `overrides`, `resolutions`, `pnpm.overrides` or
-   `pnpm.packageExtensions`), no sent `pnpm-workspace.yaml` does (in `overrides` or
-   `packageExtensions`), and no sent lockfile (`pnpm-lock.yaml`, `package-lock.json`,
-   `npm-shrinkwrap.json`, `yarn.lock`) resolves or links a package to such a folder, at any depth:
-   an install that copies the folder, or links it deep in pnpm's store, leaves no link at the top
-   to see. A spec is a folder here as the package managers read it: `file:`, `link:`, `portal:`,
-   `exec:` and `git+file:`, and a bare path that starts with `./`, `../`, `/` or `~/` (the home
-   folder), or a drive letter. (c) No sent file can change what the install resolves by code,
+   folder outside the tree that is in no `node_modules` folder. (b) A project with dependencies
+   sends its lockfile: a sent `package.json`, `package.yaml` or `package.json5` that declares a
+   dependency keeps the run here unless a `pnpm-lock.yaml`, `package-lock.json`,
+   `npm-shrinkwrap.json` or `yarn.lock` is sent in its folder or a folder above it (another
+   lockfile, such as `bun.lock`, is not read). A manifest can name a folder in more ways than a
+   check can list, and the lockfile is where the package manager has already written each such
+   package in its own form, which this check reads. (c) No sent lockfile resolves or links a
+   package to a folder outside the tree, at any depth, and no sent `package.json` (its dependency
+   fields, `overrides`, `resolutions`, `pnpm.overrides`, `pnpm.packageExtensions`) or
+   `pnpm-workspace.yaml` (`overrides`, `packageExtensions`) declares one: an install that copies
+   the folder, or links it deep in pnpm's store, leaves no link at the top to see. Make your
+   `install` command a frozen install (`npm ci`, `pnpm install --frozen-lockfile`,
+   `yarn install --frozen-lockfile` or `--immutable`): a lockfile that no longer matches its
+   manifests then fails the install on the target, instead of being resolved anew there. (d) No
+   sent file can change what the install resolves by code,
    which cannot be read for what it adds: a pnpmfile (`.pnpmfile.cjs`, `.pnpmfile.mjs`), a
    `pnpmfile` or `global-pnpmfile` setting in a `.npmrc` (`pnpmfile` or `globalPnpmfile` in a
    `pnpm-workspace.yaml`), a pnpm config-dependency plugin, or `packageExtensions` or `plugins` in
