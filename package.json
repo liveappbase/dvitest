@@ -1,6 +1,6 @@
 {
   "name": "dvitest",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A drop-in pool for vitest 5.",
   "license": "MIT",
   "type": "module",
@@ -44,7 +44,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "oxlint src bin test",
     "pretest": "npm run build",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",
