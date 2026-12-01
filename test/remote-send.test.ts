@@ -23,7 +23,9 @@
 // - An allowed variable whose VALUE looks like a credential keeps the run here; the line and the
 //   local row name the variable and the rule, never the value. CONTROL: a plain value goes.
 // - No temp folder and no staged tree is left on any path: a whole result, a red result, a throw,
-//   Ctrl-C, and a lost connection. CONTROL: while a run is away, both exist.
+//   Ctrl-C, and a lost connection (also when this process's event loop runs late, so the run on
+//   the target ended before the fake transport's kill was due). CONTROL: while a run is away, both
+//   exist.
 // - A plugin after dvitest() that sets the include changes what a run with targets, on an auto
 //   route that stays here, runs exactly as it does with no targets (narrowed and widened).
 // - REVIEW ROUND 4: a redacting clean filter whose clean form of the working copy IS the base blob
@@ -609,19 +611,27 @@ describe('no temp folder and no staged tree is left, on any path (P2-3, review c
     mkdirSync(join(dir, 'tmp'))
     return dir
   }
-  const env = (dir: string, part?: string) => ({ TMPDIR: join(dir, 'tmp'), ...(part === undefined ? {} : { DVT_FAKE_T1: part }) })
+  const env = (dir: string, part?: string, stall?: number) => ({
+    TMPDIR: join(dir, 'tmp'),
+    ...(part === undefined ? {} : { DVT_FAKE_T1: part }),
+    ...(stall === undefined ? {} : { DVT_FAKE_STALL_MS: String(stall) }),
+  })
 
-  for (const [what, part, code] of [
-    ['a whole result', undefined, 0],
-    ['a red result', 'garble', 1],
-    ['a throw', 'throw', 1],
-    ['a lost connection after the start', 'die-after', 1],
+  for (const [what, part, code, stall] of [
+    ['a whole result', undefined, 0, undefined],
+    ['a red result', 'garble', 1, undefined],
+    ['a throw (before the start: the run stays here)', 'throw', 0, undefined],
+    ['a lost connection after the start', 'die-after', 1, undefined],
+    // the event loop here runs late (a busy host): the run on the target ends before the fake's kill
+    ['a lost connection after the start, the event loop here running late', 'die-after', 1, 3_000],
   ] as const) {
     it(what, async () => {
       const dir = setup()
-      const r = await runRemote(dir, { args: GREEN, env: env(dir, part) })
+      const r = await runRemote(dir, { args: GREEN, env: env(dir, part, stall) })
       expect(r.calls).toEqual(['probe t1', 'run t1'])
+      expect(r.timedOut, r.output).toBe(false)
       expect(r.code === 0 ? 0 : 1, r.output).toBe(code)
+      if (code === 1) expect(r.output).toMatch(/dvitest: target "t1": .*the run is RED/)
       expect(left(dir)).toEqual({ tmp: [], staged: [] })
     })
   }

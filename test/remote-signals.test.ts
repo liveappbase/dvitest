@@ -1,13 +1,14 @@
 // Pins that a remote run gives vitest's SIGINT and SIGTERM handlers BACK on every path. While a run
 // is away, the plugin sets them aside (vitest's own would exit at once and leave the run going on
 // the target) and listens itself; whatever happens next, the process must end up with exactly the
-// handlers it had: a whole result, a red result, a transport that throws, and Ctrl-C (one cell
-// each). The start is called in this process with a fake vitest and a fake transport object; the
+// handlers it had: a whole result, a red result, a transport that throws before the run started
+// (the run then stays here) and after it (RED, with the target named and one journal row), and
+// Ctrl-C (one cell each). The start is called in this process with a fake vitest and a fake transport object; the
 // handlers present before it are sentinels this file adds.
 //
 // This relies on vitest's own handlers being plain process listeners, which the plugin can set
 // aside and put back: the latest-vitest-5 leg runs this file (ci.yml).
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueueRun } from '../src/plugin.js'
@@ -22,7 +23,7 @@ afterAll(cleanupFixtures)
 const VERSION = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'node_modules', 'vitest', 'package.json'), 'utf8')).version as string
 const goodBlob = () => JSON.stringify([['1', '2', '3', null, 1, '4'], VERSION, [], [], {}])
 
-type Part = 'whole' | 'red' | 'throw' | 'ctrl-c'
+type Part = 'whole' | 'red' | 'throw' | 'throw-after' | 'ctrl-c'
 
 function transport(part: Part): Transport {
   return {
@@ -31,6 +32,7 @@ function transport(part: Part): Transport {
     async run(r: TransportRun) {
       if (part === 'throw') throw new Error('the transport throws')
       r.onStderr(Buffer.from(`dvitest: started ${r.run}\n`))
+      if (part === 'throw-after') throw new Error('the transport throws after the start')
       if (part === 'ctrl-c') {
         // the run waits until it is stopped; the test sends SIGINT to this process
         setTimeout(() => process.emit('SIGINT'), 50)
@@ -73,12 +75,13 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function start(part: Part): Promise<{ before: { SIGINT: Function[]; SIGTERM: Function[] }; after: { SIGINT: Function[]; SIGTERM: Function[] }; exit: unknown[]; error: unknown }> {
+async function start(part: Part): Promise<{ before: { SIGINT: Function[]; SIGTERM: Function[] }; after: { SIGINT: Function[]; SIGTERM: Function[] }; exit: unknown[]; error: unknown; rows: any[] }> {
   const dir = freshRemote()
+  const queue = join(tempDir(), 'queue')
   process.chdir(dir)
   process.argv = [process.execPath, join(dir, 'node_modules', 'vitest', 'vitest.mjs'), 'run']
   for (const k of ['DVITEST_ROLE', 'DVITEST_CHILD', 'DVITEST_QUEUE_HELD', 'DVITEST_LOCAL']) delete process.env[k]
-  Object.assign(process.env, { DVITEST_TARGET: 'box', DVITEST_CACHE_DIR: join(tempDir(), 'cache'), DVITEST_QUEUE_DIR: join(tempDir(), 'queue') })
+  Object.assign(process.env, { DVITEST_TARGET: 'box', DVITEST_CACHE_DIR: join(tempDir(), 'cache'), DVITEST_QUEUE_DIR: queue })
   const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
   const vitest = fakeVitest(dir)
   const opts = { targets: [{ name: 'box', transport: transport(part) }] }
@@ -91,7 +94,9 @@ async function start(part: Part): Promise<{ before: { SIGINT: Function[]; SIGTER
     error = e
   }
   const after = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
-  return { before, after, exit: exit.mock.calls.map((c) => c[0]), error }
+  const journal = join(queue, 'admits.jsonl')
+  const rows = existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
+  return { before, after, exit: exit.mock.calls.map((c) => c[0]), error, rows }
 }
 
 describe("A-4: vitest's signal handlers are given back on every path", () => {
@@ -108,9 +113,16 @@ describe("A-4: vitest's signal handlers are given back on every path", () => {
     expect(r.after).toEqual(r.before)
   })
 
-  it('a transport that throws', async () => {
+  it('a transport that throws before the run started: the run stays here', async () => {
     const r = await start('throw')
-    expect(r.error).not.toBeNull()
+    expect(r.error).toBeNull()
+    expect(r.after).toEqual(r.before)
+  })
+
+  it('a transport that throws after the run started: RED, the target named, one journal row', async () => {
+    const r = await start('throw-after')
+    expect(String(r.error)).toMatch(/target "box": .*the transport throws after the start.* the run is RED/)
+    expect(r.rows.filter((x) => x.remote === 'box')).toEqual([expect.objectContaining({ remoteFailed: expect.stringMatching(/throws after the start/) })])
     expect(r.after).toEqual(r.before)
   })
 

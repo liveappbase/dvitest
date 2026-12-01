@@ -22,6 +22,8 @@
 //   rc1-green    the target says exit code 1 with a report that has no failure
 //   drop-file    one of the report's test files is dropped (a report that lost a file)
 //   throw        the transport throws before it calls the target
+// DVT_FAKE_STALL_MS=<ms>: after `die-after` set its kill, this process's event loop is blocked for
+// that long, as on a busy host: the run on the target may end before the kill is due.
 import { spawn, execFileSync } from 'node:child_process'
 import { appendFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
@@ -134,6 +136,8 @@ export function localTransport() {
         if (p === 'die-after' && !died && c.toString().includes(`dvitest: started ${r.run}`)) {
           died = true
           setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 200)
+          const stall = Number(process.env.DVT_FAKE_STALL_MS ?? 0)
+          if (stall > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stall)
         }
       })
       const stop = () => {

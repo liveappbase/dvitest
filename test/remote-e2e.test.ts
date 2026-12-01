@@ -67,7 +67,12 @@ import { freshE2E, runE2E, startE2E, writeE2EConfig, type E2ERun, type E2ESpec }
 import { git } from './support/remote.js'
 import { startTarget, targetImage, wanted, type E2ETarget, type Kind } from './support/targets.js'
 
-afterAll(cleanupFixtures)
+// the folder modes are measured under the umask most machines have
+const savedUmask = process.umask(0o022)
+afterAll(() => {
+  process.umask(savedUmask)
+  cleanupFixtures()
+})
 
 const kinds = wanted()
 const GREEN = ['tests/b.test.mjs', 'tests/c.test.mjs']
@@ -776,6 +781,103 @@ it('sees the diff as it is here', () => {
         }
       })
     }
+
+    /** Every folder under the paths (themselves included) a group or other user can enter, read or
+     *  write, walked by node where the paths are; `node_modules` (the project's install) is not
+     *  walked, a link is not followed. `seen` is every folder it walked. */
+    const WALK = `const fs=require('fs'),p=require('path');const open=[],seen=[];const w=(d)=>{let s;try{s=fs.lstatSync(d)}catch{return}if(!s.isDirectory())return;seen.push(d);if(s.mode&0o077)open.push(d+' '+(s.mode&0o777).toString(8));for(const n of fs.readdirSync(d))if(n!=='node_modules')w(p.join(d,n))};for(const a of process.argv.slice(1))w(a);console.log(JSON.stringify({open,seen}))`
+    const walkThere = (paths: string[]): { open: string[]; seen: string[] } => JSON.parse(t.sh(`node -e ${JSON.stringify(WALK).replace(/\$/g, '\\$')} ${paths.join(' ')}`))
+    const walkHere = (paths: string[]): { open: string[]; seen: string[] } => JSON.parse(execFileSync(process.execPath, ['-e', WALK, ...paths], { encoding: 'utf8' }))
+
+    it('round 5, 1: under umask 022, every folder dvitest made here and on the target is private while the run is away; CONTROL: the files arrive', async () => {
+      const id = rid()
+      const pids = `${t.scratch}/pids-modes-${id}`
+      const go = `${t.scratch}/go-modes-${id}`
+      const dir = fresh()
+      mkdirSync(join(dir, 'tmp'))
+      mkdirSync(join(dir, 'tests', 'deep', 'er'), { recursive: true })
+      writeFileSync(join(dir, 'tests', 'deep', 'er', 'data.txt'), 'arrives\n')
+      writeFileSync(
+        join(dir, 'tests', 'modes.test.mjs'),
+        `import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { expect, it } from 'vitest'
+it('waits until it is let go, and its data arrived', async () => {
+  appendFileSync(${JSON.stringify(pids)}, process.pid + '\\n' + process.cwd() + '\\n')
+  for (let i = 0; i < 1200 && !existsSync(${JSON.stringify(go)}); i++) await new Promise((r) => setTimeout(r, 100))
+  expect(readFileSync('tests/deep/er/data.txt', 'utf8')).toBe('arrives\\n')
+}, 150_000)
+`,
+      )
+      const s = startE2E(dir, ['tests/modes.test.mjs'], { TMPDIR: join(dir, 'tmp') })
+      try {
+        await waitPid(pids, s.output)
+        const cwd = t.sh(`sed -n 2p ${pids}`).trim()
+        const top = t.sh(`cd ${JSON.stringify(cwd)} && pwd -P`).trim()
+        // here: the cache folder (stage, store, known strings) and the temp folders
+        const here = walkHere([join(dir, 'cache'), ...readdirSync(join(dir, 'tmp')).filter((n) => n.startsWith('dvitest-')).map((n) => join(dir, 'tmp', n))])
+        // there: what dvitest made (the runs folder or the run's copy, and the history repositories);
+        // rtest's mirrors of the staged folder too
+        const target = t.target as { dir?: string; gitDir?: string }
+        const paths =
+          kind === 'rtest'
+            ? ['/work/caches/dvitest', top, ...t.sh(`ls -d /work/sources/*/ 2>/dev/null || true`).trim().split('\n').filter(Boolean)]
+            : kind === 'ssh-container'
+              ? ['/home/runner/.dvitest']
+              : [String(target.dir), dirname(String(target.gitDir))]
+        const there = walkThere(paths)
+        t.sh(`touch ${go}`)
+        const r = await s.done
+        expect(r.code, r.output).toBe(0)
+        wentAway(r)
+        // the walks saw what a run makes: the staged tree and the store here; the run's tree, its
+        // .git and the history repository there
+        expect(here.seen.some((p) => /[\\/]stage[\\/].*[\\/]tests[\\/]deep[\\/]er$/.test(p)), here.seen.join('\n')).toBe(true)
+        expect(here.seen.some((p) => /[\\/]history[\\/][^\\/]+\.git[\\/]objects$/.test(p)), here.seen.join('\n')).toBe(true)
+        expect(there.seen.some((p) => p === `${top}/tests/deep/er`), there.seen.join('\n')).toBe(true)
+        expect(there.seen.some((p) => p === `${top}/.git`), there.seen.join('\n')).toBe(true)
+        expect(there.seen.some((p) => p.endsWith('.git/objects/pack') && !p.startsWith(top)), there.seen.join('\n')).toBe(true)
+        expect(here.open).toEqual([])
+        expect(there.open).toEqual([])
+      } finally {
+        t.sh(`touch ${go}`)
+        await s.done
+      }
+    })
+
+    it("round 5, 7: the user's own ssh words share a connection with no keepalive (ControlPath, ServerAliveInterval=0): a target that freezes after the start still ends RED within the bound, and is parked", async () => {
+      const d = mkdtempSync('/tmp/dvt-uw-')
+      const words = (t.target as { ssh: string[] }).ssh
+      const user = [...words, '-o', 'ControlMaster=auto', '-o', `ControlPath=${d}/%C`, '-o', 'ControlPersist=120', '-o', 'ServerAliveInterval=0']
+      const host = String((t.target as { host: string }).host)
+      // the master, made first, with no keepalive
+      execFileSync(user[0]!, [...user.slice(1), '-o', 'BatchMode=yes', '-M', '-N', '-f', host], { stdio: 'ignore' })
+      const pids = `${t.scratch}/pids-uw-${rid()}`
+      const dir = fresh({ opts: { health: { answerMs: 6_000 } }, target: { ssh: user } })
+      writeFileSync(join(dir, 'tests', 'quiet.test.mjs'), QUIET(pids, 30_000))
+      const s = startE2E(dir, ['tests/quiet.test.mjs'], {}, 90_000)
+      let pid = ''
+      try {
+        await waitPid(pids, s.output)
+        pid = t.sh(`head -1 ${pids}`).trim()
+        t.pause!()
+        const t0 = Date.now()
+        const r = await s.done
+        const took = Date.now() - t0
+        expect(r.output).toMatch(/dvitest: target "box": .*the run is RED/)
+        expect(r.output).toMatch(/parked for/)
+        expect(took, r.output).toBeLessThan(20_000)
+      } finally {
+        t.unpause!()
+        try {
+          execFileSync(user[0]!, [...user.slice(1), '-O', 'exit', host], { stdio: 'ignore' })
+        } catch {
+          /* gone */
+        }
+        rmSync(d, { recursive: true, force: true })
+        const end = Date.now() + 90_000
+        while (pid !== '' && alive(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 500))
+      }
+    })
 
     const SLOW = (pids: string) => `import { appendFileSync } from 'node:fs'
 import { it } from 'vitest'
