@@ -2,7 +2,7 @@
 // and 8): one admit row and one hold row per real admission, each naming the slot kind and the
 // spec count; a killed run writes no hold row; a journal that cannot be written never fails a
 // run; and a queue that cannot be used lets the run go on and says so once.
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { cleanupFixtures, freshQueueFixture, runFixture, startFixture } from './support/fixture.js'
@@ -13,6 +13,14 @@ afterAll(cleanupFixtures)
 
 const queued = () => freshQueueFixture({ opts: { queue: { budget: 1, pollMs: 50 } } })
 const count = (text: string, needle: string) => text.split(needle).length - 1
+/** The complete rows in a journal file so far (a row ends with its newline); 0 when it is absent. */
+const rows = (file: string): number => {
+  try {
+    return count(readFileSync(file, 'utf8'), '\n')
+  } catch {
+    return 0
+  }
+}
 
 describe('cell 6: journals', () => {
   it('one admit row and one hold row per admission, with the slot kind and the spec count', async () => {
@@ -31,7 +39,9 @@ describe('cell 6: journals', () => {
     const dir = queued()
     const q = join(dir, 'queue')
     const run = startFixture(dir, { args: ['two/'], env: { DVT_SLEEP: '20000' } })
-    await waitFor(() => probe(slotFile(q, 'slot-0')) === 'held', 20_000, 'the run to hold slot-0')
+    // The run takes the slot's lock FIRST and writes its admit row AFTER, so a held slot does not
+    // mean the row is there yet: a busy host can be killed in between. Kill only once both are.
+    await waitFor(() => probe(slotFile(q, 'slot-0')) === 'held' && rows(join(q, 'admits.jsonl')) === 1, 20_000, 'the run to hold slot-0 and journal its admission')
     run.child.kill('SIGKILL')
     const r = await run.done
     expect(r.signal).toBe('SIGKILL')
