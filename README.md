@@ -248,17 +248,25 @@ Anything else stays here, and one line names the first item that failed:
    detour through a folder that is not sent all keep the run here: a test that imports a helper
    through such a link could import, on the target, whatever the target has at that place.
 5. Every config file vitest loaded (the root's, each project's, an inline project's `extends`
-   file) is inside the tree and sent: `--config ../shared/vitest.config.mjs`, or a config git
-   ignores, would be the target's own file at that place, or none. (vite's native config loader,
-   `--configLoader native`, leaves the config file out of what the module net below can see, so
-   this is checked here, before anything is sent.)
-6. No package in a `node_modules` folder of the tree (at the top, or next to a sent file;
-   `node_modules/@scope/<name>` too) is a link to a folder outside the tree that is in no
-   `node_modules` folder: a `file:` or `link:` dependency on a folder next to the repository.
-   vite leaves every package import to node, so the module net never sees it, from a config or
-   from a test, and the target would load its own copy, or none. Install it as a copy, move it
-   into the repository, or run here. A link to a folder inside the tree (a workspace package) and
-   a link into a `node_modules` folder (pnpm's store) go.
+   file, and each container config file, one that declares `projects` of its own) is inside the
+   tree and sent: `--config ../shared/vitest.config.mjs`, or a config git ignores, would be the
+   target's own file at that place, or none. A config file is the path vite loaded, read part by
+   part as in item 3: a link git ignores is not sent, even when the file it points to is (vite's
+   own lookup may find an ignored `vitest.config.js` link before the `vitest.config.mjs` the target
+   has). (vite's native config loader, `--configLoader native`, leaves the config file out of what
+   the module net below can see, so this is checked here, before anything is sent.)
+6. No package comes from a folder outside the tree. (a) No package in a `node_modules` folder of
+   the tree (at the top, or next to a sent file; `node_modules/@scope/<name>` too) is a link to a
+   folder outside the tree that is in no `node_modules` folder. (b) No sent `package.json` declares
+   a `file:`, `link:` or `portal:` dependency on a folder outside the tree (in `dependencies`,
+   `devDependencies`, `optionalDependencies`, `peerDependencies`, `overrides`, `resolutions` or
+   `pnpm.overrides`), and no sent lockfile (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`)
+   resolves a package to such a folder: an install that copies the folder leaves no link to see.
+   vite leaves every package import to node, so the module net never sees such a package, from a
+   config or from a test, and the target would install or load its own copy, or none. Move the
+   package into the repository, or run here. A `file:` dependency on a folder inside the tree, a
+   link to a folder inside the tree (a workspace package) and a link into a `node_modules` folder
+   (pnpm's store) go.
 7. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
    `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
    `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
@@ -291,7 +299,10 @@ never keeps an old copy of a changed file.
 
 THE MODULE NET, after the run: the target lists every module vite transformed for the run (from
 vitest's main process, so a worker that crashed cannot hide one), each config file and the config
-file's own imports (vite bundles them into the config), by its real path there, when vitest closes (after the global
+file's own imports as vite reports them (the bundle loader lists every file it bundles into the
+config; the native loader, `--configLoader native`, lists only the config's static relative
+imports: a dynamic `import()` or an absolute or URL import in a native config is node's own
+loading, which the net does not see), by its real path there, when vitest closes (after the global
 teardown, which can import too), and sends the list back with the result. A module outside the target's tree that has no `node_modules` part
 of its path and is not vitest's or dvitest's own code makes the run RED; the line names up to three
 of them, as paths from the top of the tree. Move the file into the repository, or run here with

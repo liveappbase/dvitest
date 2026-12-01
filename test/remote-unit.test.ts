@@ -616,15 +616,17 @@ describe('round 1, P2-4: the result tar never writes outside its folder', () => 
     pad.write(body)
     return Buffer.concat([h, pad])
   }
-  it('`blob/../../escape.json` (a valid report), a link and a hard link write nothing outside; CONTROL: this run’s report is written', () => {
+  // the link and the hard link carry THIS RUN's report name, after the real report: only the type
+  // filter of the untar keeps them from replacing it (as an empty report, which does not parse)
+  it('`blob/../../escape.json` (a valid report), and a link and a hard link named as this run’s report write nothing outside and replace nothing; CONTROL: this run’s report is written', () => {
     const parent = tempDir()
     const into = join(parent, 'into')
     mkdirSync(into)
     const tar = Buffer.concat([
       entry('blob/../../escape.json', goodBlob(), '0'),
-      entry('blob/link.json', '', '2', join(parent, 'linked.json')),
-      entry('blob/hard.json', '', '1', '../../hard.json'),
       entry(BLOB, goodBlob(), '0'),
+      entry(BLOB, '', '2', join(parent, 'linked.json')),
+      entry(BLOB, '', '1', '../../hard.json'),
       entry('rc', '0\n', '0'),
       entry('top', '/target/top\n', '0'),
       entry('modules', NO_MODULES, '0'),
@@ -634,6 +636,15 @@ describe('round 1, P2-4: the result tar never writes outside its folder', () => 
     expect(r).toMatchObject({ ok: true })
     expect(readdirSync(parent).sort()).toEqual(['into'])
     expect(readdirSync(join(into, 'blob'))).toEqual([`${RUN}.json`])
+    expect(readFileSync(join(into, 'blob', `${RUN}.json`), 'utf8')).toBe(goodBlob())
+  })
+  it('a run id that is not a plain name (`../../esc`): its report is not read, and nothing is written outside', () => {
+    const parent = tempDir()
+    const into = join(parent, 'into')
+    mkdirSync(into)
+    const tar = Buffer.concat([entry('blob/../../esc.json', goodBlob(), '0'), entry('rc', '0\n', '0'), entry('top', '/target/top\n', '0'), entry('modules', NO_MODULES.replace(RUN, '../../esc'), '0'), Buffer.alloc(1024)])
+    expect(readResult(tar, into, VERSION, '/local/top', '../../esc')).toMatchObject({ ok: false, why: 'no test report came back' })
+    expect(readdirSync(parent).sort()).toEqual(['into'])
   })
 })
 

@@ -108,7 +108,7 @@ describe('round 12, A: every config file vitest resolved is inside the tree and 
       const here = await runWith(dir, cfg, ['f.test', ...loader], { DVITEST_LOCAL: '1' })
       expect(here.code, here.output).toBe(1)
       const away = await runWith(dir, cfg, ['f.test', ...loader])
-      keptHere(away, new RegExp(`this run stays here — a config file this run loaded is not sent \\(it is outside the git work tree, or git ignores it\\)[^\\n]*: ${cfg.replace(/[.]/g, '\\.')}\\. `))
+      keptHere(away, new RegExp(`this run stays here — a config file this run loaded is not sent \\(it is outside the git work tree, git ignores it, or a link on its path is not sent or breaks the link rule\\)[^\\n]*: ${cfg.replace(/[.]/g, '\\.')}\\. `))
       expect(away.code, away.output).toBe(1)
     })
   }
@@ -159,6 +159,7 @@ describe('round 12, A: the config item of the shape', () => {
     links: new Map(),
     configs,
     packages: [],
+    declared: [],
     ownAllowOnly: [],
     ssh: [],
     selection: null,
@@ -270,10 +271,10 @@ describe('round 12, B: finding the linked packages', () => {
     expect(linkedPackages(top, sent, [join(outer, 'shared')])).toEqual([])
   })
   it('the item names them; CONTROL: none, nothing', () => {
-    const base: ShapeFacts = { history: null, nested: [], filters: [], top: '/w/top', specs: [], sent: [], links: new Map(), configs: [], packages: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } }
+    const base: ShapeFacts = { history: null, nested: [], filters: [], top: '/w/top', specs: [], sent: [], links: new Map(), configs: [], packages: [], declared: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } }
     const f = supportedShape({ ...base, packages: ['node_modules/shared-cfg'] })
     expect(f?.item).toBe('packages')
-    expect(f?.line).toMatch(/: node_modules\/shared-cfg\. Install it as a copy, move it into the repository, or run here\.$/)
+    expect(f?.line).toMatch(/: node_modules\/shared-cfg\. Move the package into the repository, or run here\.$/)
     expect(supportedShape(base)).toBeNull()
   })
 })

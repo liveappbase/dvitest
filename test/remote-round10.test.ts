@@ -79,6 +79,7 @@ const facts = (top: string, sent: string[], specs: string[] = []): ShapeFacts =>
     links,
     configs: [],
     packages: [],
+    declared: [],
     ownAllowOnly: [],
     ssh: [],
     selection: null,

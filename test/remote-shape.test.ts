@@ -28,6 +28,7 @@ const ok: ShapeFacts = {
   links: new Map(),
   configs: ['/w/top/vitest.config.mjs'],
   packages: [],
+  declared: [],
   ownAllowOnly: [],
   ssh: [['box', ['ssh', '-p', '2222', '-o', 'StrictHostKeyChecking=no']]],
   selection: null,

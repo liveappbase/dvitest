@@ -5,9 +5,11 @@
 // a path reaches whatever the target has at that place: an older copy, another project's file. So
 // the target's MAIN process, when vitest closes (after the global teardown, which can import too),
 // lists every module vite transformed for it (`listModules`: every vite server of the run, every
-// environment's module graph, each server's config file and the config file's own imports, which
-// vite bundles into the config and no graph holds (vite's native loader leaves the config file itself
-// out of those: the shape keeps a config from outside the tree here before anything is sent, and the
+// environment's module graph, each server's config file and the config file's own imports as vite
+// reports them (`configFileDependencies`: the bundle loader lists what it bundles; the native loader
+// lists only the config's STATIC RELATIVE imports, so a native config's dynamic import, or its
+// absolute or URL import, is node's own loading, the class below; and it leaves the config file
+// itself out: the shape keeps a config from outside the tree here before anything is sent, and the
 // net lists each config file too); never the workers, so a worker that crashed or was killed cannot
 // hide a module), by REAL path on the target, and the list comes home in the result tar (`modules`),
 // with THIS RUN's id (DVITEST_RUN): a list from another run, left in a reused run folder, is not this

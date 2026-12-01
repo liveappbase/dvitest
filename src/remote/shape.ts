@@ -30,14 +30,19 @@
 // (i) CONFIG: every config file vitest resolved (the root's, each project's, an inline project's
 //     `extends` file, a container's) is inside the tree and sent. The target loads the config by the
 //     same path: one outside the tree, or one git ignores, would be the target's own file there, or
-//     none. vite's native config loader leaves the config file itself out of the module net's list,
+//     none. Each is read on the path vite LOADED (not its real path) with `specPath`, as (c) reads a
+//     test file: a link git ignores is not sent, even when the file it points to is, and vite's
+//     default lookup may find it before a config the target has. vite's native config loader leaves the config file itself out of the module net's list,
 //     so the wall is here, before anything is sent, not in the net.
 // (j) PACKAGES: no `node_modules/<pkg>` or `node_modules/@scope/<pkg>` entry in the tree (at the top,
 //     or in a folder that holds a sent file) is a link whose REAL path is outside the top and has no
 //     `node_modules` part (a `file:` or `link:` dependency), dvitest's own folder excepted. vite
 //     externalizes every bare import, so the module net never sees such a package, from a config or
 //     from a test; on the target the install makes its own. A link inside the tree (a workspace
-//     package) and a link into a node_modules folder (pnpm's store) go.
+//     package) and a link into a node_modules folder (pnpm's store) go. ALSO what the SENT manifests
+//     and lockfiles declare (`declaredPackages`): a `file:`, `link:` or `portal:` dependency on a
+//     folder outside the tree, which an install may COPY (pnpm's `file:`, yarn 1, npm
+//     --install-links), leaving no link to see.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -59,7 +64,7 @@
 // variable set on one side only that changes which tests run (the same files run; a test skips on
 // one side), and a file read outside the tree by a plain path (fs reads, an externalized require).
 // A MODULE vite transforms from outside the tree is caught after the run (modules.ts).
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, posix, relative, sep } from 'node:path'
 import { sshWordProblem } from './config.js'
 
@@ -251,6 +256,132 @@ export function linkedPackages(top: string, sent: readonly string[], own: readon
   return out.sort()
 }
 
+/** A dependency declared on a folder outside the tree: the package, its spec, the sent file that says so. */
+export interface Declared {
+  name: string
+  spec: string
+  file: string
+}
+
+const PROTOCOL = /^(file|link|portal):(.+)$/
+const FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const
+
+/** Does the `file:`/`link:`/`portal:` path `p`, read from `from` (a folder relative to `top`), reach
+ *  outside the tree at `top`? By text, or by real path (a folder inside by text may be a link out). */
+function outsideOf(top: string, from: string, p: string): boolean {
+  const path = p.startsWith('//') ? p.replace(/^\/\/[^/]*/, '') : p
+  const abs = posix.isAbsolute(path) ? path : posix.join(top.split(sep).join('/'), from, path)
+  const lexical = posix.normalize(abs)
+  return !within(lexical, top) || !within(realPath(lexical), top)
+}
+
+/** (j), what the SENT manifests and lockfiles declare: every `file:`, `link:` or `portal:` spec in a
+ *  sent package.json (each dependency field, `overrides` at any depth, `resolutions`,
+ *  `pnpm.overrides`) whose folder is outside the tree at `top` (a real path), and every outside
+ *  directory resolution in a sent lockfile (pnpm-lock.yaml `resolution: {directory: …}`,
+ *  package-lock.json / npm-shrinkwrap.json `link` and `file:` entries, yarn.lock `file:`, `link:` and
+ *  `portal:` entries). An install that COPIES such a folder leaves no link to see, and the target
+ *  copies its own. A package.json or lockfile under node_modules is an installed package's, not the
+ *  tree's: not read. One entry per package name, the manifests' first. */
+export function declaredPackages(top: string, sent: readonly string[]): Declared[] {
+  const out: Declared[] = []
+  const seen = new Set<string>()
+  const add = (name: string, spec: string, file: string) => {
+    if (seen.has(name)) return
+    seen.add(name)
+    out.push({ name, spec, file })
+  }
+  const read = (rel: string): string | null => {
+    try {
+      return readFileSync(join(top, rel), 'utf8')
+    } catch {
+      return null
+    }
+  }
+  const mine = sent.filter((f) => !f.split('/').includes('node_modules'))
+  const folderOf = (f: string) => (posix.dirname(f) === '.' ? '' : posix.dirname(f))
+  // specs a manifest declares that stay inside the tree, by the manifest's own folder: a yarn 1
+  // lockfile keeps the spec as written, relative to the workspace that wrote it
+  const inside = new Set<string>()
+  for (const file of mine.filter((f) => posix.basename(f) === 'package.json')) {
+    let pkg: unknown
+    try {
+      pkg = JSON.parse(read(file) ?? 'null')
+    } catch {
+      continue
+    }
+    if (pkg === null || typeof pkg !== 'object') continue
+    const p = pkg as Record<string, unknown>
+    const look = (name: string, spec: unknown) => {
+      if (typeof spec !== 'string') return
+      const m = PROTOCOL.exec(spec)
+      if (m === null) return
+      if (outsideOf(top, folderOf(file), m[2]!)) add(name, spec, file)
+      else inside.add(spec)
+    }
+    const deep = (o: unknown, name: string) => {
+      if (typeof o === 'string') look(name, o)
+      else if (o !== null && typeof o === 'object') for (const [k, v] of Object.entries(o)) deep(v, k === '.' ? name : k.replace(/(.)@.*$/, '$1'))
+    }
+    for (const field of FIELDS) {
+      const deps = p[field]
+      if (deps !== null && typeof deps === 'object') for (const [name, spec] of Object.entries(deps)) look(name, spec)
+    }
+    deep(p.overrides, '')
+    deep(p.resolutions, '')
+    deep((p.pnpm as Record<string, unknown> | undefined)?.overrides, '')
+  }
+  const lockOf = (name: string, spec: string, path: string, file: string) => {
+    if (!inside.has(spec) && outsideOf(top, folderOf(file), path)) add(name, spec, file)
+  }
+  const locks = mine.filter((f) => ['pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].includes(posix.basename(f))).sort()
+  for (const file of locks) {
+    const text = read(file)
+    if (text === null) continue
+    const base = posix.basename(file)
+    if (base === 'pnpm-lock.yaml') {
+      // `  <name>@<version>:` then `    resolution: {directory: <path>, …}`
+      let key = ''
+      for (const line of text.split('\n')) {
+        const k = /^ {2}'?((?:@[^/@\s]+\/)?[^@\s']+)@[^\s]*?'?:\s*$/.exec(line)
+        if (k !== null) key = k[1]!
+        const d = /^\s+resolution:\s*\{.*\bdirectory:\s*'?([^,'}]+?)'?\s*[,}]/.exec(line)
+        if (d !== null) lockOf(key, `directory ${d[1]}`, d[1]!, file)
+      }
+    } else if (base === 'yarn.lock') {
+      for (const line of text.split('\n')) {
+        if (/^\s/.test(line) || !line.trim().endsWith(':')) continue
+        for (const entry of line.trim().slice(0, -1).split(/,\s*/)) {
+          const m = /^"?((?:@[^/@]+\/)?[^@"]+)@((file|link|portal):([^"]+?))"?$/.exec(entry.trim())
+          if (m === null) continue
+          const spec = m[2]!.replace(/::.*$/, '')
+          lockOf(m[1]!, spec, spec.slice(m[3]!.length + 1), file)
+        }
+      }
+    } else {
+      let lock: unknown
+      try {
+        lock = JSON.parse(text)
+      } catch {
+        continue
+      }
+      const packages = (lock as { packages?: Record<string, { resolved?: unknown; link?: unknown; version?: unknown }> } | null)?.packages
+      if (packages === null || typeof packages !== 'object') continue
+      for (const [key, entry] of Object.entries(packages)) {
+        if (entry === null || typeof entry !== 'object') continue
+        const at = key.lastIndexOf('node_modules/')
+        const name = at < 0 ? key : key.slice(at + 'node_modules/'.length)
+        for (const v of [entry.resolved, entry.version]) {
+          if (typeof v !== 'string') continue
+          if (entry.link === true && v === entry.resolved) lockOf(name, v, v, file)
+          else if (v.startsWith('file:')) lockOf(name, v, v.slice(5), file)
+        }
+      }
+    }
+  }
+  return out
+}
+
 export type ShapeItem = 'history' | 'tree' | 'specs' | 'links' | 'config' | 'packages' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
 
 export interface ShapeFacts {
@@ -275,6 +406,7 @@ export interface ShapeFacts {
   configs: readonly string[]
   /** (j): the linked packages out of the tree (`linkedPackages`), from the top. */
   packages: readonly string[]
+  declared: readonly Declared[]
   /** Each target the run may go to: its name and its ssh words (the program first). */
   ssh: readonly (readonly [string, readonly string[] | undefined])[]
   /** A file selection made from this checkout (`--changed`, `--last-failed`, `vitest related`), or null. */
@@ -356,13 +488,17 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
   }
   const configs: string[] = []
   for (const c of new Set(f.configs)) {
-    const rel = relative(f.top, realPath(c)).split(sep).join('/')
-    if (rel.startsWith('../') || isAbsolute(rel) || !sent.has(rel)) configs.push(rel)
+    // AS VITE RESOLVED IT, part by part, the same reading as a test file's: a link on the way must be
+    // sent and keep to the link rule, and the file it reaches must be sent
+    const at = specPath(f.top, c, sent, f.links, real)
+    if (at.kind === 'outside') configs.push(relative(f.top, realPath(c)).split(sep).join('/'))
+    else if (at.kind === 'link') configs.push(at.link === at.spelled && at.why === 'not sent' ? at.spelled : `${at.spelled} (link ${at.link}: ${at.why})`)
+    else if (!sent.has(at.rel)) configs.push(at.spelled)
   }
   if (configs.length > 0) {
     return {
       item: 'config',
-      line: `a config file this run loaded is not sent (it is outside the git work tree, or git ignores it), so the target would load its own file at that place, or none: ${few(configs)}. Move it into the repository and track it, or run here.`,
+      line: `a config file this run loaded is not sent (it is outside the git work tree, git ignores it, or a link on its path is not sent or breaks the link rule), so the target would load its own file at that place, or none: ${few(configs)}. Move it into the repository and track it, or run here.`,
       journal: `config: ${configs.length} not sent`,
     }
   }
@@ -370,8 +506,15 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
     const list = few(f.packages)
     return {
       item: 'packages',
-      line: `a package in node_modules is a link to a folder outside the tree that is in no node_modules folder (a file: or link: dependency), so the target would load its own copy, or none: ${list}. Install it as a copy, move it into the repository, or run here.`,
+      line: `a package in node_modules is a link to a folder outside the tree that is in no node_modules folder (a file: or link: dependency), so the target would load its own copy, or none: ${list}. Move the package into the repository, or run here.`,
       journal: `packages: ${list}`,
+    }
+  }
+  if (f.declared.length > 0) {
+    return {
+      item: 'packages',
+      line: `a dependency is declared on a folder outside the tree (a file:, link: or portal: spec, in a package.json or a lockfile), so the target would install its own copy of that folder, or none: ${few(f.declared.map((d) => `${d.name} (${d.spec}, ${d.file})`))}. Move the package into the repository, or run here.`,
+      journal: `declared: ${few(f.declared.map((d) => d.name))}`,
     }
   }
   for (const [name, words] of f.ssh) {
