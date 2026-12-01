@@ -41,6 +41,13 @@ const id = () => Math.random().toString(16).slice(2, 10)
 // shaped like a real token, made at run time so no token-shaped string is in this file
 const TOKEN = () => ['gh', 'p_', `Lc9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0${id().slice(0, 6)}`].join('')
 const MISMATCH = /the target ran other test files than here/
+/** The run went to t1 and started there: its result is the target's (a run that moved back here
+ *  after the target failed to start it also called the transport). */
+const wentAway = (r: { calls: string[]; output: string }) => {
+  expect(r.calls).toEqual(['probe t1', 'run t1'])
+  expect(r.output).toMatch(/dvitest: started \S+/)
+  expect(r.output).not.toMatch(/this run stays here/)
+}
 const commit = (dir: string, msg: string) => {
   git(dir, 'add', '-A')
   git(dir, 'commit', '-qm', msg)
@@ -69,7 +76,7 @@ describe('round 7, A: the verdict covers the same files here and there', () => {
     const here = await runRemote(dir, { args: ['b.test', 'red.test'], env: { WITH_SLOW: '1', DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args: ['b.test', 'red.test'], env: { WITH_SLOW: '1' } })
     expect(here.code).toBe(1)
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.code).toBe(1)
     expect(away.output).toMatch(MISMATCH)
     expect(away.output).toMatch(/target "t1": .*here only: slow\/red\.test\.mjs.*the run is RED/)
@@ -81,7 +88,7 @@ describe('round 7, A: the verdict covers the same files here and there', () => {
     const dir = slow({ env: ['WITH_SLOW'] })
     const here = await runRemote(dir, { args: ['b.test', 'red.test'], env: { WITH_SLOW: '1', DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args: ['b.test', 'red.test'], env: { WITH_SLOW: '1' } })
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.output).not.toMatch(MISMATCH)
     expect(away.code).toBe(here.code)
     expect(away.json).toEqual(here.json)
@@ -110,7 +117,7 @@ describe('round 7, A: the verdict covers the same files here and there', () => {
     const dir = linked(false)
     const here = await runRemote(dir, { args: ['b.test', 'x.local'], env: { DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args: ['b.test', 'x.local'] })
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.output).not.toMatch(MISMATCH)
     expect(here.code).toBe(1)
     expect(away.code).toBe(1)
@@ -125,7 +132,7 @@ describe('round 7, A: the verdict covers the same files here and there', () => {
     const args = ['b.test', 'none.test', 'skipped.test', 'throws.test']
     const here = await runRemote(dir, { args, env: { DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args })
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.output).not.toMatch(MISMATCH)
     expect(here.code).toBe(1)
     expect(away.code).toBe(here.code)
@@ -136,7 +143,7 @@ describe('round 7, A: the verdict covers the same files here and there', () => {
     const dir = freshRemote()
     const here = await runRemote(dir, { args: ['--shard=1/2'], env: { DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args: ['--shard=1/2'] })
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.output).not.toMatch(MISMATCH)
     const n = (here.raw as { testResults: unknown[] }).testResults.length
     expect(n).toBeGreaterThan(0)
@@ -251,7 +258,7 @@ describe('round 7, C: the target vitest sees the CI settings of this machine', (
     const here = await runRemote(dir, { args, env: { ...noCI(), DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args, env: { ...noCI(), DVT_FAKE_ENV: JSON.stringify({ BUILDKITE: 'true' }) } })
     expect(here.code, here.output).toBe(0)
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.code, away.output).toBe(0)
     expect(away.json).toEqual(here.json)
   })
@@ -260,7 +267,7 @@ describe('round 7, C: the target vitest sees the CI settings of this machine', (
     const dir = onlyDir()
     const here = await runRemote(dir, { args: ['only.test'], env: { ...noCI(), CI: '1', DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args: ['only.test'], env: { ...noCI(), CI: '1', DVT_FAKE_ENV: JSON.stringify({ BUILDKITE: 'true' }) } })
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(here.code).toBe(1)
     expect(away.code).toBe(1)
     expect(away.output).toMatch(/Unexpected \.only modifier/)
@@ -273,7 +280,7 @@ describe('round 7, C: the target vitest sees the CI settings of this machine', (
     const here = await runRemote(dir, { args: ['only.test'], env: { ...noCI(), DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args: ['only.test'], env: { ...noCI(), DVT_FAKE_ENV: JSON.stringify({ DVT_NO_ONLY: '1' }) } })
     expect(here.code, here.output).toBe(0)
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.code, away.output).toBe(0)
   })
 
@@ -285,7 +292,7 @@ describe('round 7, C: the target vitest sees the CI settings of this machine', (
     const away = await runRemote(dir, { args: ['snap.test'], env: { ...noCI(), DVT_FAKE_ENV: JSON.stringify({ UPDATE_SNAPSHOT: 'none' }) } })
     const here = await runRemote(dir, { args: ['snap.test'], env: { ...noCI(), DVITEST_LOCAL: '1' } })
     expect(here.code, here.output).toBe(0)
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.code, away.output).toBe(0)
   })
 
@@ -294,7 +301,7 @@ describe('round 7, C: the target vitest sees the CI settings of this machine', (
     const here = await runRemote(dir, { args: ['only.test', '--allowOnly'], env: { ...noCI(), CI: '1', DVITEST_LOCAL: '1' } })
     const away = await runRemote(dir, { args: ['only.test', '--allowOnly'], env: { ...noCI(), CI: '1' } })
     expect(here.code, here.output).toBe(0)
-    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(away)
     expect(away.code, away.output).toBe(0)
   })
 
@@ -363,7 +370,7 @@ describe('round 7, D: the parent GIT_* variables do not change what the user git
 
   it('CONTROL: a tree with no filter attribute goes with those variables set', async () => {
     const r = await runRemote(attrDir(false), { args: ['b.test'], env: { GIT_ATTR_SOURCE: EMPTY_TREE, GIT_CONFIG_PARAMETERS: `'attr.tree'='${EMPTY_TREE}'` } })
-    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    wentAway(r)
     expect(r.code, r.output).toBe(0)
   })
 
@@ -386,7 +393,7 @@ describe('round 7, D: the parent GIT_* variables do not change what the user git
     expect(readFileSync(join(dir, 'out.hookgitdir'), 'utf8').trim()).toBe('.git')
     expect(existsSync(join(dir, 'out.hookrc'))).toBe(true)
     const output = readFileSync(join(dir, 'out.hook.log'), 'utf8')
-    expect(transportCalls(dir), output).toEqual(['probe t1', 'run t1'])
+    wentAway({ calls: transportCalls(dir), output })
     expect(readFileSync(join(dir, 'out.hookrc'), 'utf8').trim()).toBe('1')
     expect(normalize(JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8')), dir)).toEqual(here.json)
   })

@@ -300,7 +300,10 @@ a run there of the same commit (a parity run) is the proof.
   variable and the rule, never the value. A transport may add its own (rtest sets its cache
   folders). `CI` is always this machine's: set to the same value, or unset when it is unset here
   (also when the target sets it, as rtest's server does), because a config may pick its files from
-  it, and vitest acts on it too.
+  it, and vitest acts on it too. vitest also counts a CI provider's variable as CI (`BUILDKITE`,
+  `JENKINS_URL`, `GITHUB_ACTIONS`, ...): each one that is not set here is unset on the target, and
+  what vitest derives from CI is passed from here: `allowOnly` (a `.only` passes or fails as here)
+  and the snapshot update mode (a new snapshot is written or fails as here).
 - Nothing else of this machine's environment travels: `ssh`, `rsync`, the history push and the
   rtest client are started with only `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `SSH_AUTH_SOCK`
   and `XDG_RUNTIME_DIR`, so an ssh config that sends variables (the stock `SendEnv LANG LC_*`)
