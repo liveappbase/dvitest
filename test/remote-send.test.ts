@@ -336,6 +336,26 @@ describe('round 3: a known fixture string goes, a new one stays here; the line n
     gone(dir)
   })
 
+  // the listing below races git's own background maintenance (`maintenance run --auto --detach`
+  // after a commit takes `.git/objects/maintenance.lock`): the cells' repositories turn it off
+  it('a commit in a cell repository starts no background maintenance; CONTROL: with it on, the same commit starts one', () => {
+    const dir = freshRemote()
+    const traced = (...a: string[]) => {
+      const f = join(tempDir(), 'trace')
+      const old = process.env.GIT_TRACE
+      process.env.GIT_TRACE = f
+      try {
+        git(dir, ...a)
+      } finally {
+        if (old === undefined) delete process.env.GIT_TRACE
+        else process.env.GIT_TRACE = old
+      }
+      return existsSync(f) ? readFileSync(f, 'utf8') : ''
+    }
+    expect(traced('commit', '-q', '--allow-empty', '-m', 'quiet')).not.toMatch(/maintenance run --auto/)
+    expect(traced('-c', 'maintenance.auto=true', 'commit', '-q', '--allow-empty', '-m', 'loud')).toMatch(/maintenance run --auto/)
+  })
+
   it("a remote run writes no file and no ref into the user's .git; CONTROL: the run went, with a changed file", async () => {
     const dir = freshRemote()
     writeFileSync(join(dir, 'tests', 'notes.txt'), `changed ${id()}\n`)

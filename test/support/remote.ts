@@ -66,6 +66,8 @@ export function freshRemote(spec: RemoteSpec = {}): string {
   writeRemoteConfig(dir, spec)
   writeFileSync(join(dir, '.gitignore'), GITIGNORE)
   git(dir, 'init', '-q')
+  // no background maintenance after a commit: it would race the cells that list .git
+  git(dir, 'config', 'maintenance.auto', 'false')
   git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
   git(dir, 'add', '.')
   git(dir, 'commit', '-q', '-m', 'fixture')

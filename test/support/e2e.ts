@@ -64,6 +64,8 @@ export function freshE2E(t: E2ETarget, spec: E2ESpec = {}): string {
   symlinkSync(join(REPO, 'node_modules', 'vitest'), join(dir, 'node_modules', 'vitest'))
   symlinkSync(REPO, join(dir, 'node_modules', 'dvitest'))
   git(dir, 'init', '-q')
+  // no background maintenance after a commit: it would race the cells that list .git
+  git(dir, 'config', 'maintenance.auto', 'false')
   git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
   git(dir, 'add', '.')
   git(dir, 'commit', '-q', '-m', 'fixture')

@@ -16,7 +16,7 @@
 //   with `core.splitIndex=true`, which would put a `sharedindex.*` file there). CONTROL: a plain
 //   `git add` in the same repository does add files there (the listing sees a change).
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { prepareSend } from '../src/remote/sendcheck.js'
@@ -57,6 +57,8 @@ async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): P
 function repo(): { dir: string; remote: string } {
   const dir = tempDir()
   git(dir, 'init', '-q')
+  // no background maintenance after a commit: it would race the cell that lists .git
+  git(dir, 'config', 'maintenance.auto', 'false')
   git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
   writeFileSync(join(dir, 'a.txt'), 'hello\n')
   git(dir, 'add', '.')
@@ -212,6 +214,19 @@ describe('round 3, P1: the history push does not read the user repository', () =
     const r = await sendOnce(dir, remote, { GIT_CONFIG_GLOBAL: g })
     expect(r.code, r.stderr).toBe(0)
     expect(allObjects(r.target)).toContain('dvitest snapshot')
+  })
+
+  // the listing races git's own background maintenance after a commit (it takes
+  // `.git/objects/maintenance.lock`): the cell's repository turns it off
+  it('a commit in the cell repository starts no background maintenance; CONTROL: with it on, the same commit starts one', () => {
+    const { dir } = repo()
+    const traced = (...a: string[]) => {
+      const f = join(tempDir(), 'trace')
+      execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, env: { ...process.env, GIT_TRACE: f }, stdio: 'ignore' })
+      return readFileSync(f, 'utf8')
+    }
+    expect(traced('commit', '-q', '--allow-empty', '-m', 'quiet')).not.toMatch(/maintenance run --auto/)
+    expect(traced('-c', 'maintenance.auto=true', 'commit', '-q', '--allow-empty', '-m', 'loud')).toMatch(/maintenance run --auto/)
   })
 
   it("the user's .git gets no new file and no ref (core.splitIndex=true in both configs); CONTROL: a git add there does add one", async () => {
