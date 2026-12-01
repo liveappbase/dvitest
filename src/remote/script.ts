@@ -7,8 +7,8 @@
 //    not have them is NOT READY: exit 125 with one line, before the run starts, so the run moves.
 // 4. HISTORY: `.git` is rebuilt from the pushed history (a transport never sends `.git`): HEAD is
 //    the run's SNAPSHOT (the tree as sent, one commit on top of the remote branch's history), on
-//    the same branch name; the default branch is origin/<name> at the real remote sha; the index
-//    is from HEAD, so the tree shows as clean. The run's refs are deleted at the end, and refs of
+//    the same branch name (detached when HEAD is detached here); the default branch is
+//    origin/<name> at the real remote sha; the index is from HEAD, so the tree shows as clean. The run's refs are deleted at the end, and refs of
 //    runs older than a day at every start.
 // 5. The project's INSTALL command (not ready, 125, when it fails).
 // 6. The run itself in the TARGET ROLE (DVITEST_ROLE=target: it never
@@ -93,8 +93,9 @@ export function targetScript(p: ScriptParts): string {
         // `.git` is private, whatever the umask
         '(umask 077 && cd "$T" && git -c init.defaultBranch=dvitest init -q',
         `printf '%s\\n' "$G/objects" > .git/objects/info/alternates`,
-        ...(h.branch === null ? [] : [`git symbolic-ref HEAD ${q(`refs/heads/${h.branch}`)}`]),
-        `git update-ref HEAD ${h.head}`,
+        // on a branch: HEAD names it, and the branch is the snapshot. DETACHED (CI checks out a sha):
+        // `git init` made HEAD point at a branch, so HEAD is written itself, not dereferenced
+        ...(h.branch === null ? [`git update-ref --no-deref HEAD ${h.head}`] : [`git symbolic-ref HEAD ${q(`refs/heads/${h.branch}`)}`, `git update-ref HEAD ${h.head}`]),
         ...(h.base === null ? [] : [`git update-ref ${q(`refs/remotes/origin/${h.base.name}`)} ${h.base.sha}`]),
         'git reset -q) || notready "the history could not be set up"',
       ].join(' && '),

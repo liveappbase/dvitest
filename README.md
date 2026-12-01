@@ -245,7 +245,7 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
   from your repository. The packing step (`git pack-objects`, run in your repository as your git)
   reads your repository's config, as every git command there does; it runs no hook. Apart from that step: your hooks, tags, notes, `push.*`, `remote.*` and `url.*` settings and your
   global git config play no part in what is pushed, and nothing is written into your `.git`.
-  On the target: HEAD is the snapshot, on the same branch name; the default branch is `origin/<name>` at the
+  On the target: HEAD is the snapshot, on the same branch name (detached, when HEAD is detached here); the default branch is `origin/<name>` at the
   real remote sha, so `git diff origin/main...HEAD` names the same files as here. No commit that
   is not pushed leaves this machine, so a secret in one (committed and then removed) does not
   either. What tests see differs from here:
