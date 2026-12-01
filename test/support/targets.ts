@@ -180,6 +180,8 @@ export async function localSshTarget(name = 'box'): Promise<E2ETarget> {
       'PrintMotd no',
       'MaxSessions 64',
       'MaxStartups 64:30:256',
+      // as a stock Debian sshd: a variable the client config sends (SendEnv LANG LC_*) is taken
+      'AcceptEnv LANG LC_*',
       '',
     ].join('\n'),
   )

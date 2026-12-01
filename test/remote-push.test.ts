@@ -21,12 +21,12 @@ import { join, relative } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { prepareSend } from '../src/remote/sendcheck.js'
 import type { TransportRun } from '../src/remote/types.js'
+import { fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 
 afterAll(cleanupFixtures)
 
-const SUPPORT = join(import.meta.dirname, 'support')
-const FAKE_SSH = join(SUPPORT, 'fake-ssh.sh')
+const FAKE_SSH = fakeSsh()
 const id = () => Math.random().toString(16).slice(2, 10)
 const CANARY = () => ['gh', 'p_', `Tg9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0${id().slice(0, 6)}`].join('')
 const TAGGER = 'private-person@corp.example'
@@ -40,16 +40,7 @@ const git = (dir: string, ...a: string[]): string =>
 
 /** Run `fn` with these variables set in this process (the transports pass process.env on). */
 async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
-  const old = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]))
-  Object.assign(process.env, vars)
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(old)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
+  return withFakeEnv(vars, fn)
 }
 
 /** A repository on `main` with origin/main at its first commit, one unpushed commit on top and a

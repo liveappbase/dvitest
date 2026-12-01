@@ -14,7 +14,9 @@
 // - cells 7 and P2-1: an untracked `.env`, or notes holding a token, keep the run here, and their
 //   canary is not on the target; CONTROL: the same `.env` ignored lets the run go, still without it.
 // - cell 8, HISTORY: a test that reads git history passes there; CONTROL: with no history, it fails.
-// - cell 9, ENV: a listed plain name arrives, an unlisted one does not.
+// - cell 9, ENV: a listed plain name arrives, an unlisted one does not. ROUND 7: an unlisted LC_
+//   variable holding a token (the stock ssh client config sends LANG LC_*) does not; CONTROL: a
+//   listed LC_ variable arrives, and with a token value keeps the run here.
 // - cell 4: the connection killed after `started` is RED and names the target.
 // - cell 5: a target without a required tool is not ready: the run runs here and says why;
 //   CONTROL: a tool it has lets the run go.
@@ -298,6 +300,26 @@ it('sees the listed names only', () => {
       // no value is printed here or journaled (a job line of the target's shell would show it)
       expect(r.output).not.toContain('plain-value')
       expect(JSON.stringify(r.admits)).not.toContain('plain-value')
+    })
+
+    it('round 7, B: an unlisted LC_ variable holding a token (the stock ssh client config sends LANG LC_*) is not on the target; CONTROL: one listed in env arrives, and with a token value keeps the run here', async () => {
+      const token = ['gh', 'p_', `Lc9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0${Math.random().toString(16).slice(2, 8)}`].join('')
+      const dir = fresh({ opts: { env: ['LC_C4_PLAIN'] } })
+      writeFileSync(
+        join(dir, 'tests', 'env.test.mjs'),
+        `import { expect, it } from 'vitest'
+it('sees the listed names only', () => {
+  expect(process.env.LC_C4_UNLISTED).toBeUndefined()
+  expect(process.env.LC_C4_PLAIN).toBe('plain-value')
+})
+`,
+      )
+      const r = await runE2E(dir, ['tests/env.test.mjs'], { LC_C4_PLAIN: 'plain-value', LC_C4_UNLISTED: token })
+      expect(r.code, r.output).toBe(0)
+      wentAway(r)
+      const kept = await runE2E(dir, ['tests/env.test.mjs'], { LC_C4_PLAIN: token })
+      expect(kept.output).toMatch(/this run stays here, not on target "box" — a variable's value looks like a credential: LC_C4_PLAIN \(/)
+      expect(kept.output).not.toContain(token)
     })
 
     it('cell 5: a required tool missing: not ready, the run runs here and says why; CONTROL: a tool it has', async () => {

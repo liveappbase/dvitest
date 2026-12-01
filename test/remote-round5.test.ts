@@ -38,6 +38,7 @@ import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.
 import { targetScript } from '../src/remote/script.js'
 import { sshLine, sshTransport } from '../src/remote/transports.js'
 import type { Target, Transport, TransportRun } from '../src/remote/types.js'
+import { fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { waitFor } from './support/queue.js'
 import { freshRemote, git, runRemote, startRemote, writeRemoteConfig } from './support/remote.js'
@@ -53,8 +54,7 @@ afterAll(() => {
   cleanupFixtures()
 })
 
-const SUPPORT = join(import.meta.dirname, 'support')
-const FAKE_SSH = join(SUPPORT, 'fake-ssh.sh')
+const FAKE_SSH = fakeSsh()
 const VERSION = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'node_modules', 'vitest', 'package.json'), 'utf8')).version as string
 const goodBlob = () => JSON.stringify([['1', '2', '3', null, 1, '4'], VERSION, [], [], {}])
 
@@ -169,16 +169,7 @@ it('waits until it is let go', async () => {
 
 /** Run `fn` with these variables set in this process (the transports pass process.env on). */
 async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
-  const old = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]))
-  Object.assign(process.env, vars)
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(old)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
+  return withFakeEnv(vars, fn)
 }
 
 describe('round 5, 2: a selection made from this checkout stays here', () => {

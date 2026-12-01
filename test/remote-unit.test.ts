@@ -28,6 +28,7 @@ import { chooseRoute, type RouteDeps, type RunShape } from '../src/remote/route.
 import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
 import { prepareSend } from '../src/remote/sendcheck.js'
 import type { RemoteOptions, Target, Transport, TransportRun } from '../src/remote/types.js'
+import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { tarOf } from './support/tar.js'
 
@@ -458,21 +459,11 @@ describe('the target script', () => {
 })
 
 // REVIEW ROUND 1 (function level, with a fake ssh that runs the command here: test/support/fake-ssh.sh)
-const SUPPORT = join(import.meta.dirname, 'support')
-const FAKE_SSH = join(SUPPORT, 'fake-ssh.sh')
+const FAKE_SSH = fakeSsh()
 
 /** Run `fn` with these variables set in this process (the transports pass process.env on). */
 async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
-  const old = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]))
-  Object.assign(process.env, vars)
-  try {
-    return await fn()
-  } finally {
-    for (const [k, v] of Object.entries(old)) {
-      if (v === undefined) delete process.env[k]
-      else process.env[k] = v
-    }
-  }
+  return withFakeEnv(vars, fn)
 }
 
 /** A run request for the real ssh/rtest transports: a tree of one file, staged as sent. */
@@ -530,7 +521,7 @@ describe('round 1, P1-3: every ssh call carries a keepalive bound by answerMs', 
     const home = tempDir()
     const log = join(home, 'rtest.log')
     await withEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: log }, async () => {
-      await rtestTransport().run(sshRequest({ run: `${Date.now()}-1-kr`, answerMs: 30_000, transport: 'rtest', rtest: join(SUPPORT, 'fake-rtest.sh') }))
+      await rtestTransport().run(sshRequest({ run: `${Date.now()}-1-kr`, answerMs: 30_000, transport: 'rtest', rtest: fakeRtest() }))
     })
     const text = readFileSync(log, 'utf8')
     expect(text).toMatch(/RTEST_SSH=.*ServerAliveInterval=10/)

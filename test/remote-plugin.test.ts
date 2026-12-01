@@ -99,6 +99,8 @@ describe('cell 2: the remote result equals the local one', () => {
     const lost = await runRemote(dir, { env: { DVT_FAKE_T1: 'drop-file' } })
     expect(lost.calls).toEqual(['probe t1', 'run t1'])
     expect(lost.json).not.toEqual(here.json)
+    // round 7: the run is RED, and the line names the target and the file
+    expect(lost.output).toMatch(/target "t1": the target ran other test files than here \(here only: tests\/[abc]\.test\.mjs\).*the run is RED/)
   })
 
   it('CONTROL: a remote run with -t differs from the full run', async () => {

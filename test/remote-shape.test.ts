@@ -7,7 +7,7 @@
 // (CONTROL: the real merge base goes); the remote ref's history packed into the store reads no
 // grafts (a local commit a graft makes its parent is not packed). Whole runs of each class are in
 // remote-round6.
-import { readdirSync, writeFileSync } from 'node:fs'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { listSend, scanStaged, stageSend } from '../src/remote/sendcheck.js'
@@ -105,17 +105,26 @@ describe('the history item and the store guard behind it', () => {
     git(dir, 'commit', '-qm', 'local')
     return { dir, c0, c1, c2: git(dir, 'rev-parse', 'HEAD').trim() }
   }
-  const objectsOf = (store: string) => readdirSync(join(store, 'objects')).filter((n) => /^[0-9a-f]{2}$/.test(n)).flatMap((n) => readdirSync(join(store, 'objects', n)).map((f) => n + f))
+  /** Every object of the store, loose or packed. */
+  const objectsOf = (store: string) => ownGit(store, ['cat-file', '--batch-all-objects', '--batch-check=%(objectname)']).split('\n').filter(Boolean).sort()
 
   it('a merge base that is not an ancestor of the remote sha in the store: nothing scanned, no snapshot, nothing of the run kept', () => {
     const { dir, c1, c2 } = forked()
     const list = { ...listSend(dir, c1), base: c2 }
     const stage = tempDir()
-    const set = scanStaged({ ...list, files: stageSend(list, stage), dir: stage }, tempDir())
+    // the store as it is before the run: with the remote ref's history in it
+    const cache = tempDir()
+    const store = openStore(cache, dir)
+    fetchRemote(store, dir, c1)
+    const before = objectsOf(store)
+    expect(before).toContain(c1)
+    const set = scanStaged({ ...list, files: stageSend(list, stage), dir: stage }, cache)
     expect(set.ancestry).toMatch(/not an ancestor/)
     expect(set.snapshot).toBeNull()
     expect(set.scan).toEqual([])
-    expect(objectsOf(set.store!).some((o) => o === c2)).toBe(false)
+    expect(set.store).toBe(store)
+    // round 7: the store holds exactly what it held before
+    expect(objectsOf(store)).toEqual(before)
   })
 
   it("the remote ref's history packed into the store reads no grafts: a local commit a graft makes its parent is not there; CONTROL: the remote commit is", () => {
