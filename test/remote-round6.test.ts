@@ -71,6 +71,10 @@ describe('round 6, 1: the user ssh words are an allowlist', () => {
       expect(load(target(words))).toThrow(new RegExp(`ssh word "${named.replace(/[$()*+.?[\\\]^{|}/-]/g, '\\$&')}"`))
     })
   }
+  it('a word that is not an option is named as such, not read as a flag', () => {
+    expect(load(target(['ssh', '-p', '22', 'other-host']))).toThrow(/ssh word "other-host" is not an option/)
+    expect(load(target(['ssh', '--']))).toThrow(/ssh word "--" is not an option/)
+  })
 
   it('FAILURE MODEL: -S on the ssh line wins over dvitest ControlPath=none, so only the config check stops it', () => {
     expect(effective(['ssh', '-F', '/dev/null', '-S', '/tmp/userctl']).controlpath).toBe('/tmp/userctl')
