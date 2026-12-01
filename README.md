@@ -354,7 +354,9 @@ says `redirectFailed: true` and one line says so.
   default 30 s), and the target is parked. Every connection is a new one, with
   `ControlMaster=no` and `ControlPath=none`: a connection shared by your ssh config
   (`ControlMaster auto`, `ControlPersist`) keeps the keepalive of the call that made it, or none,
-  and would wait for a frozen target forever. Its connect is bounded by `answerMs` too.
+  and would wait for a frozen target forever. Its connect is bounded by `answerMs` too. These options
+  come first on every ssh line, before your own `ssh` words: OpenSSH takes the first value of an
+  option, so a `-o ServerAliveInterval=0` or `-o ControlPath=...` of yours cannot undo them.
 - A run whose exit code or report does not come back (no report, a report that does not parse,
   a report of another vitest version, a lost connection) is RED and names the target. A target
   that exits non-zero with a report that has no failure is RED too.

@@ -383,7 +383,8 @@ describe("round 5, 7: dvitest's ssh options win over the user's own", () => {
     const g = effective(['ssh', '-F', '/dev/null', '-o', 'ServerAliveInterval=0', '-o', 'ServerAliveCountMax=99', '-o', 'ControlPath=/tmp/user-%C', '-o', 'ControlMaster=auto', '-o', 'ConnectTimeout=600', '-o', 'BatchMode=no'])
     expect(g.serveraliveinterval).toBe('3')
     expect(g.serveralivecountmax).toBe('3')
-    expect(g.controlpath).toBe('none')
+    // `ssh -G` prints no controlpath line for `none`
+    expect(g.controlpath ?? 'none').toBe('none')
     expect(g.controlmaster).toBe('false')
     expect(g.connecttimeout).toBe('9')
     expect(g.batchmode).toBe('yes')

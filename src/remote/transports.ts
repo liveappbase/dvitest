@@ -68,12 +68,19 @@ export const keepaliveBoundMs = (answerMs: number): number => 4 * period(answerM
 /** The connect bound of `answerMs`, in whole seconds (at least 1). */
 const connectSecs = (answerMs: number) => Math.max(1, Math.ceil(answerMs / 1000))
 
-/** The ssh command and its options for every call: the user's words, no prompt, the keepalive, a
- *  bounded connect, and NO SHARED CONNECTION: a master the user's config made (ControlMaster,
- *  ControlPersist) keeps its own keepalive, or none, and a call through it ignores this one's. The
- *  options come before the host, so they win over the user's config. */
-export const sshLine = (t: Target, answerMs: number): string[] => [
-  ...sshWords(t),
+/** The ssh command and its options for every call: no prompt, the keepalive, a bounded connect,
+ *  and NO SHARED CONNECTION: a master the user's config made (ControlMaster, ControlPersist) keeps
+ *  its own keepalive, or none, and a call through it ignores this one's. OpenSSH takes the FIRST
+ *  value of an option, so these come right after the program, BEFORE the user's own words: a
+ *  user's `-o ServerAliveInterval=0` or `-o ControlPath=...` cannot undo them (and they come before
+ *  the host, so they win over the user's config file too). Every ssh dvitest starts gets this line:
+ *  the probe, the history push, rsync's, the run, and rtest's own (RTEST_SSH). */
+export const sshLine = (t: Target, answerMs: number): string[] => {
+  const [program, ...words] = sshWords(t)
+  return [program!, ...mandatory(answerMs), ...words]
+}
+
+const mandatory = (answerMs: number): string[] => [
   '-o',
   'BatchMode=yes',
   ...keepalive(answerMs),
