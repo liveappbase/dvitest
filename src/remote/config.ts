@@ -10,7 +10,11 @@
 //
 // CI IS THE LAPTOP'S: a config may pick its files from `CI` (and vitest itself acts on it), so the
 // target's `CI` is this machine's value, or unset when it is unset here, whatever the target's own
-// environment says (rtest's server sets CI=true).
+// environment says (rtest's server sets CI=true). vitest reads CI through std-env's `isCI`, which is
+// also true when a CI PROVIDER's variable is set (BUILDKITE, JENKINS_URL, GITHUB_ACTIONS, ...): each
+// provider variable that is not set here is unset there too (CI_PROVIDER_VARS, std-env's own list,
+// pinned by a census), and what vitest derives from isCI (allowOnly, the snapshot update mode) is
+// passed from here explicitly (script.ts).
 //
 // THE USER'S SSH WORDS ARE AN ALLOWLIST (`sshWordProblem`), read the way ssh reads them (getopt: an
 // option letter may carry its value in the same word or take the next one, and letters may be
@@ -29,6 +33,22 @@ import { isAbsolute, posix } from 'node:path'
 import type { RemoteOptions, Target } from './types.js'
 
 export const BASE_ENV: readonly string[] = ['TZ', 'LANG', 'LC_ALL', 'NO_COLOR', 'FORCE_COLOR', 'TERM']
+/** The variables std-env (4.3) reads to name a CI provider; any one set makes its `isCI` true (a
+ *  few make it false: they name a provider that is not CI). A census pins this list to the installed
+ *  std-env (remote-round7.test.ts). */
+export const CI_PROVIDER_VARS: readonly string[] = [
+  'APPVEYOR', 'AWS_APP_ID', 'SYSTEM_TEAMFOUNDATIONCOLLECTIONURI', 'INPUT_AZURE_STATIC_WEB_APPS_API_TOKEN', 'AC_APPCIRCLE', 'bamboo_planKey',
+  'BITBUCKET_COMMIT', 'BITRISE_IO', 'BUDDY_WORKSPACE_ID', 'BUILDKITE', 'CIRCLECI', 'CIRRUS_CI', 'CF_PAGES', 'WORKERS_CI', 'K_SERVICE',
+  'CLOUD_RUN_JOB', 'CODEBUILD_BUILD_ARN', 'CF_BUILD_ID', 'DRONE', 'DRONE_BUILD_EVENT', 'DSARI', 'GITHUB_ACTIONS', 'GITLAB_CI',
+  'CI_MERGE_REQUEST_ID', 'GO_PIPELINE_LABEL', 'LAYERCI', 'JENKINS_URL', 'HUDSON_URL', 'MAGNUM', 'NETLIFY', 'NETLIFY_LOCAL', 'NEVERCODE',
+  'RENDER', 'SAILCI', 'SEMAPHORE', 'SCREWDRIVER', 'SHIPPABLE', 'TDDIUM', 'STRIDER', 'TEAMCITY_VERSION', 'TRAVIS', 'NOW_BUILDER', 'VERCEL',
+  'VERCEL_ENV', 'APPCENTER_BUILD_ID', 'CODESANDBOX_SSE', 'CODESANDBOX_HOST', 'STACKBLITZ', 'STORMKIT', 'CLEAVR', 'ZEABUR',
+  'CODESPHERE_APP_ID', 'RAILWAY_PROJECT_ID', 'RAILWAY_SERVICE_ID', 'DENO_DEPLOY', 'DENO_DEPLOYMENT_ID', 'FIREBASE_APP_HOSTING', 'EO_PAGES_CI',
+]
+
+/** The CI provider variables that are not set here: the target script unsets each of them. */
+export const providersNotSet = (env: Record<string, string | undefined>): string[] => CI_PROVIDER_VARS.filter((n) => env[n] === undefined)
+
 export const CREDENTIAL_NAME = /TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|SESSION/i
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const TARGET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -140,8 +160,10 @@ export function targetEnv(o: RemoteOptions, t: Target, env: Record<string, strin
     if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || typeof v !== 'string') continue
     out.set(n, v)
   }
-  // CI is this machine's, whatever the target's own values say (the script unsets it when absent)
+  // CI is this machine's, whatever the target's own values say (the script unsets it when absent),
+  // and so is every CI provider variable that is not set here
   out.delete('CI')
   if (env.CI !== undefined) out.set('CI', env.CI)
+  for (const n of providersNotSet(env)) out.delete(n)
   return [...out]
 }

@@ -3,7 +3,9 @@
 //
 // 1. All its own output goes to stderr; stdout is kept for ONE thing, the result tar at the end.
 // 2. THE ENV ALLOWLIST is exported first, so a target's own values (a PATH) apply to every step.
-//    `CI` is this machine's, and is unset when it is unset here.
+//    `CI` is this machine's, and is unset when it is unset here; so is every CI provider variable
+//    std-env reads (config.ts). What vitest derives from CI is this machine's too: the snapshot
+//    update mode resolved here is exported, and allowOnly is on the command line.
 // 3. PREFLIGHT: the Node.js major version and the tools the project requires. A target that does
 //    not have them is NOT READY: exit 125 with one line, before the run starts, so the run moves.
 // 4. HISTORY: `.git` is rebuilt from the pushed history (a transport never sends `.git`): HEAD is
@@ -35,6 +37,10 @@ export interface ScriptParts {
   localTop: string
   /** The command, from `node` on: each word may hold `localTop`. */
   command: string[]
+  /** What vitest derives from CI, as resolved here, so the target's environment cannot change it:
+   *  allowOnly (on the command line), the snapshot update mode (UPDATE_SNAPSHOT), and the CI
+   *  provider variables that are not set here (unset there). */
+  ci?: { allowOnly?: boolean; updateSnapshot?: 'new' | 'none'; unset?: readonly string[] }
 }
 
 /** Quote for a POSIX shell. */
@@ -71,6 +77,10 @@ export function targetScript(p: ScriptParts): string {
   for (const [n, v] of p.env) lines.push(`export ${n}=${q(v)}`)
   // CI is this machine's (config.ts): unset when it is not set here, whatever the target set
   if (!p.env.some(([n]) => n === 'CI')) lines.push('unset CI')
+  const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+  const unset = (p.ci?.unset ?? []).filter((n) => NAME.test(n))
+  if (unset.length > 0) lines.push(`unset ${unset.join(' ')}`)
+  if (p.ci?.updateSnapshot !== undefined) lines.push(`export UPDATE_SNAPSHOT=${q(p.ci.updateSnapshot)}`)
   if (p.requires.node !== undefined) {
     const want = q(String(p.requires.node))
     lines.push(
@@ -107,7 +117,8 @@ export function targetScript(p: ScriptParts): string {
   }
   if (p.install !== undefined && p.install.trim() !== '') lines.push(`( ${p.install}\n) || notready 'the install command failed'`)
   lines.push('export DVITEST_ROLE=target DVITEST_RUN="$RUN"')
-  lines.push(`${p.command.map((w) => mapWord(w, p.localTop)).join(' ')} --reporter=default --reporter=blob --outputFile.blob="$O/blob/blob.json"`)
+  const only = p.ci?.allowOnly === undefined ? '' : p.ci.allowOnly ? ' --allowOnly' : ' --no-allowOnly'
+  lines.push(`${p.command.map((w) => mapWord(w, p.localTop)).join(' ')}${only} --reporter=default --reporter=blob --outputFile.blob="$O/blob/blob.json"`)
   lines.push(
     'rc=$?',
     `printf '%s\\n' "$rc" > "$O/rc"`,
@@ -120,11 +131,13 @@ export function targetScript(p: ScriptParts): string {
 
 /** Options whose output stays here: the target runs the blob reporter only. */
 const LOCAL_ONLY_OPTS = /^--(reporter|reporters|outputFile)(\.|=|$)/
+/** allowOnly as given here: the script passes the value resolved here (one word, no value word). */
+const ALLOW_ONLY = /^--(no-)?allow-?[Oo]nly(=.*)?$/
 
 /**
  * The words after `node` for the target: the vitest (or dvitest) entry and the arguments this
  * process got, minus the reporter and outputFile options (the user's reporters run here, on the
- * merge). A bare `vitest` with no TTY ran in run mode, and gets `run` there.
+ * merge) and allowOnly (the script passes the value resolved here). A bare `vitest` with no TTY ran in run mode, and gets `run` there.
  */
 export function targetCommand(argv: readonly string[]): string[] {
   const [entry, ...rest] = argv.slice(1)
@@ -133,6 +146,10 @@ export function targetCommand(argv: readonly string[]): string[] {
   if (rest[0] !== 'run') out.push('run')
   while (i < rest.length) {
     const a = rest[i]!
+    if (ALLOW_ONLY.test(a)) {
+      i++
+      continue
+    }
     if (LOCAL_ONLY_OPTS.test(a)) {
       // `--reporter x`: its value goes too
       if (!a.includes('=') && i + 1 < rest.length && !rest[i + 1]!.startsWith('-')) i++

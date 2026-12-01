@@ -289,6 +289,31 @@ describe('round 7, C: the target vitest sees the CI settings of this machine', (
     expect(away.code, away.output).toBe(0)
   })
 
+  it('--allowOnly given here (CI=1): the target gets it once, and runs the .only file as here', async () => {
+    const dir = onlyDir()
+    const here = await runRemote(dir, { args: ['only.test', '--allowOnly'], env: { ...noCI(), CI: '1', DVITEST_LOCAL: '1' } })
+    const away = await runRemote(dir, { args: ['only.test', '--allowOnly'], env: { ...noCI(), CI: '1' } })
+    expect(here.code, here.output).toBe(0)
+    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    expect(away.code, away.output).toBe(0)
+  })
+
+  it('the script: the provider variables not set here are unset, the update mode is exported after the allowlist, allowOnly is on the command line; the user allowOnly words are not passed on', async () => {
+    const { targetCommand, targetScript } = await import('../src/remote/script.js')
+    expect(targetCommand(['/n/node', '/p/vitest.mjs', 'run', '--allowOnly', '--no-allowOnly', '--allow-only', '--allowOnly=false', 'tests/a'])).toEqual(['/p/vitest.mjs', 'run', 'tests/a'])
+    const s = targetScript({ run: 'r', up: '.', history: null, requires: {}, install: undefined, env: [['UPDATE_SNAPSHOT', 'none']], localTop: '/t', command: ['node', 'v'], ci: { allowOnly: false, updateSnapshot: 'new', unset: ['BUILDKITE', 'JENKINS_URL'] } })
+    expect(s).toContain('unset BUILDKITE JENKINS_URL')
+    expect(s.indexOf('export UPDATE_SNAPSHOT=new')).toBeGreaterThan(s.indexOf('export UPDATE_SNAPSHOT=none'))
+    expect(s).toMatch(/^node v --no-allowOnly --reporter=default /m)
+    expect(targetScript({ run: 'r', up: '.', history: null, requires: {}, install: undefined, env: [], localTop: '/t', command: ['node', 'v'], ci: { allowOnly: true } })).toMatch(/^node v --allowOnly --reporter=default /m)
+  })
+
+  it('targetEnv: a CI provider variable not set here is not passed, also when the target sets it; one set here and listed is', () => {
+    const t = { name: 'box', transport: 'ssh' as const, host: 'h', env: { BUILDKITE: 'true', JENKINS_URL: 'http://ci' } }
+    expect(config.targetEnv({ env: [] }, t, {})).toEqual([])
+    expect(config.targetEnv({ env: ['JENKINS_URL'] }, { ...t, env: {} }, { JENKINS_URL: 'http://here' })).toEqual([['JENKINS_URL', 'http://here']])
+  })
+
   it("the provider list is std-env's own (a census of the installed std-env)", () => {
     const text = readFileSync(join(REPO, 'node_modules', 'std-env', 'dist', 'index.mjs'), 'utf8')
     const table = /\[\["APPVEYOR"\].*?\]\];/s.exec(text)?.[0]

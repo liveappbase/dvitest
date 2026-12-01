@@ -27,7 +27,7 @@ import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
 import { queueConfig, type QueueConfig } from '../queue/config.js'
 import { recordAdmit } from '../queue/record.js'
-import { targetEnv } from './config.js'
+import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
 import { cacheDir, park, parkedUntil, parkKey } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
@@ -314,6 +314,9 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     const runId = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`
     const up = cwdRel === '' ? '.' : cwdRel.split(/[\\/]/).map(() => '..').join('/')
     const command = ['node', ...targetCommand(process.argv)]
+    // WHAT VITEST DERIVES FROM CI, as resolved here (config.ts, script.ts)
+    const update = vitest.config.snapshotOptions?.updateSnapshot
+    const ci = { allowOnly: vitest.config.allowOnly === true, updateSnapshot: update === 'new' || update === 'none' ? update : undefined, unset: providersNotSet(env) } as const
     const ctl = new AbortController()
     const onSignal = () => ctl.abort()
     // THE HISTORY: the snapshot of what was scanned and sent, on top of the remote branch's own
@@ -361,6 +364,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
               env: envOf.get(t.name) ?? [],
               localTop: g.top,
               command,
+              ci,
             }),
         },
         {
