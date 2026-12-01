@@ -81,6 +81,15 @@ const USER_DISCOVERY = new Set(['GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS
 /** The options of every git call in the user's repository: attributes from the work tree, never
  *  from a tree a config names (`attr.tree`; an empty value is no tree, and an old git ignores the
  *  key), so no filter attribute can be hidden from the shape check. */
+/** The variables that name the user's config and ignore files, as this process has them: the config
+ *  FILES above, and XDG_CONFIG_HOME (git's default global config and ignore file are under it). For
+ *  a child given a fixed environment that runs git in the user's repository (rtest's own git). */
+export function userConfigEnv(): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const k of [...USER_CONFIG_FILES, 'XDG_CONFIG_HOME']) if (process.env[k] !== undefined) env[k] = process.env[k]!
+  return env
+}
+
 export const USER_GIT: readonly string[] = ['-c', 'attr.tree=']
 
 /** This process's environment for a git call in the USER'S repository: no git variable of the

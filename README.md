@@ -238,20 +238,24 @@ Anything else stays here, and one line names the first item that failed:
    the path vitest found, read part by part: every link on it (the file, or a folder above it) must
    be sent, with a relative path that stays inside the tree, and so must the file it reaches. A link
    git ignores is not sent, even when the file it points to is; a link to a file outside the tree,
-   or one with an absolute path, would reach another file on the target, or none.
-4. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
+   or one with an absolute path, would reach another file on the target, or none. A `..` in a
+   link's path must climb out of a folder that holds a sent file (the target has no other folders).
+4. No sent link, on a test file's path or not, has an absolute path or a relative one that leaves
+   the tree: a test that imports a helper through it would import, on the target, whatever the
+   target has at that place.
+5. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
    `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
    `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
    message names it: `-S` and `-M` would share a connection that has no keepalive (a run on a
    target that freezes would never end), and a jump host (`-J`, `ProxyJump`) gets none of
    dvitest's options. Put a jump host in your ssh config instead.
-5. No project sets an `allowOnly` of its own that differs from the root's: the root's value goes
+6. No project sets an `allowOnly` of its own that differs from the root's: the root's value goes
    on the target's command line (see "What a target gets"), and vitest gives it to every project
    there.
-6. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
+7. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
    pick files from this checkout's changes and results, which a target does not have (its tree is
    clean at the snapshot).
-7. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
+8. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
    folder are not the queue folder (`DVITEST_QUEUE_DIR`) or inside it, because the queue folder
    may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
    config loads.
@@ -267,7 +271,8 @@ a run there of the same commit (a parity run) is the proof.
   (uncommitted changes included; a deleted file is not sent) and the untracked files git does not
   ignore. Never an ignored file, never `.git`. The list is copied into a folder of its own, that
   copy is what the send check reads, and that copy is what the transport sends: nothing else of
-  the tree. A link is sent as a link: what it points to outside the tree is not sent.
+  the tree. A link is sent as a link, and one that leaves the tree keeps the run here (item 4 of
+  the supported shape): what a link points to outside the tree is never sent.
 - A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here (this
   version sends none; one line names its path). One inside an ignored folder is not sent and does
   not stop the run.
@@ -418,7 +423,7 @@ says `redirectFailed: true` and one line says so.
   come first on every ssh line, before your own `ssh` words and before any config file: OpenSSH
   takes the first value of an option, so your ssh config (`ControlMaster`, `ControlPath`,
   `ServerAliveInterval 0`) cannot undo them. `-S` and `-M` are the exception (they set their value
-  each time), so they are not allowed in `ssh` (the supported shape, item 4). In the same way,
+  each time), so they are not allowed in `ssh` (the supported shape, item 5). In the same way,
   `ForwardAgent=no` and `ClearAllForwardings=yes` come first: your agent and your ports are never
   forwarded to a target, whatever your ssh config says (a shared target could use your agent
   while a run is there).

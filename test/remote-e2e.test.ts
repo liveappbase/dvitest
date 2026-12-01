@@ -7,8 +7,8 @@
 //   the fixture's test is RED on the target, and GREEN reverted.
 // - cell 3: no local globalSetup and no local slot; the target ran the globalSetup and holds the
 //   slot in its own queue; one local row, `remote: "box"`.
-// - cell 6, SEND: an untracked file, a modified tracked file and a link inside arrive; an ignored
-//   `.env` and an ignored folder do not; a link to a file outside the tree arrives as a link only.
+// - cell 6, SEND: an untracked file, a modified tracked file and a link inside arrive (as a link);
+//   an ignored `.env` and an ignored folder do not.
 //   No canary of what must not arrive is in the run folder or the transport's mirror. CONTROL: the
 //   canary of the untracked file IS found (the search works).
 // - cells 7 and P2-1: an untracked `.env`, or notes holding a token, keep the run here, and their
@@ -33,8 +33,9 @@
 //   modified tracked `.npmrc` with an `_authToken` each keep the run here (one line names it; the
 //   probe never ran there; no canary in the mirror). CONTROL, one run that goes: a staged plain file,
 //   a modified plain file and a tracked file an ignore pattern matches arrive with their content; a nested repository inside an ignored
-//   folder, an ignored file, an ignored file with a backslash in its name, and the content behind a
-//   tracked link to a file outside the tree do not; the link arrives as a link.
+//   folder, an ignored file, and an ignored file with a backslash in its name do not. ROUND 9: a
+//   tracked link to a file outside the tree that holds a token keeps the run here, and the token is
+//   not on the target.
 // - KEEPALIVE: a target that freezes after `started` (the container paused) ends the run RED within
 //   the bound health.answerMs gives, naming the target, which is then parked. CONTROL: a quiet test
 //   longer than that bound on a target that answers is GREEN. Every ssh the transport starts
@@ -178,7 +179,7 @@ describe.skipIf(kinds.length === 0)('remote e2e (DVITEST_E2E)', () => {
 
     it('cell 6: what arrives, what does not, and no canary of the rest in the run folder or the mirror', async () => {
       const id = Math.random().toString(16).slice(2, 10)
-      const C = { untracked: `c4u${id}`, modified: `c4m${id}`, env: `c4e${id}`, ignoredDir: `c4i${id}`, outside: `c4o${id}` }
+      const C = { untracked: `c4u${id}`, modified: `c4m${id}`, env: `c4e${id}`, ignoredDir: `c4i${id}` }
       const dir = fresh()
       writeFileSync(join(dir, '.gitignore'), `${read(join(dir, '.gitignore'))}.env\n`)
       git(dir, 'commit', '-qam', 'ignore .env')
@@ -189,10 +190,7 @@ describe.skipIf(kinds.length === 0)('remote e2e (DVITEST_E2E)', () => {
       writeFileSync(join(dir, '.env'), `X=${C.env}\n`)
       mkdirSync(join(dir, 'ignored'))
       writeFileSync(join(dir, 'ignored', 'file.txt'), `${C.ignoredDir}\n`)
-      const outside = tempDir()
-      writeFileSync(join(outside, 'far.txt'), `${C.outside}\n`)
       symlinkSync('notes/untracked.txt', join(dir, 'link-in'))
-      symlinkSync(join(outside, 'far.txt'), join(dir, 'link-out'))
       // the probe names each canary REVERSED, so its own text never matches a search for one
       const rev = (x: string) => JSON.stringify([...x].reverse().join(''))
       const un = (x: string) => `${rev(x)}.split('').reverse().join('')`
@@ -206,13 +204,9 @@ it('the tree is as sent', () => {
   expect(readFileSync('tests/b.test.mjs', 'utf8')).toContain(${un(C.modified)})
   expect(lstatSync('link-in').isSymbolicLink()).toBe(true)
   expect(readFileSync('link-in', 'utf8')).toContain(${un(C.untracked)})
-  expect(lstatSync('link-out').isSymbolicLink()).toBe(true)
-  // on another machine the link dangles; on this one (an sshd here) it points to the same file,
-  // and the search below does not follow it
-  if (${JSON.stringify(kind !== 'ssh-local')}) expect(existsSync('link-out')).toBe(false)
   expect(existsSync('.env')).toBe(false)
   expect(existsSync('ignored')).toBe(false)
-  for (const c of [${un(C.env)}, ${un(C.ignoredDir)}, ${un(C.outside)}]) {
+  for (const c of [${un(C.env)}, ${un(C.ignoredDir)}]) {
     const hits = execFileSync('bash', ['-c', 'grep -rl --exclude-dir=node_modules --exclude-dir=.git -- "$0" . || true', c], { encoding: 'utf8' }).trim()
     expect(hits, c).toBe('')
   }
@@ -225,7 +219,7 @@ it('the tree is as sent', () => {
       const r = await runE2E(dir, ['tests/probe.test.mjs'])
       expect(r.code, r.output).toBe(0)
       wentAway(r)
-      for (const c of [C.env, C.ignoredDir, C.outside]) expect(found(c), c).toBe('')
+      for (const c of [C.env, C.ignoredDir]) expect(found(c), c).toBe('')
       // CONTROL: the search finds what was sent (rtest keeps its mirror; the ssh transport keeps
       // nothing, so there the probe test's own search is the control)
       if (kind === 'rtest') expect(found(C.untracked)).not.toBe('')
@@ -454,18 +448,24 @@ it('marks a target run', () => { if (process.env.DVITEST_ROLE === 'target') appe
       await stays(dir, seen, /\.npmrc \(name: \.npmrc\)/, [tok])
     })
 
-    it('round 1, CONTROL: what goes arrives; what is ignored, and the content behind a link, does not', async () => {
-      const C = { staged: `e2sp${rid()}`, modified: `e2md${rid()}`, nested: `e2ni${rid()}`, log: `e2lg${rid()}`, bs: `e2bs${rid()}`, kept: `e2kp${rid()}` }
+    it('round 9: a tracked link to a file outside the tree that holds a token keeps the run here, and the token is not on the target', async () => {
       const tok = GHTOK()
       const { dir, seen } = withSeen()
-      writeFileSync(join(dir, 'config.ini'), 'name=x\n')
       const outside = tempDir()
       writeFileSync(join(outside, 'far.txt'), `${tok}\n`)
       symlinkSync(join(outside, 'far.txt'), join(dir, 'link-tok'))
+      commitAll(dir, 'a link out of the tree')
+      await stays(dir, seen, /dvitest: this run stays here — a sent link's text is absolute or leaves the git work tree.*: link-tok\./, [tok])
+    })
+
+    it('round 1, CONTROL: what goes arrives; what is ignored does not', async () => {
+      const C = { staged: `e2sp${rid()}`, modified: `e2md${rid()}`, nested: `e2ni${rid()}`, log: `e2lg${rid()}`, bs: `e2bs${rid()}`, kept: `e2kp${rid()}` }
+      const { dir, seen } = withSeen()
+      writeFileSync(join(dir, 'config.ini'), 'name=x\n')
       // a TRACKED file that an ignore pattern matches (added with -f): it is sent like any other
       writeFileSync(join(dir, 'kept.log'), `${C.kept}\n`)
       git(dir, 'add', '-f', 'kept.log')
-      commitAll(dir, 'config, a link and a forced file')
+      commitAll(dir, 'config and a forced file')
       writeFileSync(join(dir, 'config.ini'), `name=${C.modified}\n`)
       writeFileSync(join(dir, 'staged.txt'), `${C.staged}\n`)
       git(dir, 'add', 'staged.txt')
@@ -486,8 +486,7 @@ it('the tree is as sent', () => {
   expect(existsSync('ignored')).toBe(false)
   expect(existsSync('debug.log')).toBe(false)
   expect(existsSync('a\\\\b.log')).toBe(false)
-  expect(lstatSync('link-tok').isSymbolicLink()).toBe(true)
-  for (const c of [${un(`${C.nested}a`)}, ${un(`${C.nested}b`)}, ${un(C.log)}, ${un(C.bs)}, ${un(tok)}]) {
+  for (const c of [${un(`${C.nested}a`)}, ${un(`${C.nested}b`)}, ${un(C.log)}, ${un(C.bs)}]) {
     const hits = execFileSync('bash', ['-c', 'grep -rl --exclude-dir=node_modules --exclude-dir=.git -- "$0" . || true', c], { encoding: 'utf8' }).trim()
     expect(hits, c).toBe('')
   }
@@ -498,7 +497,7 @@ it('the tree is as sent', () => {
       expect(r.code, r.output).toBe(0)
       wentAway(r)
       expect(seen()).toBe('seen')
-      for (const c of [`${C.nested}a`, `${C.nested}b`, C.log, C.bs, tok]) expect(found(c), c).toBe('')
+      for (const c of [`${C.nested}a`, `${C.nested}b`, C.log, C.bs]) expect(found(c), c).toBe('')
       // CONTROL: the search finds what was sent (rtest keeps its mirror; the ssh transport keeps
       // nothing, so there the probe's own checks are the control)
       if (kind === 'rtest') expect(found(C.staged)).not.toBe('')

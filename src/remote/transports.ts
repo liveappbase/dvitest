@@ -9,9 +9,11 @@
 // that folder, copies it into a private run folder, runs the script there behind the server's own
 // queue, and deletes the run folder at the end. The mirror STAYS on the server for the next run:
 // that is why the send check runs before any call. rtest asks git what to leave out; it is pointed
-// at the tree's own git (GIT_DIR, and GIT_WORK_TREE = the staged folder), so it leaves out nothing
-// of the list (with no git, rtest reads `.gitignore` files itself, and would drop a tracked file
-// that a pattern matches).
+// at the tree's own git (GIT_DIR, and GIT_WORK_TREE = the staged folder), with the user's config
+// and ignore files as the send list read them (`userConfigEnv`), so it leaves out nothing of the
+// list (with no git, rtest reads `.gitignore` files itself, and would drop a tracked file that a
+// pattern matches). What it leaves out it also deletes from the mirror (`--delete-excluded`), so a
+// file it ignored is MISSING there, never an old copy.
 //
 // SSH: rsync sends the staged folder into a fresh run folder under `dir` (default ~/.dvitest/runs).
 // The run script goes over the session's stdin into a file only the user can read, next to the
@@ -56,7 +58,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { shellQuote } from './script.js'
-import { OWN_CONFIG, ownEnv, USER_GIT, USER_GIT_ENV, userEnv } from './store.js'
+import { OWN_CONFIG, ownEnv, USER_GIT, USER_GIT_ENV, userConfigEnv, userEnv } from './store.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
 
 const sshWords = (t: Target): string[] => t.ssh ?? ['ssh']
@@ -254,7 +256,9 @@ export function rtestTransport(): Transport {
       mkdirSync(cwd, { recursive: true })
       const env: NodeJS.ProcessEnv = {
         ...childEnv(),
-        // rtest's own git calls read the real history too (store.ts)
+        // rtest's own git reads the user's config and ignore files as the send list did, and the
+        // real history too (store.ts)
+        ...userConfigEnv(),
         ...USER_GIT_ENV,
         GIT_DIR: gitDir,
         GIT_WORK_TREE: r.send.dir,

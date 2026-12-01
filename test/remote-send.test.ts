@@ -15,7 +15,8 @@
 //   With NO remote branch every listed file is scanned, committed ones too (a committed `.env`
 //   keeps the run here), and one line says so; CONTROL: the same tree with no secret goes.
 // - An ignored file is never sent (also one with a backslash in its name); a tracked link to a
-//   file outside the tree arrives as a link, and the file's content does not.
+//   file outside the tree that holds a token keeps the run here, naming the link (round 9), and
+//   nothing is sent.
 // - THE POLICY PER TARGET: each target is asked before its first transport call; a refused target
 //   is skipped and the next is asked; all refused: the run is refused, one row. CONTROL: t1
 //   admits: one call.
@@ -492,7 +493,7 @@ describe('what is never sent, and links', () => {
     expect(holding(sent, `n-${c}`)).toEqual(['notes.txt'])
   })
 
-  it('a tracked link to a file outside the tree that holds a token arrives as a link, and the token does not', async () => {
+  it('a tracked link to a file outside the tree that holds a token keeps the run here, naming the link, and nothing is sent', async () => {
     const tok = GH()
     const outside = tempDir()
     writeFileSync(join(outside, 'far.txt'), `${tok}\n`)
@@ -502,10 +503,9 @@ describe('what is never sent, and links', () => {
     commit(dir, 'a link')
     pushed(dir)
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
-    expect(r.calls).toEqual(['probe t1', 'run t1'])
-    const sent = runDir(dir)
-    expect(lstatSync(join(sent, 'link-out')).isSymbolicLink()).toBe(true)
-    expect(holding(sent, tok)).toEqual([])
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/this run stays here — a sent link's text is absolute or leaves the git work tree.*: link-out\./)
+    expect(r.output).not.toContain(tok)
   })
 })
 

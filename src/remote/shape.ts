@@ -14,7 +14,11 @@
 //     vitest GLOBBED, part by part (`specPath`): every LINK on it (the file itself, or a folder) must
 //     be sent, with relative text that stays inside the tree, and the file it reaches must be sent
 //     too. A link git ignores is not on the target, and a link that leaves the tree reaches there
-//     whatever the target has at that place (or nothing).
+//     whatever the target has at that place (or nothing). A part of a link's text that a later `..`
+//     climbs out of must be a folder that holds a sent file: the target has no other folders.
+// (h) LINKS, checked right after (c): no sent link, on a test file's path or not, whose text is
+//     absolute or climbs out of the tree (read as `specPath` reads it). A test that imports a helper
+//     through one would import, on the target, whatever the target has at that place.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -57,9 +61,22 @@ export const globbedPath = (p: string): string => join(realPath(dirname(p)), bas
  *  - `in`: to `rel`, every link on the way followed, each one sent, relative, inside the tree;
  *  `spelled` is the path as vitest globbed it, from the top (no link followed);
  *  - `outside`: the path is not under the tree at all;
- *  - `link`: through `link` (relative to the top), a link that is not sent, or whose text is
- *    absolute or leaves the tree (`leaves`). */
-export type SpecPath = { kind: 'outside' } | ({ kind: 'in'; rel: string } | { kind: 'link'; link: string; why: 'not sent' | 'leaves' }) & { spelled: string }
+ *  - `link`: through `link` (relative to the top), a link that is not sent, whose text is absolute
+ *    or leaves the tree (`leaves`), or whose text climbs out of a folder that holds no sent file
+ *    (`unsent folder`: it is not on the target, so the path does not resolve there). */
+export type SpecPath = { kind: 'outside' } | ({ kind: 'in'; rel: string } | { kind: 'link'; link: string; why: 'not sent' | 'leaves' | 'unsent folder' }) & { spelled: string }
+
+const sentFolders = new WeakMap<ReadonlySet<string>, Set<string>>()
+/** Every folder that holds a sent file, at any depth (relative to the top). */
+function foldersOf(sent: ReadonlySet<string>): Set<string> {
+  let out = sentFolders.get(sent)
+  if (out === undefined) {
+    out = new Set()
+    for (const s of sent) for (let at = s.lastIndexOf('/'); at > 0; at = s.lastIndexOf('/', at - 1)) out.add(s.slice(0, at))
+    sentFolders.set(sent, out)
+  }
+  return out
+}
 
 /** Read `p` (a test file's absolute path as vitest globbed it) part by part from the tree at `top`
  *  (a real path): the folder above it that IS the top (by real path; the first from the root, so a
@@ -82,6 +99,9 @@ export function specPath(top: string, p: string, sent: ReadonlySet<string>, real
       if (c === '.') continue
       if (c === '..') {
         if (done.length === 0) return { kind: 'link', link: lastLink, why: 'leaves', spelled }
+        // every part in `done` is a folder, or nothing (a link was replaced by its text): the
+        // target has it only when it holds a sent file
+        if (!foldersOf(sent).has(done.join('/'))) return { kind: 'link', link: lastLink, why: 'unsent folder', spelled }
         done.pop()
         continue
       }
@@ -107,7 +127,7 @@ export function specPath(top: string, p: string, sent: ReadonlySet<string>, real
   return { kind: 'link', link: lastLink, why: 'leaves', spelled }
 }
 
-export type ShapeItem = 'history' | 'tree' | 'specs' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
+export type ShapeItem = 'history' | 'tree' | 'specs' | 'links' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
 
 export interface ShapeFacts {
   /** Why the history is not a full one (store.ts `historyProblem`), or null. */
@@ -173,14 +193,14 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
     }
     const shown = at.spelled
     const named = at.kind === 'link' && at.link !== shown ? `${shown} (link ${at.link})` : shown
-    if (at.kind === 'link') (at.why === 'leaves' ? linked : missing).push(named)
+    if (at.kind === 'link') (at.why === 'not sent' ? missing : linked).push(named)
     else if (!sent.has(at.rel)) missing.push(named)
   }
   if (linked.length > 0) {
     const list = few(linked)
     return {
       item: 'specs',
-      line: `a test file is reached through a link whose text is absolute or leaves the git work tree, so the target would reach another file, or none: ${list}. Make the link relative and inside the tree, or run here.`,
+      line: `a test file is reached through a link whose text is absolute, leaves the git work tree, or climbs out of a folder that is not sent, so the target would reach another file, or none: ${list}. Make the link relative and inside the tree, or run here.`,
       journal: `specs through a link: ${list}`,
     }
   }
@@ -190,6 +210,26 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
   if (missing.length > 0) {
     const list = few(missing)
     return { item: 'specs', line: `a test file is not sent (git ignores it, or it is not in the tree as git lists it): ${list}. Track it, or run here.`, journal: `specs not sent: ${list}` }
+  }
+  const leaving: string[] = []
+  for (const s of f.sent) {
+    let isLink = false
+    try {
+      isLink = lstatSync(join(f.top, s)).isSymbolicLink()
+    } catch {
+      // gone since the list was made: no link
+    }
+    if (!isLink) continue
+    const at = specPath(f.top, join(f.top, s), sent, real)
+    if (at.kind === 'link' && at.why === 'leaves') leaving.push(s)
+  }
+  if (leaving.length > 0) {
+    const list = few(leaving)
+    return {
+      item: 'links',
+      line: `a sent link's text is absolute or leaves the git work tree, so on the target it reaches another file, or none: ${list}. Make the link relative and inside the tree, or run here.`,
+      journal: `links leave the tree: ${list}`,
+    }
   }
   for (const [name, words] of f.ssh) {
     const why = sshWordProblem((words ?? ['ssh']).slice(1))
