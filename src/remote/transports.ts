@@ -29,6 +29,13 @@
 // through it ignores this one's, so every call says ControlMaster=no and ControlPath=none (rtest's
 // own sharing is off as well, RTEST_NO_MUX).
 //
+// THE ENVIRONMENT OF EVERY CHILD (`childEnv`): ssh, rsync, the history push and rtest are started
+// with a FIXED list of this machine's variables (CHILD_ENV), never with this process's whole
+// environment: ssh sends what its config names (the stock client config has `SendEnv LANG LC_*`,
+// and a stock sshd takes them), and an option on the command line cannot take that back, since the
+// config adds its SendEnv after. With the variables not there, there is nothing to send. What a run
+// on the target gets is the script's own allowlist (config.ts), set there.
+//
 // CTRL-C: the run's signal makes the transport stop the run on the target and wait for it: rtest
 // closes the session's stdin and the server stops the run's process group; the ssh transport's
 // wrapper does the same when its stdin closes.
@@ -53,6 +60,19 @@ import { OWN_CONFIG, ownEnv, USER_GIT_ENV, userEnv } from './store.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
 
 const sshWords = (t: Target): string[] => t.ssh ?? ['ssh']
+
+/** The variables of this machine every child of a transport gets: where its programs, home and temp
+ *  folder are, who the user is, and how to reach the ssh agent (XDG_RUNTIME_DIR: an `IdentityAgent`
+ *  in the ssh config may name a socket under it). Never LANG or LC_*: the target script sets those
+ *  from its own allowlist. */
+export const CHILD_ENV: readonly string[] = ['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR']
+
+/** The environment of a child of a transport: the fixed list as it is here, then `extra`. */
+export function childEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const k of CHILD_ENV) if (process.env[k] !== undefined) env[k] = process.env[k]
+  return { ...env, ...extra }
+}
 
 /** One keepalive period for `answerMs`: a third of it, at least 1 s. */
 const period = (answerMs: number) => Math.max(1, Math.ceil(answerMs / 3000))
@@ -108,7 +128,7 @@ function exec(
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(cmd, args, { cwd: o.cwd, env: o.env ?? process.env, stdio: [o.keepStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+      child = spawn(cmd, args, { cwd: o.cwd, env: o.env ?? childEnv(), stdio: [o.keepStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
     } catch (e) {
       resolve({ code: 127, stdout: Buffer.alloc(0), stderr: String(e) })
       return
@@ -198,7 +218,7 @@ async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResu
   if (r.history === null) return null
   const refs = [`+${r.history.head}:refs/dvitest/${r.run}/head`, ...(r.history.base === null ? [] : [`+${r.history.base.sha}:refs/dvitest/${r.run}/base`])]
   // FROM THE STORE, never the user's repository; nothing of the user's config decides what goes
-  const env = ownEnv({ GIT_SSH_COMMAND: sshLine(t, r.answerMs).map(shellQuote).join(' ') })
+  const env = ownEnv({ GIT_SSH_COMMAND: sshLine(t, r.answerMs).map(shellQuote).join(' ') }, childEnv())
   const pushed = await exec('git', ['--git-dir', r.history.repo, ...OWN_CONFIG, ...PUSH_CONFIG, 'push', '-q', '--no-verify', '--no-follow-tags', '--no-signed', `${t.host!}:${r.gitDir}`, ...refs], {
     env,
     signal: r.signal,
@@ -206,13 +226,6 @@ async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResu
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
   if (pushed.code !== 0) return notReady(r, `the history push failed (${pushed.stderr.trim().split('\n').pop() ?? pushed.code})`, pushed.code === 255 ? 255 : 125)
   return null
-}
-
-/** This process's environment without git's own variables: a transport sets the ones it means. */
-function envWithoutGit(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_')) env[k] = v
-  return env
 }
 
 export function rtestTransport(): Transport {
@@ -234,7 +247,7 @@ export function rtestTransport(): Transport {
       const cwd = join(r.send.dir, relative(r.top, r.cwd))
       mkdirSync(cwd, { recursive: true })
       const env: NodeJS.ProcessEnv = {
-        ...envWithoutGit(),
+        ...childEnv(),
         // rtest's own git calls read the real history too (store.ts)
         ...USER_GIT_ENV,
         GIT_DIR: gitDir,

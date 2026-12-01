@@ -16,7 +16,9 @@
 // - cell 8, HISTORY: a test that reads git history passes there; CONTROL: with no history, it fails.
 // - cell 9, ENV: a listed plain name arrives, an unlisted one does not. ROUND 7: an unlisted LC_
 //   variable holding a token (the stock ssh client config sends LANG LC_*) does not; CONTROL: a
-//   listed LC_ variable arrives, and with a token value keeps the run here.
+//   listed LC_ variable arrives, and with a token value keeps the run here. With no SSH_AUTH_SOCK here,
+//   an IdentityAgent in the ssh config still reaches the agent (the fixed list of a child's variables
+//   keeps what ssh needs).
 // - cell 4: the connection killed after `started` is RED and names the target.
 // - cell 5: a target without a required tool is not ready: the run runs here and says why;
 //   CONTROL: a tool it has lets the run go.
@@ -319,7 +321,31 @@ it('sees the listed names only', () => {
       wentAway(r)
       const kept = await runE2E(dir, ['tests/env.test.mjs'], { LC_C4_PLAIN: token })
       expect(kept.output).toMatch(/this run stays here, not on target "box" — a variable's value looks like a credential: LC_C4_PLAIN \(/)
-      expect(kept.output).not.toContain(token)
+      // the run is the local one, whose own test prints what it compared; dvitest's lines name no value
+      expect(kept.output.split('\n').filter((l) => l.startsWith('dvitest:')).join('\n')).not.toContain(token.slice(0, 12))
+    })
+
+    it('round 7, B: with no SSH_AUTH_SOCK here, an IdentityAgent in the ssh config (-F) still reaches the agent, and the run goes', async () => {
+      const words = (t.target as { ssh: string[] }).ssh
+      const key = words[words.indexOf('-i') + 1]!
+      const here = tempDir()
+      const sock = join(here, 'agent.sock')
+      const started = execFileSync('ssh-agent', ['-a', sock, '-s'], { encoding: 'utf8' })
+      const pid = Number(/SSH_AGENT_PID=(\d+)/.exec(started)?.[1])
+      try {
+        execFileSync('ssh-add', ['-q', key], { env: { PATH: process.env.PATH, SSH_AUTH_SOCK: sock }, stdio: 'ignore' })
+        // only the public key is named: the private key can come from the agent alone
+        const cfg = join(here, 'ssh_config')
+        writeFileSync(cfg, `Host *\n  IdentityAgent "${sock}"\n  IdentityFile "${key}.pub"\n  IdentitiesOnly yes\n`)
+        const port = words[words.indexOf('-p') + 1]!
+        const ssh = [words[0]!, '-p', port, '-F', cfg, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR']
+        const dir = fresh({ target: { ssh } })
+        const r = await runE2E(dir, GREEN, { SSH_AUTH_SOCK: undefined } as unknown as Record<string, string>)
+        expect(r.code, r.output).toBe(0)
+        wentAway(r)
+      } finally {
+        if (pid > 0) process.kill(pid, 'SIGTERM')
+      }
     })
 
     it('cell 5: a required tool missing: not ready, the run runs here and says why; CONTROL: a tool it has', async () => {

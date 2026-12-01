@@ -62,11 +62,11 @@ export const USER_GIT_ENV: Readonly<Record<string, string>> = { GIT_GRAFT_FILE: 
 /** This process's environment for a git call in the USER'S repository: the real history only. */
 export const userEnv = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({ ...process.env, ...USER_GIT_ENV, ...extra })
 
-/** This process's environment with none of git's own variables, the user's global and system git
- *  config shut out, no prompt, no grafts and no replace refs; then `extra`. */
-export function ownEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+/** This process's environment (or `from`) with none of git's own variables, the user's global and
+ *  system git config shut out, no prompt, no grafts and no replace refs; then `extra`. */
+export function ownEnv(extra: Record<string, string> = {}, from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_')) env[k] = v
+  for (const [k, v] of Object.entries(from)) if (!k.startsWith('GIT_')) env[k] = v
   return { ...env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', ...USER_GIT_ENV, ...extra }
 }
 

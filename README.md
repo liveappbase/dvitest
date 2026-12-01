@@ -301,6 +301,10 @@ a run there of the same commit (a parity run) is the proof.
   folders). `CI` is always this machine's: set to the same value, or unset when it is unset here
   (also when the target sets it, as rtest's server does), because a config may pick its files from
   it, and vitest acts on it too.
+- Nothing else of this machine's environment travels: `ssh`, `rsync`, the history push and the
+  rtest client are started with only `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `SSH_AUTH_SOCK`
+  and `XDG_RUNTIME_DIR`, so an ssh config that sends variables (the stock `SendEnv LANG LC_*`)
+  has none to send. An `IdentityAgent` in your ssh config still works.
 - Values can still be seen by other users of either machine: rtest passes the script (and so the
   values) as a command-line argument, which `ps` shows here and on the target. The ssh transport
   sends the script over the connection into a file only the user can read, so on the target it is
