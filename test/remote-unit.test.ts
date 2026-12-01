@@ -310,6 +310,8 @@ function input(targets: Target[], into: string): RemoteInput {
     cwd: '/local/top',
     run: 'r1',
     script: () => 'true',
+    // the fake reports list no test file, and neither does this
+    expected: [],
     history: null,
     gitDir: () => '/g',
     localVersion: VERSION,
@@ -408,10 +410,16 @@ describe('cell 4: the result rules', () => {
     expect(read({ 'blob/blob.json': goodBlob(), top: '/t' })).toMatchObject({ ok: false, why: expect.stringMatching(/exit code/) })
   })
   it("the target's root is rewritten to the local root in the report", () => {
-    const r = read({ 'blob/blob.json': JSON.stringify([['1', '2'], VERSION, '/target/top/tests/a.test.mjs']), rc: '0\n', top: '/target/top' })
+    const r = read({ 'blob/blob.json': JSON.stringify([['1', '3'], VERSION, '/target/top/tests/a.test.mjs', ['4'], { filepath: '2', projectName: '5' }, '']), rc: '0\n', top: '/target/top' })
     if (!r.ok) throw new Error(r.why)
     expect(readFileSync(join(r.blobDir, 'blob.json'), 'utf8')).toContain('/local/top/tests/a.test.mjs')
     expect(readFileSync(join(r.blobDir, 'blob.json'), 'utf8')).not.toContain('/target/top')
+    // round 7: the files it lists, rewritten too
+    expect(r.files).toEqual([{ project: '', file: '/local/top/tests/a.test.mjs' }])
+  })
+
+  it('round 7: a report that does not list its files the way vitest 5 writes them is not whole', () => {
+    expect(read({ 'blob/blob.json': JSON.stringify([['1', '2'], VERSION, '/target/top/tests/a.test.mjs']), rc: '0\n', top: '/target/top' })).toEqual({ ok: false, why: 'the test report blob.json does not list its test files' })
   })
 })
 

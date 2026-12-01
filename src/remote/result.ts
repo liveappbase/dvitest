@@ -9,13 +9,26 @@
 // another vitest version, or no exit code each makes the result unusable, and the caller turns
 // that into a RED run that names the target.
 //
+// THE FILES. The report lists the test files the target ran (each with its project); after the
+// paths are rewritten they are compared with the files vitest resolved here (`fileSetProblem`): a
+// file missing on either side makes the run RED, so the verdict always covers the files it would
+// cover here (a config that picks files from a variable the target does not get, a link the target
+// does not have). A report that does not list its files is not whole.
+//
 // THE PATHS. The report names the target's paths; each is rewritten to the local root, so the
 // local reporters print the same paths as a local run. Both roots are written as JSON string
 // content before they are replaced, so a path with a `"` or a backslash stays valid JSON.
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
+import { globbedPath, realPath } from './shape.js'
 
-export type Result = { ok: true; blobDir: string; rc: number } | { ok: false; why: string }
+/** A test file of a run: its project's name ('' for the root project) and its path. */
+export interface RanFile {
+  project: string
+  file: string
+}
+
+export type Result = { ok: true; blobDir: string; rc: number; files: RanFile[] } | { ok: false; why: string }
 
 const BLOB_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -74,6 +87,52 @@ export function blobVersion(text: string): string | null {
   return typeof version === 'string' && /^\d+\.\d+\.\d+/.test(version) ? version : null
 }
 
+/** The test files a blob report lists (vitest writes it with `flatted`: every object and string is
+ *  an index into the top array), or null when it lists none the way vitest 5 writes them. */
+export function blobFiles(text: string): RanFile[] | null {
+  let v: unknown
+  try {
+    v = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(v) || !Array.isArray(v[0])) return null
+  const top = v
+  const at = (x: unknown): unknown => (typeof x === 'string' && /^\d+$/.test(x) ? top[Number(x)] : undefined)
+  const files = at(v[0][1])
+  if (!Array.isArray(files)) return null
+  const out: RanFile[] = []
+  for (const ref of files) {
+    const f = at(ref) as Record<string, unknown> | undefined
+    if (f === null || typeof f !== 'object') return null
+    const file = at(f.filepath)
+    const project = f.projectName === undefined ? '' : at(f.projectName)
+    if (typeof file !== 'string' || typeof project !== 'string') return null
+    out.push({ project, file })
+  }
+  return out
+}
+
+const few = (xs: readonly string[]) => (xs.length <= 3 ? xs.join(', ') : `${xs.slice(0, 3).join(', ')} and ${xs.length - 3} more`)
+
+/** Why the test files the target ran (`there`) are not the files resolved here (`here`), or null.
+ *  A file is its project and its path from the top as vitest globbed it (`globbedPath`). */
+export function fileSetProblem(top: string, here: readonly RanFile[], there: readonly RanFile[]): string | null {
+  const root = realPath(top)
+  const key = (f: RanFile) => `${f.project}\0${relative(root, globbedPath(f.file)).split(sep).join('/')}`
+  const show = (k: string) => {
+    const [project, rel] = k.split('\0') as [string, string]
+    return project === '' ? rel : `${rel} (project ${project})`
+  }
+  const a = new Set(here.map(key))
+  const b = new Set(there.map(key))
+  const onlyHere = [...a].filter((k) => !b.has(k)).sort().map(show)
+  const onlyThere = [...b].filter((k) => !a.has(k)).sort().map(show)
+  if (onlyHere.length === 0 && onlyThere.length === 0) return null
+  const lists = [onlyHere.length > 0 ? `here only: ${few(onlyHere)}` : '', onlyThere.length > 0 ? `there only: ${few(onlyThere)}` : ''].filter(Boolean).join('; ')
+  return `the target ran other test files than here (${lists}). A config that picks its files from a variable the target does not get does this: list the variable in env, or run here with DVITEST_LOCAL=1`
+}
+
 /** A string as the content of a JSON string (no quotes around it). */
 const asJson = (s: string): string => JSON.stringify(s).slice(1, -1)
 
@@ -88,6 +147,7 @@ export function readResult(tar: Buffer, into: string, localVersion: string, loca
   if (targetTop === undefined || !targetTop.startsWith('/')) return { ok: false, why: 'the target did not say where its tree was' }
   const blobDir = join(into, 'blob')
   mkdirSync(blobDir, { recursive: true, mode: 0o700 })
+  const ran: RanFile[] = []
   for (const [name, body] of blobs) {
     let text = body.toString('utf8')
     const version = blobVersion(text)
@@ -96,7 +156,10 @@ export function readResult(tar: Buffer, into: string, localVersion: string, loca
     // the report is JSON: each root is matched and written as JSON string content (a `"` or a
     // backslash in a path is escaped there)
     if (targetTop !== localTop) text = text.split(asJson(targetTop)).join(asJson(localTop))
+    const files = blobFiles(text)
+    if (files === null) return { ok: false, why: `the test report ${name.slice(5)} does not list its test files` }
+    ran.push(...files)
     writeFileSync(join(blobDir, name.slice(5)), text)
   }
-  return { ok: true, blobDir, rc: Number(rcText) }
+  return { ok: true, blobDir, rc: Number(rcText), files: ran }
 }

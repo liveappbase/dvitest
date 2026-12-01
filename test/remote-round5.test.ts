@@ -237,6 +237,8 @@ const input = (targets: Target[]): RemoteInput => ({
   cwd: '/local/top',
   run: 'r1',
   script: () => 'true',
+  // the fake reports list no test file, and neither does this
+  expected: [],
   history: null,
   gitDir: () => '/g',
   localVersion: VERSION,
@@ -386,13 +388,16 @@ describe("round 5, 7: dvitest's ssh options win over the user's own", () => {
 })
 
 describe('round 5, 8: paths in the report are rewritten as JSON string content', () => {
-  const blobNaming = (path: string) => JSON.stringify([['1', '2'], VERSION, `${path}/tests/a.test.mjs`])
+  // a blob as vitest writes it (flatted): the root's second item is the file list, its one file names
+  // the path at index 2
+  const blobNaming = (path: string) => JSON.stringify([['1', '3'], VERSION, `${path}/tests/a.test.mjs`, ['4'], { filepath: '2', projectName: '5' }, ''])
   it('a local checkout path with a quote and a backslash: the report parses and names it', () => {
     const local = '/local/my "odd\\ checkout'
     const r = readResult(tarOf({ 'blob/blob.json': blobNaming('/target/top'), rc: '0\n', top: '/target/top' }), tempDir(), VERSION, local)
     if (!r.ok) throw new Error(r.why)
     const v = JSON.parse(readFileSync(join(r.blobDir, 'blob.json'), 'utf8')) as unknown[]
     expect(v[2]).toBe(`${local}/tests/a.test.mjs`)
+    expect(r.files).toEqual([{ project: '', file: `${local}/tests/a.test.mjs` }])
   })
   it('a target path with a quote is rewritten too', () => {
     const target = '/work/runs/a "b'

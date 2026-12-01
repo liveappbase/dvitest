@@ -20,9 +20,9 @@
 //
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative } from 'node:path'
+import { basename, join, relative } from 'node:path'
 import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
 import { queueConfig, type QueueConfig } from '../queue/config.js'
@@ -34,7 +34,7 @@ import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanStaged, scanValues, stageSend, type SendList, type SendSet } from './sendcheck.js'
-import { supportedShape } from './shape.js'
+import { globbedPath, realPath, supportedShape } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
@@ -47,6 +47,8 @@ interface VitestLike {
   globTestSpecifications: (filters?: string[]) => Promise<TestSpecification[]>
   /** Public since vitest 3: forget the spec lists globbed so far. */
   clearSpecificationsCache?: (moduleId?: string) => void
+  /** Internal (vitest 5.1): the specs of this run's --shard, as vitest picks them before it runs. */
+  _shardSpecifications?: (specs: TestSpecification[]) => Promise<TestSpecification[]>
   onClose: (fn: () => void) => void
 }
 
@@ -113,24 +115,6 @@ async function localSlotFree(opts: { queue?: RemoteOptions & { dir?: string } } 
 }
 
 const say = (line: string) => process.stderr.write(`${line}\n`)
-
-/** The real path of `p`: of its nearest folder that exists, with the rest joined on (a folder made
- *  later compares as it will be). */
-function realPath(p: string): string {
-  let at = p
-  const rest: string[] = []
-  while (!existsSync(at)) {
-    const up = dirname(at)
-    if (up === at) return p
-    rest.unshift(basename(at))
-    at = up
-  }
-  try {
-    return join(realpathSync(at), ...rest)
-  } catch {
-    return p
-  }
-}
 
 /** The file filters of this process's vitest command line, or null when it cannot be read. */
 export function cliFilters(argv: readonly string[]): string[] | null {
@@ -271,7 +255,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     nested: list.nested,
     filters: attrs,
     top: realPath(g.top),
-    specs: all.map((s) => realPath(s.moduleId)),
+    specs: all.map((s) => globbedPath(s.moduleId)),
     sent: list.files,
     ssh: choice.targets.map((t) => [t.name, t.ssh] as const),
     selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),
@@ -282,6 +266,18 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     run.keepHere(failed.journal)
     return
   }
+  // THE FILES THE TARGET MUST RUN: the resolved specs, after --shard as vitest applies it before a run
+  let ran: TestSpecification[] = all
+  if (vitest.config.shard) {
+    try {
+      if (typeof vitest._shardSpecifications !== 'function') throw new Error('this vitest does not say which files a shard picks')
+      ran = await vitest._shardSpecifications(all)
+    } catch (e) {
+      say(`dvitest: this run stays here — the files of its --shard could not be known here (${(e as Error).message.split('\n')[0]})`)
+      return
+    }
+  }
+  const expected = ran.map((s) => ({ project: s.project.name, file: s.moduleId }))
   const stage = await openStage(cache, g.top, g.key)
   const into = mkdtempSync(join(tmpdir(), 'dvitest-result-'))
   let keepInto = false
@@ -353,6 +349,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
           send: { dir: set.dir, files: set.files },
           gitDir: (t: Target) => defaultGitDir(t, g.key),
           localVersion: vitest.version,
+          expected,
           into,
           script: (t: Target) =>
             targetScript({

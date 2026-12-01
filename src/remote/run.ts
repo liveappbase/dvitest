@@ -15,8 +15,10 @@
 // - THE TRANSPORT'S STATUS COUNTS WITH A WHOLE REPORT: 255 (connection) and 124 (timeout) are RED,
 //   and so is any other non-zero status when the run's own exit code is 0.
 // - A TRANSPORT THAT THROWS is one more failure: before the start the run moves, after it RED.
+// - THE SAME FILES: a whole report whose test files are not the files resolved here (`expected`:
+//   after the filters and --shard) is RED, and the line names the files (result.ts).
 import { ANSWER_MS, PARK_MS } from './health.js'
-import { readResult } from './result.js'
+import { fileSetProblem, readResult, type RanFile } from './result.js'
 import type { Fields } from '../queue/record.js'
 import type { RemoteOptions, Target, Transport, TransportResult, TransportRun } from './types.js'
 
@@ -34,6 +36,8 @@ export interface RemoteInput {
   send: TransportRun['send']
   gitDir: (t: Target) => string
   localVersion: string
+  /** The test files vitest resolved here, after the filters and --shard: the target must run these. */
+  expected: readonly RanFile[]
   /** Where the result is read into. */
   into: string
 }
@@ -184,6 +188,8 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     if (res.code !== 0 && r.rc === 0) {
       return { kind: 'red', target: t.name, why: `the transport ended with exit code ${res.code}, and the run's own exit code was 0`, ms, fields: asked.fields }
     }
+    const other = fileSetProblem(i.top, i.expected, r.files)
+    if (other !== null) return { kind: 'red', target: t.name, why: other, ms, fields: asked.fields }
     return { kind: 'merged', target: t.name, blobDir: r.blobDir, rc: r.rc, ms, fields: asked.fields }
   }
   if (!admitted && refused !== null) return { kind: 'refused', message: refused.refuse!, fields: refused.fields }

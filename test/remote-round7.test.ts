@@ -29,6 +29,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileS
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import * as config from '../src/remote/config.js'
+import { fileSetProblem } from '../src/remote/result.js'
 import type { TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, fixtureEnv, normalize, REPO, runArgs, tempDir } from './support/fixture.js'
@@ -142,6 +143,19 @@ describe('round 7, A: the verdict covers the same files here and there', () => {
     expect(n).toBeLessThan(3)
     expect(away.code).toBe(here.code)
     expect(away.json).toEqual(here.json)
+  })
+})
+
+describe('round 7, A: the line of a file-set mismatch', () => {
+  it('names up to three files each way, with the project when there is one; CONTROL: the same set in another order is no mismatch', () => {
+    const top = tempDir()
+    const f = (rel: string, project = '') => ({ project, file: join(top, rel) })
+    const here = ['a', 'b', 'c', 'd', 'e', 'same'].map((n) => f(`t/${n}.test.ts`))
+    const there = [f('t/same.test.ts'), f('t/x.test.ts', 'web')]
+    expect(fileSetProblem(top, here, there)).toMatch(/^the target ran other test files than here \(here only: t\/a\.test\.ts, t\/b\.test\.ts, t\/c\.test\.ts and 2 more; there only: t\/x\.test\.ts \(project web\)\)\./)
+    expect(fileSetProblem(top, here, [...here].reverse())).toBeNull()
+    // the same path in another project is another file
+    expect(fileSetProblem(top, [f('t/a.test.ts', 'p1')], [f('t/a.test.ts', 'p2')])).toMatch(/here only: t\/a\.test\.ts \(project p1\); there only: t\/a\.test\.ts \(project p2\)/)
   })
 })
 

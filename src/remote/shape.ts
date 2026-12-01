@@ -10,7 +10,9 @@
 // (b) TREE: no path with a `filter` attribute other than `lfs`, and no nested repository or
 //     submodule git does not ignore (their files could be neither scanned nor sent as listed).
 // (c) SPECS: every test file vitest resolved here is in the list that is sent: a file git ignores,
-//     or one outside the git work tree, would run here and not there.
+//     or one outside the git work tree, would run here and not there. A spec is compared by the path
+//     vitest GLOBBED (its folders resolved, never its last part): a link git ignores, to a tracked
+//     file, is not sent, and the target would not glob it.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -20,8 +22,31 @@
 //
 // The merge base being an ancestor of the remote sha by real parents is checked in the store, as a
 // guard behind (a) (sendcheck.ts).
-import { isAbsolute, relative } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { sshWordProblem } from './config.js'
+
+/** The real path of `p`: of its nearest folder that exists, with the rest joined on (a folder made
+ *  later compares as it will be). */
+export function realPath(p: string): string {
+  let at = p
+  const rest: string[] = []
+  while (!existsSync(at)) {
+    const up = dirname(at)
+    if (up === at) return p
+    rest.unshift(basename(at))
+    at = up
+  }
+  try {
+    return join(realpathSync(at), ...rest)
+  } catch {
+    return p
+  }
+}
+
+/** The path of a test file AS VITEST GLOBBED IT: its folders resolved (the same tree reached by
+ *  another spelling compares equal), its last part as it is (a link is the link, not its target). */
+export const globbedPath = (p: string): string => join(realPath(dirname(p)), basename(p))
 
 export type ShapeItem = 'history' | 'tree' | 'specs' | 'ssh' | 'selection' | 'folders'
 
@@ -34,7 +59,7 @@ export interface ShapeFacts {
   filters: readonly (readonly [string, string])[]
   /** The top of the git work tree (a real path). */
   top: string
-  /** Every test file vitest resolved here (real paths). */
+  /** Every test file vitest resolved here (`globbedPath`). */
   specs: readonly string[]
   /** The files that are sent, relative to `top`. */
   sent: readonly string[]

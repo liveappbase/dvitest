@@ -234,7 +234,8 @@ Anything else stays here, and one line names the first item that failed:
 2. No file with a `filter` attribute other than `lfs`, and no nested repository or submodule that
    git does not ignore (more in "What a target gets" and "The send check").
 3. Every test file vitest finds here is in the list that is sent: a test file git ignores, or one
-   outside the git work tree (`--dir`, `--root` above it), would run here and not there.
+   outside the git work tree (`--dir`, `--root` above it), would run here and not there. A file is
+   the path vitest found: a link git ignores is not sent, even when the file it points to is.
 4. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
    `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
    `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
@@ -364,8 +365,13 @@ Your `policy` is asked for EACH target before anything is sent to it, with `ctx.
 target it refuses gets nothing, and the next target is asked; when every target is refused, the run
 is refused (one `refused` row), and nothing leaves. On the target, the policy is asked again, as
 for a local run there (`DVITEST_ROLE=target` is set). The file count the route and the policy see
-is counted before the plugins after dvitest() have run: such a plugin can change which files run,
-but not the route or the count the policy saw.
+is counted before the plugins after dvitest() have run.
+
+A run whose test files differ between here and the target is RED: the files the target ran (its
+report) must be the files vitest resolved here, after the filters and `--shard`, and one line names
+up to three files each way. A config that picks its files from a variable the target does not get
+does this (list the variable in `env`, or run here with `DVITEST_LOCAL=1`), and so does a plugin
+after dvitest() that changes which files run.
 
 If a vitest version ran the run here although the plugin redirected it into the merge, the row
 says `redirectFailed: true` and one line says so.
