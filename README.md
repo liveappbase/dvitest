@@ -356,6 +356,10 @@ says `redirectFailed: true` and one line says so.
 - A run whose exit code or report does not come back (no report, a report that does not parse,
   a report of another vitest version, a lost connection) is RED and names the target. A target
   that exits non-zero with a report that has no failure is RED too.
+- The transport's own status counts, also when a whole report came back: a lost connection (ssh's
+  255; the target is parked) or a timeout is RED, and so is any other non-zero status when the
+  run's own exit code is 0. A transport that fails with an error moves the run before it started,
+  and makes it RED (naming the target) after.
 - The target's run folder is removed when the run ends. At the next start, the ssh transport
   removes a run folder whose run is gone, and one that never started (the connection was lost
   after the sync) once it is an hour old; rtest's own janitor does the same for rtest.

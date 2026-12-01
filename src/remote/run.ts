@@ -12,10 +12,13 @@
 //   back is the result; a result that is not whole is RED and names the target, never green and
 //   never skipped. A connection lost after the start (the keepalive gave up, exit 255) parks the
 //   target too.
+// - THE TRANSPORT'S STATUS COUNTS WITH A WHOLE REPORT: 255 (connection) and 124 (timeout) are RED,
+//   and so is any other non-zero status when the run's own exit code is 0.
+// - A TRANSPORT THAT THROWS is one more failure: before the start the run moves, after it RED.
 import { ANSWER_MS, PARK_MS } from './health.js'
 import { readResult } from './result.js'
 import type { Fields } from '../queue/record.js'
-import type { RemoteOptions, Target, Transport, TransportRun } from './types.js'
+import type { RemoteOptions, Target, Transport, TransportResult, TransportRun } from './types.js'
 
 export interface RemoteInput {
   opts: RemoteOptions
@@ -120,31 +123,44 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     let seen = false
     let tail = ''
     let notReady = ''
-    const res = await tr.run({
-      target: t,
-      run: i.run,
-      top: i.top,
-      cwd: i.cwd,
-      script: i.script(t),
-      history: t.history === false ? null : i.history,
-      send: i.send,
-      answerMs,
-      gitDir: i.gitDir(t),
-      signal: d.signal,
-      onStderr: (chunk) => {
-        // the line can come in two chunks: keep the last partial line
-        const text = tail + chunk.toString('utf8')
-        const lines = text.split('\n')
-        tail = lines.pop() ?? ''
-        for (const l of lines) {
-          if (l.trim() === started) seen = true
-          const m = /dvitest: target not ready: (.*)$/.exec(l)
-          if (m) notReady = m[1]!
-        }
-        if (tail.trim() === started) seen = true
-        d.stderr(chunk)
-      },
-    })
+    let res: TransportResult
+    try {
+      res = await tr.run({
+        target: t,
+        run: i.run,
+        top: i.top,
+        cwd: i.cwd,
+        script: i.script(t),
+        history: t.history === false ? null : i.history,
+        send: i.send,
+        answerMs,
+        gitDir: i.gitDir(t),
+        signal: d.signal,
+        onStderr: (chunk) => {
+          // the line can come in two chunks: keep the last partial line
+          const text = tail + chunk.toString('utf8')
+          const lines = text.split('\n')
+          tail = lines.pop() ?? ''
+          for (const l of lines) {
+            if (l.trim() === started) seen = true
+            const m = /dvitest: target not ready: (.*)$/.exec(l)
+            if (m) notReady = m[1]!
+          }
+          if (tail.trim() === started) seen = true
+          d.stderr(chunk)
+        },
+      })
+    } catch (e) {
+      // A TRANSPORT THAT FAILS (throws) is classified as any other failure: before the start the
+      // run moves, after it the run is RED and names the target; never a retry after the start
+      if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
+      const msg = e instanceof Error ? e.message.split('\n')[0]! : String(e)
+      if (!seen) {
+        d.out(`dvitest: target "${t.name}" could not start the run (the transport failed: ${msg}) — ${next}`)
+        continue
+      }
+      return { kind: 'red', target: t.name, why: `the transport failed after the run started: ${msg}`, ms: d.now() - t0, fields: asked.fields }
+    }
     if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
     if (!seen) {
       const why = res.code === 125 ? `not ready${notReady === '' ? '' : `: ${notReady}`}` : res.code === 255 ? 'the connection failed' : `it ended with exit code ${res.code} before the run started`
@@ -154,14 +170,19 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     // STARTED: whatever comes back is the result; no other target is tried
     const r = readResult(res.stdout, i.into, i.localVersion, i.top)
     const ms = d.now() - t0
-    if (!r.ok) {
-      let lost = ''
-      if (res.code === 255) {
-        // the connection was lost (the keepalive gave up on a target that stopped answering)
-        d.park(t.name, d.now() + parkMs)
-        lost = `; the connection to the target was lost — parked for ${mins(parkMs)}`
-      } else if (res.code === 124) lost = '; the transport timed out'
-      return { kind: 'red', target: t.name, why: `${r.why}${lost}`, ms, fields: asked.fields }
+    // THE TRANSPORT'S OWN STATUS counts, also when a whole report came back: a connection that
+    // failed (255: the keepalive gave up on a target that stopped answering; the target is parked)
+    // or a transport that timed out (124) is RED; so is any other non-zero status of a run whose
+    // own exit code is 0
+    let lost = ''
+    if (res.code === 255) {
+      d.park(t.name, d.now() + parkMs)
+      lost = `the connection to the target was lost — parked for ${mins(parkMs)}`
+    } else if (res.code === 124) lost = 'the transport timed out'
+    if (!r.ok) return { kind: 'red', target: t.name, why: `${r.why}${lost === '' ? '' : `; ${lost}`}`, ms, fields: asked.fields }
+    if (lost !== '') return { kind: 'red', target: t.name, why: `${lost} (a report came back, and is not used)`, ms, fields: asked.fields }
+    if (res.code !== 0 && r.rc === 0) {
+      return { kind: 'red', target: t.name, why: `the transport ended with exit code ${res.code}, and the run's own exit code was 0`, ms, fields: asked.fields }
     }
     return { kind: 'merged', target: t.name, blobDir: r.blobDir, rc: r.rc, ms, fields: asked.fields }
   }
