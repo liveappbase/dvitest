@@ -455,7 +455,7 @@ it('marks a target run', () => { if (process.env.DVITEST_ROLE === 'target') appe
       writeFileSync(join(outside, 'far.txt'), `${tok}\n`)
       symlinkSync(join(outside, 'far.txt'), join(dir, 'link-tok'))
       commitAll(dir, 'a link out of the tree')
-      await stays(dir, seen, /dvitest: this run stays here — a sent link's text is absolute or leaves the git work tree.*: link-tok\./, [tok])
+      await stays(dir, seen, /dvitest: this run stays here — a sent link does not keep to the link rule.*: link-tok \(absolute\)\./, [tok])
     })
 
     it('round 1, CONTROL: what goes arrives; what is ignored does not', async () => {

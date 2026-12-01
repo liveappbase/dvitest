@@ -30,7 +30,7 @@ import { prepareSend } from '../src/remote/sendcheck.js'
 import type { RemoteOptions, Target, Transport, TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
-import { tarOf } from './support/tar.js'
+import { NO_MODULES, tarOf } from './support/tar.js'
 
 afterAll(cleanupFixtures)
 
@@ -333,7 +333,7 @@ function rdeps(t: Transport, o: { parked?: Set<string>; parkLog?: [string, numbe
   }
 }
 
-const intact = () => tarOf({ 'blob/blob.json': goodBlob(), rc: '0\n', top: '/target/top' })
+const intact = () => tarOf({ 'blob/blob.json': goodBlob(), rc: '0\n', top: '/target/top', modules: NO_MODULES })
 
 describe('cell 5: a run moves only before it started', () => {
   for (const part of ['refused', 'not-ready', 'fail-before-start'] as const) {
@@ -391,8 +391,12 @@ describe('cell 4: the result rules', () => {
   const read = (files: Record<string, string>) => readResult(tarOf(files), tempDir(), VERSION, '/local/top')
 
   it('CONTROL: an intact result is used, with its exit code', () => {
-    const r = read({ 'blob/blob.json': goodBlob(), rc: '1\n', top: '/target/top' })
+    const r = read({ 'blob/blob.json': goodBlob(), rc: '1\n', top: '/target/top', modules: NO_MODULES })
     expect(r).toMatchObject({ ok: true, rc: 1 })
+  })
+  it('no module list, or one that does not parse (round 10: the module net)', () => {
+    expect(read({ 'blob/blob.json': goodBlob(), rc: '0\n', top: '/target/top' })).toMatchObject({ ok: false, why: expect.stringMatching(/did not list the modules/) })
+    expect(read({ 'blob/blob.json': goodBlob(), rc: '0\n', top: '/target/top', modules: '{"modules":' })).toMatchObject({ ok: false, why: expect.stringMatching(/did not list the modules/) })
   })
   it('no report', () => {
     expect(read({ rc: '0\n', top: '/t' })).toMatchObject({ ok: false, why: expect.stringMatching(/report/) })
@@ -410,7 +414,7 @@ describe('cell 4: the result rules', () => {
     expect(read({ 'blob/blob.json': goodBlob(), top: '/t' })).toMatchObject({ ok: false, why: expect.stringMatching(/exit code/) })
   })
   it("the target's root is rewritten to the local root in the report", () => {
-    const r = read({ 'blob/blob.json': JSON.stringify([['1', '3'], VERSION, '/target/top/tests/a.test.mjs', ['4'], { filepath: '2', projectName: '5' }, '']), rc: '0\n', top: '/target/top' })
+    const r = read({ 'blob/blob.json': JSON.stringify([['1', '3'], VERSION, '/target/top/tests/a.test.mjs', ['4'], { filepath: '2', projectName: '5' }, '']), rc: '0\n', top: '/target/top', modules: NO_MODULES })
     if (!r.ok) throw new Error(r.why)
     expect(readFileSync(join(r.blobDir, 'blob.json'), 'utf8')).toContain('/local/top/tests/a.test.mjs')
     expect(readFileSync(join(r.blobDir, 'blob.json'), 'utf8')).not.toContain('/target/top')
@@ -419,7 +423,7 @@ describe('cell 4: the result rules', () => {
   })
 
   it('round 7: a report that does not list its files the way vitest 5 writes them is not whole', () => {
-    expect(read({ 'blob/blob.json': JSON.stringify([['1', '2'], VERSION, '/target/top/tests/a.test.mjs']), rc: '0\n', top: '/target/top' })).toEqual({ ok: false, why: 'the test report blob.json does not list its test files' })
+    expect(read({ 'blob/blob.json': JSON.stringify([['1', '2'], VERSION, '/target/top/tests/a.test.mjs']), rc: '0\n', top: '/target/top', modules: NO_MODULES })).toEqual({ ok: false, why: 'the test report blob.json does not list its test files' })
   })
 })
 
@@ -623,6 +627,7 @@ describe('round 1, P2-4: the result tar never writes outside its folder', () => 
       entry('blob/blob.json', goodBlob(), '0'),
       entry('rc', '0\n', '0'),
       entry('top', '/target/top\n', '0'),
+      entry('modules', NO_MODULES, '0'),
       Buffer.alloc(1024),
     ])
     const r = readResult(tar, into, VERSION, '/local/top')

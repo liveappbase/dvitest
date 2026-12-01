@@ -39,6 +39,11 @@
 //
 // The merge base being an ancestor of the remote sha by real parents is checked in the store, as a
 // guard behind (a) (sendcheck.ts).
+//
+// WHAT THE SHAPE DOES NOT CLOSE (README, "The supported shape"), both directions: an environment
+// variable set on one side only that changes which tests run (the same files run; a test skips on
+// one side), and a file read outside the tree by a plain path (fs reads, an externalized require).
+// A MODULE vite transforms from outside the tree is caught after the run (modules.ts).
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, posix, relative } from 'node:path'
 import { sshWordProblem } from './config.js'

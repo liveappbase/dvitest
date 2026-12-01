@@ -264,10 +264,29 @@ Anything else stays here, and one line names the first item that failed:
    may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
    config loads.
 
-A gap this does not close: a test that IMPORTS a file git ignores because it is generated (built
-JavaScript, generated code) runs on the target against the target's own build of it, made by your
-`install` command, which can differ from yours. For a project that generates files, a run here and
-a run there of the same commit (a parity run) is the proof.
+THE MODULE NET, after the run: the target lists every module vite transformed for the run (from
+vitest's main process, so a worker that crashed cannot hide one), by its real path there, and sends
+the list back with the result. A module outside the target's tree that has no `node_modules` part
+of its path and is not vitest's or dvitest's own code makes the run RED; the line names up to three
+of them, as paths from the top of the tree. Move the file into the repository, or run here with
+`DVITEST_LOCAL=1`. It does not see a module vite leaves to node (vitest externalizes dependencies in
+`node_modules`), node's own loading of a dependency, or a plain file read.
+
+Gaps this does not close, both directions:
+
+- AN ENVIRONMENT VARIABLE SET ON ONE SIDE ONLY: one set here and not listed in `env`, or one the
+  target's own environment sets and this machine does not, that changes which tests run. The same
+  files run (that is checked), but a test that skips on one side (`it.skipIf(process.env.X)`, a
+  `describe.runIf`) does not run, and the verdict can differ. List the variable in `env`, or run
+  here (`DVITEST_LOCAL=1`).
+- A FILE READ OUTSIDE THE TREE BY A PLAIN PATH: `fs.readFileSync('../../shared/data.json')`, or a
+  module that vitest leaves to node (externalized) required from outside the tree. The target
+  reads its own file at that place, or none, and the module net does not see it. Move the file
+  into the repository, or run here.
+- A FILE GIT IGNORES BECAUSE IT IS GENERATED (built JavaScript, generated code): a test that
+  imports it runs on the target against the target's own build of it, made by your `install`
+  command, which can differ from yours. For a project that generates files, a run here and a run
+  there of the same commit (a parity run) is the proof.
 
 ### What a target gets
 

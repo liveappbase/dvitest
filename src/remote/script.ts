@@ -16,7 +16,8 @@
 // 5. The project's INSTALL command (not ready, 125, when it fails).
 // 6. The run itself in the TARGET ROLE (DVITEST_ROLE=target: it never
 //    routes again), with vitest's default reporter (on stderr, live) and the blob reporter.
-// 7. The result folder (exit code, the target's root, the blob) as a tar on stdout.
+// 7. The result folder (exit code, the target's root, the blob, and the list of modules the run
+//    loaded: modules.ts) as a tar on stdout.
 // Everything it writes stays under the run's folder.
 
 export interface ScriptParts {
@@ -116,14 +117,16 @@ export function targetScript(p: ScriptParts): string {
     )
   }
   if (p.install !== undefined && p.install.trim() !== '') lines.push(`( ${p.install}\n) || notready 'the install command failed'`)
-  lines.push('export DVITEST_ROLE=target DVITEST_RUN="$RUN"')
+  lines.push('export DVITEST_ROLE=target DVITEST_RUN="$RUN" DVITEST_MODULES="$O/modules"')
   const only = p.ci?.allowOnly === undefined ? '' : p.ci.allowOnly ? ' --allowOnly' : ' --no-allowOnly'
   lines.push(`${p.command.map((w) => mapWord(w, p.localTop)).join(' ')}${only} --reporter=default --reporter=blob --outputFile.blob="$O/blob/blob.json"`)
   lines.push(
     'rc=$?',
     `printf '%s\\n' "$rc" > "$O/rc"`,
     `printf '%s\\n' "$T" > "$O/top"`,
-    'tar -C "$O" -cf - rc top blob >&3',
+    // the module list (modules.ts) when the run wrote one: a result without it is not whole
+    'm=; [ -f "$O/modules" ] && m=modules',
+    'tar -C "$O" -cf - rc top blob $m >&3',
     'exit "$rc"',
   )
   return `${lines.join('\n')}\n`

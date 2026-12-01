@@ -19,9 +19,16 @@
 //   with a line. CONTROL: plain ignores, an empty answer, rtest is called.
 // - C, A LINK CHANGED WHILE STAGED: the staged links are compared with the links the shape check
 //   read; a difference keeps the run here. CONTROL: no change, no difference.
+// - D, THE MODULE NET (modules.ts): the target's main process lists the modules vite transformed
+//   for the run, and a module outside its tree (no node_modules part, not vitest's or dvitest's own)
+//   makes the run RED, named from the top. An import out of the tree that the target has with
+//   older content (green there, red here), and a setupFiles entry out of the tree, are RED.
+//   CONTROLS: an import inside the tree, and a dependency hoisted to a node_modules above the top,
+//   are green. Unit cells judge a list.
 import { mkdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
+import { moduleProblem } from '../src/remote/modules.js'
 import { listSend, stageSend } from '../src/remote/sendcheck.js'
 import { linksMoved, sentLinks, supportedShape, type ShapeFacts } from '../src/remote/shape.js'
 import type { TransportRun } from '../src/remote/types.js'
@@ -407,5 +414,77 @@ describe("round 10, B: rtest's git view of the staged folder", () => {
     expect(r.log).toMatch(/^ARGS=/m)
     expect(r.log).toMatch(/^IGNORED=$/m)
     expect(r.err).not.toMatch(/rtest's git ignores/)
+  })
+})
+
+describe('round 10, D: THE MODULE NET, a module the target loaded from outside its tree', () => {
+  /** A file next to the tree here, and an OLDER copy next to the target's run folder. */
+  const outsideBoth = (dir: string, file: string, here: string, there: string) => {
+    const name = `shared-${id()}`
+    put(join(dirname(dir), name, file), here)
+    put(join(dir, 'target-root', name, file), there)
+    return name
+  }
+
+  it('a test imports `../../shared-x/helper.mjs`, which the target has with OLDER content (green there, red here): the run is RED, naming the file from the top', async () => {
+    const dir = freshRemote()
+    const name = outsideBoth(dir, 'helper.mjs', `export const value = 'new'\n`, `export const value = 'old'\n`)
+    put(join(dir, 'tests', 'imp.test.mjs'), `import { it, expect } from 'vitest'\nimport { value } from '../../${name}/helper.mjs'\nit('the old helper', () => { expect(value).toBe('old') })\n`)
+    commit(dir, 'an import out of the tree')
+    const here = await runRemote(dir, { args: ['imp.test'], env: { DVITEST_LOCAL: '1' } })
+    const away = await runRemote(dir, { args: ['imp.test'] })
+    expect(here.code, here.output).toBe(1)
+    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    expect(away.code, away.output).toBe(1)
+    expect(away.output).toMatch(new RegExp(`the run loaded a module from outside the tree on the target: \\.\\./${name}/helper\\.mjs\\b.*DVITEST_LOCAL=1.*the run is RED`, 's'))
+    // no absolute path in the line
+    expect(away.output).not.toContain(join(dir, 'target-root', name))
+  })
+
+  it('a setupFiles entry out of the tree: the run is RED, naming it', async () => {
+    const dir = freshRemote()
+    const name = outsideBoth(dir, 'setup.mjs', `globalThis.__setup = 'here'\n`, `globalThis.__setup = 'there'\n`)
+    writeFileSync(join(dir, 'base.mjs'), `export const base = { include: ['tests/**/*.test.mjs'], globalSetup: ['./global-setup.mjs'], setupFiles: ['./setup-file.mjs', '../${name}/setup.mjs'] }\n`)
+    put(join(dir, 'tests', 's.test.mjs'), `import { it, expect } from 'vitest'\nit('the setup ran', () => { expect(typeof globalThis.__setup).toBe('string') })\n`)
+    commit(dir, 'a setup file out of the tree')
+    const away = await runRemote(dir, { args: ['s.test'] })
+    expect(away.calls).toEqual(['probe t1', 'run t1'])
+    expect(away.code, away.output).toBe(1)
+    expect(away.output).toMatch(new RegExp(`outside the tree on the target: \\.\\./${name}/setup\\.mjs\\b`))
+  })
+
+  it('CONTROL: an import inside the tree: the run goes, green', async () => {
+    const dir = freshRemote()
+    put(join(dir, 'lib', 'helper.mjs'), `export const value = 'old'\n`)
+    put(join(dir, 'tests', 'imp.test.mjs'), `import { it, expect } from 'vitest'\nimport { value } from '../lib/helper.mjs'\nit('the helper', () => { expect(value).toBe('old') })\n`)
+    commit(dir, 'an import inside')
+    const away = await runRemote(dir, { args: ['imp.test'] })
+    wentAway(away)
+    expect(away.code, away.output).toBe(0)
+  })
+
+  it('CONTROL: a dependency in a node_modules ABOVE the top (hoisted): the run goes, green', async () => {
+    const dir = freshRemote()
+    const pkg = `hoisted-${id()}`
+    // above the tree here, and above the target's run folder too (node walks up from both)
+    put(join(dirname(dir), 'node_modules', pkg, 'package.json'), JSON.stringify({ name: pkg, type: 'module', main: 'index.mjs' }))
+    put(join(dirname(dir), 'node_modules', pkg, 'index.mjs'), `export const value = 'dep'\n`)
+    put(join(dir, 'tests', 'dep.test.mjs'), `import { it, expect } from 'vitest'\nimport { value } from '${pkg}'\nit('the dependency', () => { expect(value).toBe('dep') })\n`)
+    commit(dir, 'a hoisted dependency')
+    const away = await runRemote(dir, { args: ['dep.test'] })
+    wentAway(away)
+    expect(away.code, away.output).toBe(0)
+  })
+})
+
+describe('round 10, D: judging the module list', () => {
+  const top = '/w/runs/r1'
+  it('outside the top, no node_modules part, not in an own folder: named from the top, three at most', () => {
+    const why = moduleProblem(top, { modules: ['/w/runs/shared/a.mjs', '/w/b.mjs', '/x/c.mjs', '/x/d.mjs', '/w/runs/r1/in.mjs'], own: [] })
+    expect(why).toMatch(/outside the tree on the target: \.\.\/shared\/a\.mjs, \.\.\/\.\.\/b\.mjs, \.\.\/\.\.\/\.\.\/x\/c\.mjs and 1 more\. .*DVITEST_LOCAL=1/)
+    expect(why).not.toMatch(/(^|\s)\//)
+  })
+  it('CONTROL: inside the top, a node_modules part (hoisted above the top too), and an own folder: nothing', () => {
+    expect(moduleProblem(top, { modules: ['/w/runs/r1/tests/a.test.mjs', '/w/node_modules/dep/index.mjs', '/opt/dvitest/dist/src/global-setup.js'], own: ['/opt/dvitest/dist/src'] })).toBeNull()
   })
 })

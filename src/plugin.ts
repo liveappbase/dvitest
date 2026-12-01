@@ -80,6 +80,7 @@ import type { Admission } from './queue/admit.js'
 import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
 import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields } from './queue/record.js'
 import { checkRemoteOptions } from './remote/config.js'
+import { writeModules } from './remote/modules.js'
 import { routeStart } from './remote/start.js'
 import type { RemoteOptions } from './remote/types.js'
 
@@ -719,7 +720,18 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
           // sending side reads this line: before it, a failure may move the run; after it, never.
           sayStarted()
         },
-        onTestRunEnd: (_modules: unknown, _errors: unknown, reason?: string) => run.onTestRunEnd(reason),
+        onTestRunEnd: (_modules: unknown, _errors: unknown, reason?: string) => {
+          // ON A TARGET: THE MODULE NET (remote/modules.ts), from this main process
+          // (a list that cannot be written is missing, and a result without it is RED)
+          if (process.env.DVITEST_ROLE === 'target' && process.env.DVITEST_MODULES) {
+            try {
+              writeModules(vitest as never, process.env.DVITEST_MODULES)
+            } catch {
+              // see above
+            }
+          }
+          return run.onTestRunEnd(reason)
+        },
       })
       if (prior === undefined) {
         vitest.onClose(() => hooked.get(vitest)?.run.close())

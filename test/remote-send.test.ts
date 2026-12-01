@@ -504,7 +504,7 @@ describe('what is never sent, and links', () => {
     pushed(dir)
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
     expect(r.calls).toEqual([])
-    expect(r.output).toMatch(/this run stays here — a sent link's text is absolute or leaves the git work tree.*: link-out\./)
+    expect(r.output).toMatch(/this run stays here — a sent link does not keep to the link rule.*: link-out \(absolute\)\./)
     expect(r.output).not.toContain(tok)
   })
 })

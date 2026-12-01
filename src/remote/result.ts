@@ -2,7 +2,7 @@
 // else (the target's own output goes to stderr). The folder holds `rc` (the exit code of vitest on
 // the target), `top` (the target's root of the tree) and `blob/` (vitest's blob report).
 //
-// THE TAR IS READ HERE, not by a tar program: only plain files named `rc`, `top` and `blob/<name>`
+// THE TAR IS READ HERE, not by a tar program: only plain files named `rc`, `top`, `modules` and `blob/<name>`
 // are taken, so what a target sends can never write outside the folder it is read into.
 //
 // A RESULT THAT IS NOT WHOLE IS NEVER GREEN: no report, a report that does not parse, a report of
@@ -20,6 +20,7 @@
 // content before they are replaced, so a path with a `"` or a backslash stays valid JSON.
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
+import { parseModules, type ModuleList } from './modules.js'
 import { globbedPath, realPath } from './shape.js'
 
 /** A test file of a run: its project's name ('' for the root project) and its path. */
@@ -28,7 +29,8 @@ export interface RanFile {
   file: string
 }
 
-export type Result = { ok: true; blobDir: string; rc: number; files: RanFile[] } | { ok: false; why: string }
+/** `top`: the target's root of the tree; `modules`: what the run loaded there (modules.ts). */
+export type Result = { ok: true; blobDir: string; rc: number; files: RanFile[]; top: string; modules: ModuleList } | { ok: false; why: string }
 
 const BLOB_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -161,5 +163,7 @@ export function readResult(tar: Buffer, into: string, localVersion: string, loca
     ran.push(...files)
     writeFileSync(join(blobDir, name.slice(5)), text)
   }
-  return { ok: true, blobDir, rc: Number(rcText), files: ran }
+  const modules = parseModules(files.get('modules')?.toString('utf8') ?? '')
+  if (modules === null) return { ok: false, why: 'the target did not list the modules the run loaded' }
+  return { ok: true, blobDir, rc: Number(rcText), files: ran, top: targetTop, modules }
 }

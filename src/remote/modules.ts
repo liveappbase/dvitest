@@ -1,0 +1,98 @@
+// THE MODULE NET: after a run on a target, which modules did it load from outside its tree?
+//
+// The send check proves what is SENT; it cannot see what a test reaches by a path that leaves the
+// tree (`import '../../shared/helper.mjs'`, a setupFiles entry above the root). On the target such
+// a path reaches whatever the target has at that place: an older copy, another project's file. So
+// the target's MAIN process, at the end of the run, lists every module vite transformed for it
+// (`listModules`: every vite server of the run, every environment's module graph; never the
+// workers, so a worker that crashed or was killed cannot hide a module), by REAL path on the
+// target, and the list comes home in the result tar (`modules`). It is judged HERE
+// (`moduleProblem`): a module whose real path is outside the target's top, has no `node_modules`
+// part, and is not inside vitest's or dvitest's own code folder makes the run RED. The line names
+// up to three paths RELATIVE to the top (no absolute path in the line or the journal) and says what
+// to do. A result with no list is not whole, and is RED too (result.ts).
+//
+// WHAT IT DOES NOT SEE: a module vite does not transform (an EXTERNALIZED one: vitest externalizes
+// node_modules, and a config can externalize more), node's own `require`/`import` of a dependency,
+// and every plain file read (`fs.readFileSync('../../x')`). Those are the gaps the README names.
+import { realpathSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/** What a target lists: the real paths of the modules it loaded, and its own code folders. */
+export interface ModuleList {
+  modules: string[]
+  own: string[]
+}
+
+const real = (p: string): string => {
+  try {
+    return realpathSync(p)
+  } catch {
+    return p
+  }
+}
+
+interface GraphLike {
+  idToModuleMap?: Map<string, { file?: string | null }>
+}
+interface ServerLike {
+  moduleGraph?: GraphLike
+  environments?: Record<string, { moduleGraph?: GraphLike }>
+}
+interface VitestModules {
+  vite?: ServerLike
+  projects?: { vite?: ServerLike }[]
+  config?: { root?: string }
+}
+
+/** The modules every vite server of the run transformed, by real path, and the own folders. */
+export function listModules(vitest: VitestModules): ModuleList {
+  const servers = [vitest.vite, ...(vitest.projects ?? []).map((p) => p.vite)].filter((s): s is ServerLike => s !== undefined)
+  const files = new Set<string>()
+  for (const s of servers) {
+    const graphs = [s.moduleGraph, ...Object.values(s.environments ?? {}).map((e) => e.moduleGraph)]
+    for (const g of graphs) for (const m of g?.idToModuleMap?.values() ?? []) if (typeof m.file === 'string' && isAbsolute(m.file)) files.add(m.file)
+  }
+  const own = [real(fileURLToPath(new URL('..', import.meta.url)))]
+  try {
+    own.push(real(dirname(createRequire(join(vitest.config?.root ?? process.cwd(), 'x.js')).resolve('vitest/package.json'))))
+  } catch {
+    // no vitest to resolve from the root: its modules have a node_modules part anyway
+  }
+  return { modules: [...new Set([...files].map(real))].sort(), own }
+}
+
+/** Write the list to `path` (on the target). */
+export function writeModules(vitest: VitestModules, path: string): void {
+  writeFileSync(path, JSON.stringify(listModules(vitest)))
+}
+
+/** The list a target sent, or null when it is not one. */
+export function parseModules(text: string): ModuleList | null {
+  let v: unknown
+  try {
+    v = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((s) => typeof s === 'string')
+  if (v === null || typeof v !== 'object') return null
+  const { modules, own } = v as Record<string, unknown>
+  return strings(modules) && strings(own) ? { modules, own } : null
+}
+
+const inside = (p: string, dir: string): boolean => {
+  const rel = relative(dir, p)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/** Why the run must be RED for the modules it loaded on the target (whose top is `top`), or null. */
+export function moduleProblem(top: string, list: ModuleList): string | null {
+  const out = list.modules.filter((m) => !inside(m, top) && !m.split(/[\\/]/).includes('node_modules') && !list.own.some((o) => inside(m, o)))
+  if (out.length === 0) return null
+  const shown = out.slice(0, 3).map((m) => relative(top, m).split(sep).join('/'))
+  const more = out.length > 3 ? ` and ${out.length - 3} more` : ''
+  return `the run loaded a module from outside the tree on the target: ${shown.join(', ')}${more}. The target has its own file at that place, or none. Move the file into the repository, or run here with DVITEST_LOCAL=1`
+}

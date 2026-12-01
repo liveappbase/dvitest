@@ -5,6 +5,9 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tempDir } from './fixture.js'
 
+/** The module list of a run that loaded nothing from outside its tree (remote/modules.ts). */
+export const NO_MODULES = '{"modules":[],"own":[]}'
+
 export function tarOf(files: Record<string, string>): Buffer {
   const dir = tempDir()
   for (const [name, text] of Object.entries(files)) {

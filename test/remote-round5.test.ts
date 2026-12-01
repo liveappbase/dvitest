@@ -42,7 +42,7 @@ import { fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { waitFor } from './support/queue.js'
 import { freshRemote, git, runRemote, startRemote, writeRemoteConfig } from './support/remote.js'
-import { tarOf } from './support/tar.js'
+import { NO_MODULES, tarOf } from './support/tar.js'
 
 let umask = 0
 beforeAll(() => {
@@ -123,7 +123,7 @@ it('waits until it is let go', async () => {
 
   it('the folder the report is read into', () => {
     const into = tempDir()
-    const r = readResult(tarOf({ 'blob/blob.json': goodBlob(), rc: '0\n', top: '/target/top' }), into, VERSION, '/local/top')
+    const r = readResult(tarOf({ 'blob/blob.json': goodBlob(), rc: '0\n', top: '/target/top', modules: NO_MODULES }), into, VERSION, '/local/top')
     expect(r).toMatchObject({ ok: true })
     expect(openFolders(into).open.filter((p) => p.includes('blob'))).toEqual([])
   })
@@ -224,7 +224,7 @@ function fake(parts: Record<string, Part>, log: string[]): Transport {
       r.onStderr(Buffer.from(`dvitest: started ${r.run}\n`))
       if (p === 'throw-after') throw new Error('the session broke')
       const { code, rc } = p === 'ok' ? { code: 0, rc: 0 } : p
-      return { code, stdout: tarOf({ 'blob/blob.json': goodBlob(), rc: `${rc}\n`, top: '/target/top' }) }
+      return { code, stdout: tarOf({ 'blob/blob.json': goodBlob(), rc: `${rc}\n`, top: '/target/top', modules: NO_MODULES }) }
     },
   }
 }
@@ -393,7 +393,7 @@ describe('round 5, 8: paths in the report are rewritten as JSON string content',
   const blobNaming = (path: string) => JSON.stringify([['1', '3'], VERSION, `${path}/tests/a.test.mjs`, ['4'], { filepath: '2', projectName: '5' }, ''])
   it('a local checkout path with a quote and a backslash: the report parses and names it', () => {
     const local = '/local/my "odd\\ checkout'
-    const r = readResult(tarOf({ 'blob/blob.json': blobNaming('/target/top'), rc: '0\n', top: '/target/top' }), tempDir(), VERSION, local)
+    const r = readResult(tarOf({ 'blob/blob.json': blobNaming('/target/top'), rc: '0\n', top: '/target/top', modules: NO_MODULES }), tempDir(), VERSION, local)
     if (!r.ok) throw new Error(r.why)
     const v = JSON.parse(readFileSync(join(r.blobDir, 'blob.json'), 'utf8')) as unknown[]
     expect(v[2]).toBe(`${local}/tests/a.test.mjs`)
@@ -401,7 +401,7 @@ describe('round 5, 8: paths in the report are rewritten as JSON string content',
   })
   it('a target path with a quote is rewritten too', () => {
     const target = '/work/runs/a "b'
-    const r = readResult(tarOf({ 'blob/blob.json': blobNaming(target), rc: '0\n', top: target }), tempDir(), VERSION, '/local/top')
+    const r = readResult(tarOf({ 'blob/blob.json': blobNaming(target), rc: '0\n', top: target, modules: NO_MODULES }), tempDir(), VERSION, '/local/top')
     if (!r.ok) throw new Error(r.why)
     const v = JSON.parse(readFileSync(join(r.blobDir, 'blob.json'), 'utf8')) as unknown[]
     expect(v[2]).toBe('/local/top/tests/a.test.mjs')
