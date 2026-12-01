@@ -268,7 +268,11 @@ Anything else stays here, and one line names the first item that failed:
    an install that copies the folder, or links it deep in pnpm's store, leaves no link at the top
    to see. A spec is a folder here as the package managers read it: `file:`, `link:`, `portal:`,
    `exec:` and `git+file:`, and a bare path that starts with `./`, `../`, `/` or `~/` (the home
-   folder), or a drive letter.
+   folder), or a drive letter. (c) No sent file can change what the install resolves by code,
+   which cannot be read for what it adds: a pnpmfile (`.pnpmfile.cjs`, `.pnpmfile.mjs`), a
+   `pnpmfile` or `global-pnpmfile` setting in a `.npmrc` (`pnpmfile` or `globalPnpmfile` in a
+   `pnpm-workspace.yaml`), a pnpm config-dependency plugin, or `packageExtensions` or `plugins` in
+   a `.yarnrc.yml`.
    vite leaves every package import to node, so the module net never sees such a package, from a
    config or from a test, and the target would install or load its own copy, or none. Move the
    package into the repository, or run here. A local spec on a folder inside the tree, a

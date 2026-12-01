@@ -160,6 +160,7 @@ describe('round 12, A: the config item of the shape', () => {
     configs,
     packages: [],
     declared: [],
+    code: [],
     ownAllowOnly: [],
     ssh: [],
     selection: null,
@@ -271,7 +272,7 @@ describe('round 12, B: finding the linked packages', () => {
     expect(linkedPackages(top, sent, [join(outer, 'shared')])).toEqual([])
   })
   it('the item names them; CONTROL: none, nothing', () => {
-    const base: ShapeFacts = { history: null, nested: [], filters: [], top: '/w/top', specs: [], sent: [], links: new Map(), configs: [], packages: [], declared: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } }
+    const base: ShapeFacts = { history: null, nested: [], filters: [], top: '/w/top', specs: [], sent: [], links: new Map(), configs: [], packages: [], declared: [], code: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } }
     const f = supportedShape({ ...base, packages: ['node_modules/shared-cfg'] })
     expect(f?.item).toBe('packages')
     expect(f?.line).toMatch(/: node_modules\/shared-cfg\. Move the package into the repository, or run here\.$/)

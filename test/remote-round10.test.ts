@@ -80,6 +80,7 @@ const facts = (top: string, sent: string[], specs: string[] = []): ShapeFacts =>
     configs: [],
     packages: [],
     declared: [],
+    code: [],
     ownAllowOnly: [],
     ssh: [],
     selection: null,

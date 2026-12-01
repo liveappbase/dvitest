@@ -46,7 +46,9 @@
 //     THE LOCAL-SPEC GRAMMAR (`localPath`: the package managers' own, `file:`, `link:`, `portal:`,
 //     `exec:`, `git+file:`, or a bare path such as `../x` or `~/x`), which an install may COPY
 //     (pnpm's `file:`, yarn 1, npm --install-links) or link deep in pnpm's store, leaving no link
-//     at the top to see.
+//     at the top to see. And no sent file can change what the install resolves by CODE
+//     (`installCode`: a pnpmfile, a setting that loads one, a pnpm config-dependency plugin, yarn's
+//     `packageExtensions` or `plugins`): code cannot be read for the dependency it adds.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -491,6 +493,62 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
   return out
 }
 
+/** A sent file that can change what the install resolves by code: the file, and why. */
+export interface InstallCode {
+  file: string
+  why: string
+}
+
+/** pnpm's config-dependency plugins: their pnpmfile runs at every install. */
+const pnpmPlugin = (n: string): boolean => n.startsWith('pnpm-plugin-') || n.startsWith('@pnpm/plugin-') || (n.startsWith('@') && n.includes('/pnpm-plugin-'))
+
+/** Is `key` a key of the YAML `text`, at any indent (a flow map's first key too), outside a comment? */
+const yamlHas = (text: string, key: string): boolean => new RegExp(`^[\\t ]*(?:\\{[\\t ]*)?(["']?)${key}\\1[\\t ]*:`, 'm').test(text)
+
+/** (j), what CODE may add to the install: every sent file (none under node_modules) that can change
+ *  what the install resolves, as pnpm and yarn read them: a pnpmfile (`.pnpmfile.cjs`,
+ *  `.pnpmfile.mjs`); a `pnpmfile` or `global-pnpmfile` setting in a `.npmrc`; a `pnpmfile` or
+ *  `globalPnpmfile` setting, or a config-dependency plugin, in a pnpm-workspace.yaml (a plugin in a
+ *  package.json's `pnpm.configDependencies` too); `packageExtensions` or `plugins` in a
+ *  `.yarnrc.yml`. Code cannot be read for what it adds (a dependency on a folder outside the tree,
+ *  linked deep in the store); a setting that names code, or an extension that names only a spec
+ *  inside, is named all the same. */
+export function installCode(top: string, sent: readonly string[]): InstallCode[] {
+  const out: InstallCode[] = []
+  const read = (rel: string): string => {
+    try {
+      return readFileSync(join(top, rel), 'utf8')
+    } catch {
+      return ''
+    }
+  }
+  for (const file of sent.filter((f) => !f.split('/').includes('node_modules'))) {
+    const base = posix.basename(file)
+    if (base === '.pnpmfile.cjs' || base === '.pnpmfile.mjs') out.push({ file, why: 'a pnpmfile' })
+    else if (base === '.npmrc') {
+      const text = read(file)
+      for (const key of ['pnpmfile', 'global-pnpmfile']) if (new RegExp(`^[\\t ]*${key}(?:\\[\\])?[\\t ]*=`, 'm').test(text)) out.push({ file, why: `the ${key} setting` })
+    } else if (base === '.yarnrc.yml') {
+      const text = read(file)
+      for (const key of ['packageExtensions', 'plugins']) if (yamlHas(text, key)) out.push({ file, why: key })
+    } else if (base === 'pnpm-workspace.yaml') {
+      const text = read(file)
+      for (const key of ['pnpmfile', 'globalPnpmfile']) if (yamlHas(text, key)) out.push({ file, why: `the ${key} setting` })
+      const plugins = new Set(yamlScalars(text).filter(({ keys }) => keys[0] === 'configDependencies' && keys.length > 1 && pnpmPlugin(keys[1]!)).map(({ keys }) => keys[1]!))
+      for (const p of plugins) out.push({ file, why: `a config-dependency plugin, ${p}` })
+    } else if (base === 'package.json') {
+      let deps: unknown
+      try {
+        deps = (JSON.parse(read(file) || 'null') as { pnpm?: { configDependencies?: unknown } } | null)?.pnpm?.configDependencies
+      } catch {
+        continue
+      }
+      if (deps !== null && typeof deps === 'object') for (const p of Object.keys(deps).filter(pnpmPlugin)) out.push({ file, why: `a config-dependency plugin, ${p}` })
+    }
+  }
+  return out
+}
+
 export type ShapeItem = 'history' | 'tree' | 'specs' | 'links' | 'config' | 'packages' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
 
 export interface ShapeFacts {
@@ -516,6 +574,8 @@ export interface ShapeFacts {
   /** (j): the linked packages out of the tree (`linkedPackages`), from the top. */
   packages: readonly string[]
   declared: readonly Declared[]
+  /** (j): the sent files that can change what the install resolves by code (`installCode`). */
+  code: readonly InstallCode[]
   /** Each target the run may go to: its name and its ssh words (the program first). */
   ssh: readonly (readonly [string, readonly string[] | undefined])[]
   /** A file selection made from this checkout (`--changed`, `--last-failed`, `vitest related`), or null. */
@@ -624,6 +684,13 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
       item: 'packages',
       line: `a dependency is declared on a folder outside the tree (a local spec: file:, link:, portal:, exec:, git+file:, or a path such as ../x; in a package.json, pnpm-workspace.yaml or a lockfile), so the target would install its own copy of that folder, or none: ${few(f.declared.map((d) => `${d.name} (${d.spec}, ${d.file})`))}. Move the package into the repository, or run here.`,
       journal: `declared: ${few(f.declared.map((d) => d.name))}`,
+    }
+  }
+  if (f.code.length > 0) {
+    return {
+      item: 'packages',
+      line: `a sent file can change what the install resolves (a pnpmfile, a setting that loads one, a pnpm config-dependency plugin, or yarn's packageExtensions or plugins), and code cannot be read for what it adds, such as a dependency on a folder outside the tree: ${few(f.code.map((c) => `${c.file} (${c.why})`))}. Remove it, or run here.`,
+      journal: `install code: ${few([...new Set(f.code.map((c) => c.file))])}`,
     }
   }
   for (const [name, words] of f.ssh) {

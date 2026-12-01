@@ -130,6 +130,7 @@ describe('round 13, A: a config file is read as vite loaded it, links and all', 
       configs,
       packages: [],
       declared: [],
+      code: [],
       ownAllowOnly: [],
       ssh: [],
       selection: null,
@@ -239,7 +240,7 @@ describe('round 13, B: a dependency declared on a folder outside the tree', () =
       const { top, sent } = tree({ 'package.json': pj({ dependencies: { x: 'portal:../x' } }) })
       const declared = declaredPackages(top, sent)
       expect(declared).toEqual([{ name: 'x', spec: 'portal:../x', file: 'package.json' }])
-      const f = supportedShape({ history: null, nested: [], filters: [], top, specs: [], sent, links: new Map(), configs: [], packages: [], declared, ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } })
+      const f = supportedShape({ history: null, nested: [], filters: [], top, specs: [], sent, links: new Map(), configs: [], packages: [], declared, code: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } })
       expect(f?.item).toBe('packages')
       expect(f?.line).toMatch(/: x \(portal:\.\.\/x, package\.json\)\. Move the package into the repository, or run here\.$/)
       expect(f?.journal).toBe('declared: x')

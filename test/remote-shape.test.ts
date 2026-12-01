@@ -29,6 +29,7 @@ const ok: ShapeFacts = {
   configs: ['/w/top/vitest.config.mjs'],
   packages: [],
   declared: [],
+  code: [],
   ownAllowOnly: [],
   ssh: [['box', ['ssh', '-p', '2222', '-o', 'StrictHostKeyChecking=no']]],
   selection: null,
