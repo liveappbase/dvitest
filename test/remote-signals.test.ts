@@ -21,7 +21,8 @@ import { tarOf } from './support/tar.js'
 afterAll(cleanupFixtures)
 
 const VERSION = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'node_modules', 'vitest', 'package.json'), 'utf8')).version as string
-const goodBlob = () => JSON.stringify([['1', '2', '3', null, 1, '4'], VERSION, [], [], {}])
+// a blob as vitest writes it (flatted), listing the one test file the fake vitest resolved
+const goodBlob = () => JSON.stringify([['1', '3', '4', null, 1, '5'], VERSION, '/target/top/tests/b.test.mjs', ['6'], [], {}, { filepath: '2', projectName: '7' }, ''])
 
 type Part = 'whole' | 'red' | 'throw' | 'throw-after' | 'ctrl-c'
 
@@ -50,7 +51,7 @@ function fakeVitest(root: string) {
     version: VERSION,
     config: { watch: false, reporters: [] as unknown[], root } as Record<string, any> & { watch: boolean; reporters: unknown[]; root: string },
     projects: [],
-    globTestSpecifications: async () => [{ moduleId: join(root, 'tests', 'b.test.mjs') }] as never[],
+    globTestSpecifications: async () => [{ moduleId: join(root, 'tests', 'b.test.mjs'), project: { name: '' } }] as never[],
     clearSpecificationsCache: () => {},
     onClose: () => {},
   }
