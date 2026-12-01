@@ -219,8 +219,10 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
   needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
   its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).
 - ALWAYS LOCAL: watch mode, `--ui`, `-u`, coverage, `--merge-reports`, `--standalone`, browser
-  mode, typecheck mode, a `blob` reporter given here, any command that is not a run (`vitest
-  list`, `vitest bench`), a run that a test starts (a nested run), `DVITEST_LOCAL=1`, and every run
+  mode, typecheck mode, a `blob` reporter given here, `--changed` (any form) and `--last-failed`
+  (they pick files from this checkout's changes and results, which a target does not have: its
+  tree is clean at the snapshot), any command that is not a run (`vitest list`, `vitest bench`,
+  `vitest related`), a run that a test starts (a nested run), `DVITEST_LOCAL=1`, and every run
   when no target is configured or `route: 'local'`.
 
 ### What a target gets
@@ -384,7 +386,8 @@ says `redirectFailed: true` and one line says so.
   `Transport` in the types).
 
 Not yet: `dvitest targets --check`, a remote run from `dvitest run` without the plugin in the
-config, `vitest related` on a target, and a run split across targets.
+config, `vitest related`, `--changed` and `--last-failed` on a target (the selection made here would
+have to go with the run), and a run split across targets.
 
 ## Known differences from the default pool
 

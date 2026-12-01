@@ -2,9 +2,11 @@
 //
 // LOCAL, NO QUESTION ASKED: the target role (this IS a remote run) and nested runs; DVITEST_LOCAL=1;
 // route "local" or no targets; watch mode, --ui, a snapshot update, coverage, --merge-reports,
-// --standalone, browser mode, a blob reporter given here, and any command that is not a run
+// --standalone, browser mode, a blob reporter given here, a selection made from this checkout's
+// state (`--changed`, `related`, `--last-failed`: the target's tree is clean at the snapshot and
+// has no results cache, so it would pick other files, or none), and any command that is not a run
 // (`vitest list`, `vitest bench`, ...). Each of these either needs this machine (a watcher, a
-// browser, files written back) or would lose its meaning on a merge.
+// browser, files written back, its own changes and results) or would lose its meaning on a merge.
 //
 // MANUAL (the default): the target DVITEST_TARGET names, if it has the run's traits; with no
 // DVITEST_TARGET the run is local and says nothing. AUTO: only when every local slot is held, the
@@ -24,6 +26,10 @@ export interface RunShape {
   /** Typecheck mode. */
   typecheck?: boolean
   blobReporter: boolean
+  /** A file selection made from THIS checkout's state (`--changed`, `--last-failed`):
+   *  the target has neither the uncommitted changes (its tree is clean at the snapshot) nor this
+   *  machine's results cache, so it would pick other files. Its flag, or null. */
+  selection?: string | null
   /** The vitest command word (`run`, `list`, ...), `run` for a bare `vitest` with no TTY, null
    *  when vitest was not started from its command line. */
   command: string | null
@@ -65,6 +71,7 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
     [shape.browser, 'browser mode'],
     [shape.typecheck === true, 'typecheck mode'],
     [shape.blobReporter, 'a blob reporter'],
+    [typeof shape.selection === 'string', `${shape.selection ?? ''} picks its files from this checkout, so it`],
     [shape.command === null, 'vitest was not started from its command line'],
     [shape.command !== null && shape.command !== 'run', `\`vitest ${shape.command ?? ''}\` is not a run`],
   ]

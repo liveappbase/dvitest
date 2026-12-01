@@ -58,6 +58,15 @@ export function commandOf(argv: readonly string[], watch: boolean): string | nul
 
 const isBlob = (r: unknown) => r === 'blob' || (Array.isArray(r) && r[0] === 'blob') || (typeof r === 'object' && r !== null && r.constructor?.name === 'BlobReporter')
 
+/** The flag of a file selection made from this checkout's state, or null (vitest 5.1 resolves
+ *  `--changed[=since]` and `--sinceLastRun` into `changed`, and keeps `--last-failed` in
+ *  `cliOptions`; `vitest related` is a command of its own, and stays here as one). */
+export function selectionOf(c: Record<string, any>): string | null {
+  if (c.changed !== undefined && c.changed !== false && c.changed !== null) return '--changed'
+  if (c.cliOptions?.lastFailed === true) return '--last-failed'
+  return null
+}
+
 export function runShape(vitest: VitestLike, argv: readonly string[] = process.argv): RunShape {
   const c = vitest.config
   const projects = vitest.projects ?? []
@@ -71,6 +80,7 @@ export function runShape(vitest: VitestLike, argv: readonly string[] = process.a
     browser: c.browser?.enabled === true || projects.some((p) => p.config.browser?.enabled === true),
     typecheck: c.typecheck?.enabled === true || projects.some((p) => p.config.typecheck?.enabled === true),
     blobReporter: c.reporters.some(isBlob),
+    selection: selectionOf(c),
     command: commandOf(argv, c.watch === true),
   }
 }
