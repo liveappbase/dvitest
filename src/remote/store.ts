@@ -28,6 +28,11 @@
 // What is SCANNED is never decided from these ids (sendcheck.ts): a filter's output is not what a
 // transport sends.
 //
+// EVERY GIT CALL IN THE USER'S REPOSITORY sees what the user's git sees in that repository, not
+// what the process that started this one set (`userEnv`): no GIT_* variable of this process but the
+// config files (a run from a git hook has GIT_DIR, GIT_INDEX_FILE or GIT_CONFIG_PARAMETERS set), and
+// attributes from the work tree (`USER_GIT`: GIT_ATTR_SOURCE or `attr.tree` could hide a filter).
+//
 // EVERY GIT CALL IN THE USER'S REPOSITORY READS THE REAL HISTORY (`USER_GIT_ENV`): no grafts file
 // and no replace refs. A graft can make a local, never pushed commit the merge base (and the
 // history the pack carries), and a replace ref can show other objects than the ones that are
@@ -59,8 +64,24 @@ export const OWN_CONFIG: readonly string[] = [
 /** What every git call in a repository reads besides its own: no grafts file, no replace refs. */
 export const USER_GIT_ENV: Readonly<Record<string, string>> = { GIT_GRAFT_FILE: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' }
 
-/** This process's environment for a git call in the USER'S repository: the real history only. */
-export const userEnv = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({ ...process.env, ...USER_GIT_ENV, ...extra })
+/** The git variables of this process a call in the user's repository keeps: which config FILES are
+ *  the user's (as HOME says where the global one is). Every other GIT_* variable is a setting of
+ *  the process that started this one (a hook's GIT_DIR, GIT_INDEX_FILE, GIT_ATTR_SOURCE, an outer
+ *  `git -c`'s GIT_CONFIG_PARAMETERS), and is not passed on. */
+const USER_CONFIG_FILES = new Set(['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM'])
+
+/** The options of every git call in the user's repository: attributes from the work tree, never
+ *  from a tree a config names (`attr.tree`; an empty value is no tree, and an old git ignores the
+ *  key), so no filter attribute can be hidden from the shape check. */
+export const USER_GIT: readonly string[] = ['-c', 'attr.tree=']
+
+/** This process's environment for a git call in the USER'S repository: no git variable of the
+ *  process that started this one (but the config files), the real history only; then `extra`. */
+export function userEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_') || USER_CONFIG_FILES.has(k)) env[k] = v
+  return { ...env, ...USER_GIT_ENV, ...extra }
+}
 
 /** This process's environment (or `from`) with none of git's own variables, the user's global and
  *  system git config shut out, no prompt, no grafts and no replace refs; then `extra`. */
@@ -91,7 +112,7 @@ export function ownGitBytes(store: string, args: readonly string[], input: strin
 /** A git command in the user's repository at `top`, as the user would run it but on the real
  *  history (no grafts, no replace refs): READ-ONLY calls. */
 export function userGit(top: string, args: readonly string[]): string {
-  return execFileSync('git', ['-C', top, ...args], { env: userEnv(), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+  return execFileSync('git', ['-C', top, ...USER_GIT, ...args], { env: userEnv(), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
 }
 
 /** The object format of the repository at `top` (sha1 or sha256). */
@@ -152,7 +173,7 @@ export function fetchRemote(store: string, top: string, remote: string): void {
     const out = openSync(pack, 'w', 0o600)
     let r
     try {
-      r = spawnSync('git', ['-C', top, 'pack-objects', '--revs', '--stdout', '-q'], {
+      r = spawnSync('git', ['-C', top, ...USER_GIT, 'pack-objects', '--revs', '--stdout', '-q'], {
         input: `${remote}\n${old === null ? '' : `--not\n${old}\n`}`,
         env: userEnv({ GIT_NO_LAZY_FETCH: '1' }),
         stdio: ['pipe', out, 'pipe'],
@@ -239,17 +260,11 @@ export function partialClone(top: string): string | null {
   return null
 }
 
-/** The variables that point git at a repository: they are set by the call that means them. */
-const REPO_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX']
-
 /** The user's repository at `top` (its config and `info/attributes`) with the stage `root` as its
  *  work tree; `objects`: the object folder git writes into. */
 function userRepoEnv(top: string, root: string, objects?: string): NodeJS.ProcessEnv {
   const gitDir = userGit(top, ['rev-parse', '--absolute-git-dir']).trim()
-  const env: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(process.env)) if (!REPO_VARS.includes(k)) env[k] = v
-  Object.assign(env, USER_GIT_ENV, { GIT_DIR: gitDir, GIT_WORK_TREE: root }, objects === undefined ? {} : { GIT_OBJECT_DIRECTORY: objects })
-  return env
+  return userEnv({ GIT_DIR: gitDir, GIT_WORK_TREE: root, ...(objects === undefined ? {} : { GIT_OBJECT_DIRECTORY: objects }) })
 }
 
 /** The `filter` attribute of each of `rels` in the stage `root`, where it names a filter (not set,
@@ -257,7 +272,7 @@ function userRepoEnv(top: string, root: string, objects?: string): NodeJS.Proces
 export function filterAttrs(top: string, root: string, rels: readonly string[]): Map<string, string> {
   const out = new Map<string, string>()
   if (rels.length === 0) return out
-  const res = execFileSync('git', ['check-attr', '-z', '--stdin', 'filter'], { cwd: root, env: userRepoEnv(top, root), input: `${rels.join('\0')}\0`, encoding: 'utf8', maxBuffer: BIG, stdio: ['pipe', 'pipe', 'pipe'] }).split('\0')
+  const res = execFileSync('git', [...USER_GIT, 'check-attr', '-z', '--stdin', 'filter'], { cwd: root, env: userRepoEnv(top, root), input: `${rels.join('\0')}\0`, encoding: 'utf8', maxBuffer: BIG, stdio: ['pipe', 'pipe', 'pipe'] }).split('\0')
   for (let i = 0; i + 2 < res.length; i += 3) {
     const v = res[i + 2]!
     if (v !== 'unspecified' && v !== 'unset' && v !== 'set') out.set(res[i]!, v)
@@ -289,7 +304,7 @@ export function storedIds(top: string, root: string, objects: string, rels: read
   if (rels.length === 0) return out
   const env = userRepoEnv(top, root, objects)
   // safecrlf would stop on a file whose line ends do not convert back: the id is what is asked
-  const cmd = ['-c', 'core.safecrlf=false', 'hash-object', '-w']
+  const cmd = [...USER_GIT, '-c', 'core.safecrlf=false', 'hash-object', '-w']
   // `--stdin-paths` reads a line (a carriage return before its end is dropped), and unquotes one
   // that starts with a quote: a name with a line end or a carriage return, or that starts with a
   // quote, goes one by one

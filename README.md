@@ -336,7 +336,11 @@ knows would leave in clear. One line names the file and the attribute.
 A PARTIAL clone (`--filter=blob:none` and the like) keeps the run here, and one line says so: the
 check needs every blob of the remote ref's history to know what is shared already. Use a full clone.
 Every git command dvitest runs in your repository ignores grafts and replace refs, and the merge
-base must be an ancestor of the remote sha by its real parents, or the run stays here.
+base must be an ancestor of the remote sha by its real parents, or the run stays here. It gets no
+`GIT_*` variable of the process that started vitest (only `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`
+and `GIT_CONFIG_NOSYSTEM`, which say where your config is), and reads attributes from the work
+tree (`GIT_ATTR_SOURCE` and `attr.tree` do not apply), so a run started from a git hook sees your
+repository as git does, and no setting can hide a filter attribute.
 A repository another user owns runs remotely when your git trusts it (`safe.directory`); when it
 does not, the line says that git refuses it.
 
