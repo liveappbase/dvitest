@@ -4,13 +4,15 @@
 // behind the history item: `historyProblem` names a shallow clone, a partial clone, a grafts file
 // and replace refs (CONTROL: a plain repository has none), and in the store a merge base that is not
 // an ancestor of the remote sha by real parents stops the send check with nothing scanned or kept
-// (CONTROL: the real merge base goes). Whole runs of each class are in remote-round6.
+// (CONTROL: the real merge base goes); the remote ref's history packed into the store reads no
+// grafts (a local commit a graft makes its parent is not packed). Whole runs of each class are in
+// remote-round6.
 import { readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { listSend, scanStaged, stageSend } from '../src/remote/sendcheck.js'
 import { supportedShape, type ShapeFacts, type ShapeItem } from '../src/remote/shape.js'
-import { historyProblem } from '../src/remote/store.js'
+import { fetchRemote, historyProblem, openStore, ownGit } from '../src/remote/store.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { freshRemote, git } from './support/remote.js'
 
@@ -114,6 +116,24 @@ describe('the history item and the store guard behind it', () => {
     expect(set.snapshot).toBeNull()
     expect(set.scan).toEqual([])
     expect(objectsOf(set.store!).some((o) => o === c2)).toBe(false)
+  })
+
+  it("the remote ref's history packed into the store reads no grafts: a local commit a graft makes its parent is not there; CONTROL: the remote commit is", () => {
+    const { dir, c0, c1, c2 } = forked()
+    writeFileSync(join(dir, '.git', 'info', 'grafts'), `${c1} ${c2}\n`)
+    const store = openStore(tempDir(), dir)
+    fetchRemote(store, dir, c1)
+    const has = (sha: string) => {
+      try {
+        ownGit(store, ['cat-file', '-e', sha])
+        return true
+      } catch {
+        return false
+      }
+    }
+    expect(has(c1)).toBe(true)
+    expect(has(c0)).toBe(true)
+    expect(has(c2)).toBe(false)
   })
 
   it('CONTROL: the real merge base goes', () => {
