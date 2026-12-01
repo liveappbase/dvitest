@@ -174,16 +174,23 @@ const PUSH_CONFIG = ['-c', 'push.followTags=false', '-c', 'push.gpgSign=false', 
 async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResult | null> {
   const t = r.target
   const g = shellQuote(r.gitDir)
+  // THE OBJECT FORMAT of the history (a sha256 checkout pushes sha256 objects): the repository on
+  // the target is made in it, and one of the other format is made again
+  const sha256 = r.history !== null && r.history.head.length === 64
   const made = await sshRun(
     r,
     [
       `${prepare}G=${g}; case $G in /*) ;; *) G="$HOME/$G" ;; esac`,
       // an older layout: its objects may hold what no scan read; a bare repository only
       `if [ -f "$G/HEAD" ] && [ -d "$G/objects" ] && [ "$(cat "$G/dvitest-layout" 2>/dev/null)" != ${HISTORY_LAYOUT} ]; then rm -rf "$G" || exit 125; fi`,
+      // the other object format (an old git that cannot say counts as sha1)
+      ...(r.history === null
+        ? []
+        : [`if [ -d "$G/objects" ] && [ "$(git --git-dir="$G" rev-parse --show-object-format 2>/dev/null)" ${sha256 ? '!=' : '='} sha256 ]; then rm -rf "$G" || exit 125; fi`]),
       // the layout file first: a run that comes at the same time never sees a repository without it
       // PRIVATE, whatever the umask: the folders up to it 0700, and `--shared=0600` makes every
       // folder a later push adds 0700 too
-      `[ -d "$G/objects" ] || ( umask 077 && mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && git init -q --bare --shared=0600 "$G" )`,
+      `[ -d "$G/objects" ] || ( umask 077 && mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && git init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$G" )`,
     ].join('; '),
   )
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }

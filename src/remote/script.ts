@@ -91,7 +91,8 @@ export function targetScript(p: ScriptParts): string {
       `git --git-dir="$G" for-each-ref --format='%(refname)' refs/dvitest/ 2>/dev/null | while read -r ref; do s=\${ref#refs/dvitest/}; s=\${s%%-*}; case $s in *[!0-9]*|'') continue ;; esac; [ "$((s / 1000))" -lt "$old" ] && git --git-dir="$G" update-ref -d "$ref" >/dev/null 2>&1; done`,
       [
         // `.git` is private, whatever the umask
-        '(umask 077 && cd "$T" && git -c init.defaultBranch=dvitest init -q',
+        // in the history's object format (a sha256 snapshot needs a sha256 repository)
+        `(umask 077 && cd "$T" && git -c init.defaultBranch=dvitest init -q${h.head.length === 64 ? ' --object-format=sha256' : ''}`,
         `printf '%s\\n' "$G/objects" > .git/objects/info/alternates`,
         // on a branch: HEAD names it, and the branch is the snapshot. DETACHED (CI checks out a sha):
         // `git init` made HEAD point at a branch, so HEAD is written itself, not dereferenced

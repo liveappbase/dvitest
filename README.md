@@ -258,7 +258,8 @@ DVITEST_TARGET=box npx vitest run tests/a.test.ts
     snapshot has no parent.
   A clean tree that is on the remote branch already is sent as that commit, with no snapshot.
   The repository on the target belongs to dvitest: one made by an older dvitest (which pushed
-  HEAD with all its history) is removed and made again. Set `history: false` on a target to
+  HEAD with all its history) is removed and made again, and so is one of the other object format
+  (a sha256 checkout gets sha256 repositories there). Set `history: false` on a target to
   skip the history.
 - An environment made ONLY from an allowlist: `TZ`, `LANG`, `LC_ALL`, `NO_COLOR`, `FORCE_COLOR`,
   `TERM`, the names in `env`, and a target's own fixed `env` values. A name that looks like a
