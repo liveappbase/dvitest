@@ -25,7 +25,7 @@ import { queueConfig, type QueueConfig } from '../queue/config.js'
 import { recordAdmit } from '../queue/record.js'
 import { targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
-import { cacheDir, park, parkedUntil } from './health.js'
+import { cacheDir, park, parkedUntil, parkKey } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
@@ -160,6 +160,12 @@ async function openStage(cache: string, top: string, key: string): Promise<{ dir
 export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Record<string, any>, run: QueueRun): Promise<void> {
   const env = process.env
   const cache = cacheDir(env)
+  // a target is parked by its destination, not its name (health.ts)
+  const keyOf = (name: string) => {
+    const t = (opts.targets ?? []).find((x) => x.name === name)
+    return t === undefined ? name : parkKey(t)
+  }
+  const isParked = (name: string) => parkedUntil(cache, keyOf(name), Date.now()) !== null
   let specs: TestSpecification[] | null = null
   // THE FILTERS come from this process's own command line, through vitest's public parser; vitest's
   // internal `_cliFilters` is only printed (and is the fallback when the line cannot be parsed)
@@ -182,7 +188,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       const n = (await glob()).length
       return localSlotFree(opts, n >= 1 && n <= 10)
     },
-    isParked: (name) => parkedUntil(cache, name, Date.now()) !== null,
+    isParked,
   })
   if (choice.kind === 'local') {
     if (!choice.quiet) say(`dvitest: this run stays here — ${choice.reason}`)
@@ -327,8 +333,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
           ask: (t) => run.askForRemote(all, t.name),
           stderr: (c) => process.stderr.write(c),
           transportFor,
-          isParked: (name) => parkedUntil(cache, name, Date.now()) !== null,
-          park: (name, until) => park(cache, name, until),
+          isParked,
+          park: (name, until) => park(cache, keyOf(name), until),
           now: Date.now,
           signal: ctl.signal,
         },

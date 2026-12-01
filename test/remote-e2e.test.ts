@@ -66,6 +66,8 @@ import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 import { freshE2E, runE2E, startE2E, writeE2EConfig, type E2ERun, type E2ESpec } from './support/e2e.js'
 import { git } from './support/remote.js'
 import { startTarget, targetImage, wanted, type E2ETarget, type Kind } from './support/targets.js'
+import { parkKey } from '../src/remote/health.js'
+import type { Target } from '../src/remote/types.js'
 
 // the folder modes are measured under the umask most machines have
 const savedUmask = process.umask(0o022)
@@ -98,6 +100,9 @@ describe.skipIf(kinds.length === 0)('remote e2e (DVITEST_E2E)', () => {
     afterAll(() => t?.stop())
 
     const fresh = (spec: E2ESpec = {}) => freshE2E(t, spec)
+    /** The key the park file holds the target under (its destination), with `over` merged in as the
+     *  config does. */
+    const keyOf = (over: Record<string, unknown> = {}) => parkKey({ ...t.target, ...over } as unknown as Target)
     /** The transport's own copy of trees (rtest's mirror) and the run folders, on the target. */
     const stores = () => (kind === 'rtest' ? '/work/sources /work/runs' : kind === 'ssh-container' ? '/home/runner/.dvitest/runs' : String((t.target as { dir: string }).dir))
     /** Where the pushed history is kept on the target: every repository in it is searched. */
@@ -470,7 +475,7 @@ it('is quiet', async () => {
         expect(r.output).toMatch(/dvitest: target "box": .*the run is RED/)
         expect(took, r.output).toBeLessThan(20_000)
         const parked = JSON.parse(readFileSync(join(dir, 'cache', 'parked.json'), 'utf8'))
-        expect(parked.box).toBeGreaterThan(Date.now())
+        expect(parked[keyOf()]).toBeGreaterThan(Date.now())
       } finally {
         t.unpause!()
         // the frozen run ends on the target by itself (its test, or its session's end): wait for
@@ -738,7 +743,7 @@ it('sees the diff as it is here', () => {
         expect(r.output).toMatch(/dvitest: target "box": .*the run is RED/)
         expect(took, r.output).toBeLessThan(20_000)
         const parked = JSON.parse(readFileSync(join(dir, 'cache', 'parked.json'), 'utf8'))
-        expect(parked.box).toBeGreaterThan(Date.now())
+        expect(parked[keyOf({ ssh: master.ssh })]).toBeGreaterThan(Date.now())
       } finally {
         t.unpause!()
         master.close()
@@ -945,7 +950,7 @@ it('waits', async () => {
         const first = await runE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' })
         expect(first.code, first.output).toBe(0)
         expect(first.output).toMatch(/target "sleepy" did not answer .* parked for 6 s/)
-        expect(parked().sleepy).toBeGreaterThan(Date.now())
+        expect(parked()[parkKey(sleepy.target as unknown as Target)]).toBeGreaterThan(Date.now())
         const t0 = Date.now()
         const second = await runE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' })
         expect(second.output).toContain('target "sleepy" is parked')
@@ -958,7 +963,7 @@ it('waits', async () => {
         // CONTROL: the healthy target was never parked
         const ok = await runE2E(dir, GREEN)
         expect(ok.output).toContain('target "box"')
-        expect(parked().box).toBeUndefined()
+        expect(parked()[keyOf()]).toBeUndefined()
       } finally {
         sleepy.unpause?.()
         sleepy.stop()

@@ -340,7 +340,9 @@ says `redirectFailed: true` and one line says so.
 
 - A target that does not answer within 30 s is parked for 10 minutes (`health: { answerMs,
   parkMs }`). The park list is a file in `DVITEST_CACHE_DIR`, else `$XDG_CACHE_HOME/dvitest`,
-  else `~/.cache/dvitest`.
+  else `~/.cache/dvitest`, shared by every project; a target is parked by its destination (its
+  transport, `host` and `ssh` words), so another project's target of the same name on another
+  machine, or one whose host changed, is not parked with it.
 - A run moves to the next target, and then runs here, ONLY BEFORE IT STARTED on a target: not
   reachable, not ready (a missing tool or Node.js version from `requires`), the history or the
   install failed. Each move says why in one line. The run has started once the target's queue
