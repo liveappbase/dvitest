@@ -250,21 +250,28 @@ Anything else stays here, and one line names the first item that failed:
 5. Every config file vitest loaded (the root's, each project's, an inline project's `extends`
    file, and each container config file, one that declares `projects` of its own) is inside the
    tree and sent: `--config ../shared/vitest.config.mjs`, or a config git ignores, would be the
-   target's own file at that place, or none. A config file is the path vite loaded, read part by
-   part as in item 3: a link git ignores is not sent, even when the file it points to is (vite's
+   target's own file at that place, or none. A config file is the path vitest resolved, read part
+   by part as in item 3: a link git ignores is not sent, even when the file it points to is (vite's
    own lookup may find an ignored `vitest.config.js` link before the `vitest.config.mjs` the target
-   has). (vite's native config loader, `--configLoader native`, leaves the config file out of what
+   has). A relative `--config` value is resolved by vitest to its real path (links followed)
+   before this check sees it, so a link on that path is not seen here; the target does not have
+   it, so the config load fails there and the run fails loud. (vite's native config loader, `--configLoader native`, leaves the config file out of what
    the module net below can see, so this is checked here, before anything is sent.)
 6. No package comes from a folder outside the tree. (a) No package in a `node_modules` folder of
    the tree (at the top, or next to a sent file; `node_modules/@scope/<name>` too) is a link to a
    folder outside the tree that is in no `node_modules` folder. (b) No sent `package.json` declares
-   a `file:`, `link:` or `portal:` dependency on a folder outside the tree (in `dependencies`,
-   `devDependencies`, `optionalDependencies`, `peerDependencies`, `overrides`, `resolutions` or
-   `pnpm.overrides`), and no sent lockfile (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`)
-   resolves a package to such a folder: an install that copies the folder leaves no link to see.
+   a dependency on a folder outside the tree (in `dependencies`, `devDependencies`,
+   `optionalDependencies`, `peerDependencies`, `overrides`, `resolutions`, `pnpm.overrides` or
+   `pnpm.packageExtensions`), no sent `pnpm-workspace.yaml` does (in `overrides` or
+   `packageExtensions`), and no sent lockfile (`pnpm-lock.yaml`, `package-lock.json`,
+   `npm-shrinkwrap.json`, `yarn.lock`) resolves or links a package to such a folder, at any depth:
+   an install that copies the folder, or links it deep in pnpm's store, leaves no link at the top
+   to see. A spec is a folder here as the package managers read it: `file:`, `link:`, `portal:`,
+   `exec:` and `git+file:`, and a bare path that starts with `./`, `../`, `/` or `~/` (the home
+   folder), or a drive letter.
    vite leaves every package import to node, so the module net never sees such a package, from a
    config or from a test, and the target would install or load its own copy, or none. Move the
-   package into the repository, or run here. A `file:` dependency on a folder inside the tree, a
+   package into the repository, or run here. A local spec on a folder inside the tree, a
    link to a folder inside the tree (a workspace package) and a link into a `node_modules` folder
    (pnpm's store) go.
 7. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,

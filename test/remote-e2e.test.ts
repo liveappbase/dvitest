@@ -22,9 +22,11 @@
 // - cell 4: the connection killed after `started` is RED and names the target.
 // - cell 5: a target without a required tool is not ready: the run runs here and says why;
 //   CONTROL: a tool it has lets the run go.
-// - cell 10, HEALTH: a target that does not answer is parked (the park file says until when); a run
-//   in that time does not wait for it; after it, it is asked again. CONTROL: a healthy target is
-//   not parked.
+// - cell 10, HEALTH: a target that does not answer is parked (the park file says until when), and
+//   the line says so within answerMs plus a stated margin of the run's start (its probe hangs past
+//   ssh's own bound: only dvitest's bound can end it); a run in that time does not wait for it;
+//   after it, it is asked again. CONTROL: a healthy target is not parked. Each step has a budget of
+//   its own (a target's start and a cold first run have no bound of dvitest's), and names itself.
 // - cell 11, CTRL-C: SIGINT leaves no process of the run on the target within 5 s, and no run
 //   folder; CONTROL: the process was alive before.
 // - cell 12: the run on the target does not route again.
@@ -1097,11 +1099,45 @@ it('waits', async () => {
       expect(r.output).toMatch(/dvitest: target "box": .*the run is RED/)
     })
 
-    it('cell 10: a target that does not answer is parked, then asked again; CONTROL: a healthy one is not', async () => {
-      const sleepy = await startTarget(kind, 'sleepy')
+    it('cell 10: a target that does not answer is parked within the bound, then asked again; CONTROL: a healthy one is not', async () => {
+      // EACH STEP HAS A BUDGET OF ITS OWN, and a step that runs out names itself. The steps with no
+      // bound of dvitest's (a target's start; a cold first run there, with its install) get a
+      // budget; the bounded step (the probe of a target that does not answer) is TIMED from the
+      // run's start against answerMs plus MARGIN_MS (vitest's start, the config, the shape check).
+      const ANSWER_MS = 2_000
+      const MARGIN_MS = 15_000
+      const step = async <T>(name: string, ms: number, p: Promise<T>, late?: () => void): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          return await Promise.race([
+            p,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                late?.()
+                reject(new Error(`cell 10: the step "${name}" did not end in ${ms / 1000} s`))
+              }, ms)
+            }),
+          ])
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+      const sleepy = await step('start the second target', 180_000, startTarget(kind, 'sleepy'))
       try {
-        const dir = fresh({ opts: { health: { answerMs: 2_000, parkMs: 6_000 } }, more: [sleepy.target] })
-        const parked = () => {
+        // while the target is paused, its PROBE hangs as a step ssh itself does not bound would (a
+        // name lookup, a ProxyCommand): ssh's own connect timeout would end it at answerMs too, so
+        // only this takes it out of play, and dvitest's own bound is the one measured
+        const here = tempDir()
+        const state = join(here, 'state')
+        writeFileSync(state, 'answers')
+        const wrapper = join(here, 'sleepyssh')
+        const words = sleepy.target.ssh as string[]
+        writeFileSync(wrapper, `#!/bin/sh\nif [ "$(cat '${state}')" = paused ]; then case "$*" in *' true') exec sleep 60 ;; esac; fi\nexec ${words[0]} "$@"\n`)
+        chmodSync(wrapper, 0o755)
+        const sleepyTarget = { ...sleepy.target, ssh: [wrapper, ...words.slice(1)] }
+        const key = parkKey(sleepyTarget as unknown as Target)
+        const dir = fresh({ opts: { health: { answerMs: ANSWER_MS, parkMs: 6_000 } }, more: [sleepyTarget] })
+        const parked = (): Record<string, number> => {
           try {
             return JSON.parse(read(join(dir, 'cache', 'parked.json')))
           } catch {
@@ -1109,28 +1145,37 @@ it('waits', async () => {
           }
         }
         sleepy.pause!()
-        const first = await runE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' })
-        expect(first.code, first.output).toBe(0)
-        expect(first.output).toMatch(/target "sleepy" did not answer .* parked for 6 s/)
-        expect(parked()[parkKey(sleepy.target as unknown as Target)]).toBeGreaterThan(Date.now())
+        writeFileSync(state, 'paused')
+        const PARKED = /target "sleepy" did not answer \(no answer in 2 s\) — parked for 6 s/
         const t0 = Date.now()
-        const second = await runE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' })
+        const first = startE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' })
+        while (!PARKED.test(first.output()) && first.child.exitCode === null && Date.now() - t0 < ANSWER_MS + MARGIN_MS) await new Promise((r) => setTimeout(r, 100))
+        const took = Date.now() - t0
+        if (!PARKED.test(first.output())) first.child.kill('SIGKILL')
+        expect(first.output(), `cell 10: the step "the probe of a target that does not answer" printed no parked line within ${(ANSWER_MS + MARGIN_MS) / 1000} s of the run's start`).toMatch(PARKED)
+        expect(took, first.output()).toBeLessThan(ANSWER_MS + MARGIN_MS)
+        const firstRun = await step('the first run, here once the target is parked', 60_000, first.done, () => first.child.kill('SIGKILL'))
+        expect(firstRun.code, firstRun.output).toBe(0)
+        expect(parked()[key]).toBeGreaterThan(Date.now())
+        const t1 = Date.now()
+        const second = await step('the second run, while the target is parked', 90_000, runE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' }))
         expect(second.output).toContain('target "sleepy" is parked')
-        expect(Date.now() - t0).toBeLessThan(60_000)
+        expect(Date.now() - t1, second.output).toBeLessThan(60_000)
         sleepy.unpause!()
-        await new Promise((r) => setTimeout(r, 6_500))
-        const third = await runE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' })
+        writeFileSync(state, 'answers')
+        await until(() => !((parked()[key] ?? 0) > Date.now()), 10_000, 'cell 10: the step "the park ends" did not end in 10 s')
+        const third = await step('the third run: a cold first run on the target that answers again (its install)', 240_000, runE2E(dir, GREEN, { DVITEST_TARGET: 'sleepy' }))
         expect(third.code, third.output).toBe(0)
         wentAway(third, 'sleepy')
         // CONTROL: the healthy target was never parked
-        const ok = await runE2E(dir, GREEN)
+        const ok = await step('the CONTROL run on the healthy target', 240_000, runE2E(dir, GREEN))
         expect(ok.output).toContain('target "box"')
         expect(parked()[keyOf()]).toBeUndefined()
       } finally {
         sleepy.unpause?.()
         sleepy.stop()
       }
-    })
+    }, 900_000)
   })
 })
 

@@ -30,9 +30,11 @@
 // (i) CONFIG: every config file vitest resolved (the root's, each project's, an inline project's
 //     `extends` file, a container's) is inside the tree and sent. The target loads the config by the
 //     same path: one outside the tree, or one git ignores, would be the target's own file there, or
-//     none. Each is read on the path vite LOADED (not its real path) with `specPath`, as (c) reads a
-//     test file: a link git ignores is not sent, even when the file it points to is, and vite's
-//     default lookup may find it before a config the target has. vite's native config loader leaves the config file itself out of the module net's list,
+//     none. Each is read on the path vitest resolved with `specPath`, as (c) reads a test file: a
+//     link git ignores is not sent, even when the file it points to is, and vite's default lookup
+//     may find it before a config the target has. A RELATIVE `--config` value is the exception:
+//     vitest resolves it to its real path (links followed) first, so a link on it is not seen here;
+//     on the target that path is then missing, and the config load fails (the run fails loud). vite's native config loader leaves the config file itself out of the module net's list,
 //     so the wall is here, before anything is sent, not in the net.
 // (j) PACKAGES: no `node_modules/<pkg>` or `node_modules/@scope/<pkg>` entry in the tree (at the top,
 //     or in a folder that holds a sent file) is a link whose REAL path is outside the top and has no
@@ -40,9 +42,11 @@
 //     externalizes every bare import, so the module net never sees such a package, from a config or
 //     from a test; on the target the install makes its own. A link inside the tree (a workspace
 //     package) and a link into a node_modules folder (pnpm's store) go. ALSO what the SENT manifests
-//     and lockfiles declare (`declaredPackages`): a `file:`, `link:` or `portal:` dependency on a
-//     folder outside the tree, which an install may COPY (pnpm's `file:`, yarn 1, npm
-//     --install-links), leaving no link to see.
+//     and lockfiles declare (`declaredPackages`): a dependency on a folder outside the tree, by
+//     THE LOCAL-SPEC GRAMMAR (`localPath`: the package managers' own, `file:`, `link:`, `portal:`,
+//     `exec:`, `git+file:`, or a bare path such as `../x` or `~/x`), which an install may COPY
+//     (pnpm's `file:`, yarn 1, npm --install-links) or link deep in pnpm's store, leaving no link
+//     at the top to see.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -65,6 +69,7 @@
 // one side), and a file read outside the tree by a plain path (fs reads, an externalized require).
 // A MODULE vite transforms from outside the tree is caught after the run (modules.ts).
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, relative, sep } from 'node:path'
 import { sshWordProblem } from './config.js'
 
@@ -263,26 +268,97 @@ export interface Declared {
   file: string
 }
 
-const PROTOCOL = /^(file|link|portal):(.+)$/
+// THE LOCAL-SPEC GRAMMAR, as the package managers read a spec: a protocol that names a path here
+// (`file:`, `link:`, `portal:`, yarn's `exec:`, `git+file:`), or a BARE spec that starts with `.`,
+// `/` or `~/`, or a drive letter (npm-package-arg's and pnpm's file spec; yarn 1 reads `./`, `../`
+// and an absolute path as one too). One construction for the manifests, every lockfile and
+// pnpm-workspace.yaml.
+const PROTOCOL = /^(?:file|link|portal|exec):(.*)$/s
+const GIT_FILE = /^git\+file:([^#]*)/
+const BARE = /^(?:\.|~\/|\/|[a-zA-Z]:)/
+
+/** The path the dependency spec `spec` names here, as written (relative to the file that declares
+ *  it, `~/` the home folder), or null when it is not a local spec (a registry range, `npm:`, a git or
+ *  https url, `workspace:`, a tag). */
+export function localPath(spec: string): string | null {
+  const m = PROTOCOL.exec(spec)
+  if (m !== null) return m[1]!
+  const g = GIT_FILE.exec(spec)
+  if (g !== null) return g[1]!
+  return BARE.test(spec) ? spec : null
+}
+
 const FIELDS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const
 
-/** Does the `file:`/`link:`/`portal:` path `p`, read from `from` (a folder relative to `top`), reach
- *  outside the tree at `top`? By text, or by real path (a folder inside by text may be a link out). */
+/** Does the local path `p` (`localPath`), read from `from` (a folder relative to `top`), reach
+ *  outside the tree at `top`? By text, or by real path (a folder inside by text may be a link out).
+ *  `~` is the home folder; a drive letter, or a home folder that cannot be read, is outside. */
 function outsideOf(top: string, from: string, p: string): boolean {
-  const path = p.startsWith('//') ? p.replace(/^\/\/[^/]*/, '') : p
+  if (/^[a-zA-Z]:/.test(p)) return true
+  let path = p.startsWith('//') ? p.replace(/^\/\/[^/]*/, '') : p
+  if (path === '~' || path.startsWith('~/')) {
+    let home: string
+    try {
+      home = homedir()
+    } catch {
+      return true
+    }
+    if (home === '') return true
+    path = posix.join(home.split(sep).join('/'), path.slice(1))
+  }
   const abs = posix.isAbsolute(path) ? path : posix.join(top.split(sep).join('/'), from, path)
   const lexical = posix.normalize(abs)
   return !within(lexical, top) || !within(realPath(lexical), top)
 }
 
-/** (j), what the SENT manifests and lockfiles declare: every `file:`, `link:` or `portal:` spec in a
- *  sent package.json (each dependency field, `overrides` at any depth, `resolutions`,
- *  `pnpm.overrides`) whose folder is outside the tree at `top` (a real path), and every outside
- *  directory resolution in a sent lockfile (pnpm-lock.yaml `resolution: {directory: …}`,
- *  package-lock.json / npm-shrinkwrap.json `link` and `file:` entries, yarn.lock `file:`, `link:` and
- *  `portal:` entries). An install that COPIES such a folder leaves no link to see, and the target
- *  copies its own. A package.json or lockfile under node_modules is an installed package's, not the
- *  tree's: not read. One entry per package name, the manifests' first. */
+/** The package name of a key that names one: `name`, `name@range`, `@scope/name@spec`, or an
+ *  override path `a>b` (its last package). */
+const nameOf = (k: string): string => (k.split('>').pop() ?? k).replace(/(.)@.*$/s, '$1')
+
+/** The `key: value` lines of a YAML file as pnpm writes it (block maps, one key a line; a flow map
+ *  `{a: b, c: d}` as a value): each scalar with the keys above it. List items are not read. */
+function yamlScalars(text: string): { keys: string[]; value: string }[] {
+  const out: { keys: string[]; value: string }[] = []
+  const stack: { indent: number; key: string }[] = []
+  const unquote = (v: string) => v.trim().replace(/^'(.*)'$|^"(.*)"$/s, '$1$2')
+  for (const line of text.split('\n')) {
+    const m = /^( *)([^\s#-][^]*?):(?:\s+(.*?))?\s*$/.exec(line)
+    if (m === null) continue
+    const indent = m[1]!.length
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) stack.pop()
+    stack.push({ indent, key: unquote(m[2]!) })
+    const keys = stack.map((e) => e.key)
+    const value = m[3]
+    if (value === undefined || value === '' || value.startsWith('#')) continue
+    if (value.startsWith('{') && value.endsWith('}')) {
+      for (const pair of value.slice(1, -1).split(',')) {
+        const at = pair.indexOf(':')
+        if (at > 0) out.push({ keys: [...keys, unquote(pair.slice(0, at))], value: unquote(pair.slice(at + 1)) })
+      }
+    } else out.push({ keys, value: unquote(value) })
+  }
+  return out
+}
+
+/** The keys of a pnpm lockfile that say what a value IS, not which package: skipped for the name. */
+const PNPM_META = new Set(['specifier', 'version', 'resolution', 'directory', 'tarball', ...FIELDS])
+
+/** (j), what the SENT manifests and lockfiles declare: every local spec (THE LOCAL-SPEC GRAMMAR,
+ *  `localPath`) whose folder is outside the tree at `top` (a real path):
+ *  - in a sent package.json: each dependency field, `overrides` at any depth, `resolutions`,
+ *    `pnpm.overrides`, `pnpm.packageExtensions` (from the manifest's folder);
+ *  - in a sent pnpm-workspace.yaml: `overrides`, `packageExtensions` (from its folder);
+ *  - in a sent pnpm-lock.yaml: every `link:`/`file:` value and package key, and every
+ *    `directory:` resolution (an importer's from that importer's folder, the rest from the
+ *    lockfile's);
+ *  - in a sent package-lock.json / npm-shrinkwrap.json: each entry's `resolved` and `version` (a
+ *    `link` entry's `resolved` as a path), the dependency fields of each workspace entry (from its
+ *    folder), and a v1 `dependencies` tree;
+ *  - in a sent yarn.lock: each key's spec (yarn 1 keeps it as written, relative to the workspace
+ *    that wrote it: a spec a sent manifest declares inside the tree is not named).
+ *  An install that COPIES such a folder leaves no link to see, and the target copies its own. A
+ *  file under node_modules is an installed package's, not the tree's: not read. One entry per
+ *  package name, the manifests' first. */
 export function declaredPackages(top: string, sent: readonly string[]): Declared[] {
   const out: Declared[] = []
   const seen = new Set<string>()
@@ -303,6 +379,24 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
   // specs a manifest declares that stay inside the tree, by the manifest's own folder: a yarn 1
   // lockfile keeps the spec as written, relative to the workspace that wrote it
   const inside = new Set<string>()
+  /** A spec declared in `file`, read from `from`: named when its local path is outside. */
+  const spec = (name: string, s: unknown, file: string, from: string, keepInside = false) => {
+    if (typeof s !== 'string') return
+    const p = localPath(s)
+    if (p === null) return
+    if (outsideOf(top, from, p)) add(name, s, file)
+    else if (keepInside) inside.add(s)
+  }
+  const deep = (o: unknown, name: string, file: string, from: string, keepInside = false) => {
+    if (typeof o === 'string') spec(name, o, file, from, keepInside)
+    else if (o !== null && typeof o === 'object') for (const [k, v] of Object.entries(o)) deep(v, k === '.' ? name : nameOf(k), file, from, keepInside)
+  }
+  const fields = (deps: Record<string, unknown>, file: string, from: string, keepInside = false) => {
+    for (const field of FIELDS) {
+      const d = deps[field]
+      if (d !== null && typeof d === 'object') for (const [name, s] of Object.entries(d)) spec(name, s, file, from, keepInside)
+    }
+  }
   for (const file of mine.filter((f) => posix.basename(f) === 'package.json')) {
     let pkg: unknown
     try {
@@ -312,50 +406,51 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
     }
     if (pkg === null || typeof pkg !== 'object') continue
     const p = pkg as Record<string, unknown>
-    const look = (name: string, spec: unknown) => {
-      if (typeof spec !== 'string') return
-      const m = PROTOCOL.exec(spec)
-      if (m === null) return
-      if (outsideOf(top, folderOf(file), m[2]!)) add(name, spec, file)
-      else inside.add(spec)
-    }
-    const deep = (o: unknown, name: string) => {
-      if (typeof o === 'string') look(name, o)
-      else if (o !== null && typeof o === 'object') for (const [k, v] of Object.entries(o)) deep(v, k === '.' ? name : k.replace(/(.)@.*$/, '$1'))
-    }
-    for (const field of FIELDS) {
-      const deps = p[field]
-      if (deps !== null && typeof deps === 'object') for (const [name, spec] of Object.entries(deps)) look(name, spec)
-    }
-    deep(p.overrides, '')
-    deep(p.resolutions, '')
-    deep((p.pnpm as Record<string, unknown> | undefined)?.overrides, '')
+    const from = folderOf(file)
+    fields(p, file, from, true)
+    deep(p.overrides, '', file, from, true)
+    deep(p.resolutions, '', file, from, true)
+    const pnpm = p.pnpm as Record<string, unknown> | undefined
+    deep(pnpm?.overrides, '', file, from, true)
+    deep(pnpm?.packageExtensions, '', file, from, true)
   }
-  const lockOf = (name: string, spec: string, path: string, file: string) => {
-    if (!inside.has(spec) && outsideOf(top, folderOf(file), path)) add(name, spec, file)
+  for (const file of mine.filter((f) => posix.basename(f) === 'pnpm-workspace.yaml')) {
+    const text = read(file)
+    if (text === null) continue
+    for (const { keys, value } of yamlScalars(text)) {
+      if (keys[0] === 'overrides' || keys[0] === 'packageExtensions') spec(nameOf(keys[keys.length - 1]!), value, file, folderOf(file))
+    }
   }
   const locks = mine.filter((f) => ['pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'].includes(posix.basename(f))).sort()
   for (const file of locks) {
     const text = read(file)
     if (text === null) continue
     const base = posix.basename(file)
+    const here = folderOf(file)
     if (base === 'pnpm-lock.yaml') {
-      // `  <name>@<version>:` then `    resolution: {directory: <path>, …}`
-      let key = ''
+      const LINKED = /^(?:link|file):/
+      for (const { keys, value } of yamlScalars(text)) {
+        // an importer's values are read from its own folder; the rest from the lockfile's
+        const from = keys[0] === 'importers' && keys.length > 1 ? posix.join(here, keys[1]!) : here
+        const owner = [...keys].reverse().find((k) => !PNPM_META.has(k))
+        const name = owner === undefined ? '' : nameOf(owner)
+        if (keys[keys.length - 1] === 'directory') {
+          if (outsideOf(top, from, value)) add(name, `directory ${value}`, file)
+        } else if (LINKED.test(value)) spec(name, value, file, from)
+      }
+      // a package or snapshot key `name@file:…` / `name@link:…` (peer suffixes cut), from the lockfile's folder
       for (const line of text.split('\n')) {
-        const k = /^ {2}'?((?:@[^/@\s]+\/)?[^@\s']+)@[^\s]*?'?:\s*$/.exec(line)
-        if (k !== null) key = k[1]!
-        const d = /^\s+resolution:\s*\{.*\bdirectory:\s*'?([^,'}]+?)'?\s*[,}]/.exec(line)
-        if (d !== null) lockOf(key, `directory ${d[1]}`, d[1]!, file)
+        const k = /^ {2}'?((?:@[^/@\s]+\/)?[^@\s']+)@((?:link|file):[^(\s']*?)(?:\(.*)?'?:\s*$/.exec(line)
+        if (k !== null) spec(k[1]!, k[2]!, file, here)
       }
     } else if (base === 'yarn.lock') {
       for (const line of text.split('\n')) {
         if (/^\s/.test(line) || !line.trim().endsWith(':')) continue
         for (const entry of line.trim().slice(0, -1).split(/,\s*/)) {
-          const m = /^"?((?:@[^/@]+\/)?[^@"]+)@((file|link|portal):([^"]+?))"?$/.exec(entry.trim())
+          const m = /^"?((?:@[^/@]+\/)?[^@"]+)@(.+?)"?$/.exec(entry.trim())
           if (m === null) continue
-          const spec = m[2]!.replace(/::.*$/, '')
-          lockOf(m[1]!, spec, spec.slice(m[3]!.length + 1), file)
+          const s = m[2]!.replace(/::.*$/, '')
+          if (!inside.has(s)) spec(m[1]!, s, file, here)
         }
       }
     } else {
@@ -365,18 +460,32 @@ export function declaredPackages(top: string, sent: readonly string[]): Declared
       } catch {
         continue
       }
-      const packages = (lock as { packages?: Record<string, { resolved?: unknown; link?: unknown; version?: unknown }> } | null)?.packages
-      if (packages === null || typeof packages !== 'object') continue
-      for (const [key, entry] of Object.entries(packages)) {
-        if (entry === null || typeof entry !== 'object') continue
-        const at = key.lastIndexOf('node_modules/')
-        const name = at < 0 ? key : key.slice(at + 'node_modules/'.length)
-        for (const v of [entry.resolved, entry.version]) {
-          if (typeof v !== 'string') continue
-          if (entry.link === true && v === entry.resolved) lockOf(name, v, v, file)
-          else if (v.startsWith('file:')) lockOf(name, v, v.slice(5), file)
+      if (lock === null || typeof lock !== 'object') continue
+      const packages = (lock as { packages?: unknown }).packages
+      if (packages !== null && typeof packages === 'object') {
+        for (const [key, e] of Object.entries(packages as Record<string, unknown>)) {
+          if (e === null || typeof e !== 'object') continue
+          const entry = e as { resolved?: unknown; link?: unknown; version?: unknown }
+          const at = key.lastIndexOf('node_modules/')
+          const name = at < 0 ? key : key.slice(at + 'node_modules/'.length)
+          if (entry.link === true && typeof entry.resolved === 'string') {
+            if (outsideOf(top, here, entry.resolved)) add(name, entry.resolved, file)
+          } else for (const v of [entry.resolved, entry.version]) spec(name, v, file, here)
+          // a workspace entry (the root's `""` too) repeats its manifest: its specs, from its folder
+          if (at < 0) fields(entry as Record<string, unknown>, file, posix.join(here, key))
         }
       }
+      // lockfile v1: a tree of `dependencies`, each with its `version` (and `resolved`)
+      const tree = (deps: unknown) => {
+        if (deps === null || typeof deps !== 'object') return
+        for (const [name, e] of Object.entries(deps as Record<string, unknown>)) {
+          if (e === null || typeof e !== 'object') continue
+          const entry = e as { resolved?: unknown; version?: unknown; dependencies?: unknown }
+          for (const v of [entry.resolved, entry.version]) spec(name, v, file, here)
+          tree(entry.dependencies)
+        }
+      }
+      tree((lock as { dependencies?: unknown }).dependencies)
     }
   }
   return out
@@ -513,7 +622,7 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
   if (f.declared.length > 0) {
     return {
       item: 'packages',
-      line: `a dependency is declared on a folder outside the tree (a file:, link: or portal: spec, in a package.json or a lockfile), so the target would install its own copy of that folder, or none: ${few(f.declared.map((d) => `${d.name} (${d.spec}, ${d.file})`))}. Move the package into the repository, or run here.`,
+      line: `a dependency is declared on a folder outside the tree (a local spec: file:, link:, portal:, exec:, git+file:, or a path such as ../x; in a package.json, pnpm-workspace.yaml or a lockfile), so the target would install its own copy of that folder, or none: ${few(f.declared.map((d) => `${d.name} (${d.spec}, ${d.file})`))}. Move the package into the repository, or run here.`,
       journal: `declared: ${few(f.declared.map((d) => d.name))}`,
     }
   }
