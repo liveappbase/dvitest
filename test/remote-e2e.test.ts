@@ -55,6 +55,14 @@
 //   just before the history push, or before the tree's sync (rsync; rtest's sync), moves the run
 //   here within the bound. CONTROL: the freeze cell with no master (above).
 // - A target script killed by SIGKILL prints no variable value here, and no run prints one.
+// - REVIEW ROUND 5: under umask 022, while a run is away, no folder dvitest made has a group or
+//   other bit: here the cache folder (stage, staged tree, history store) and the temp folders; on
+//   the target the runs folder or rtest's run copy and mirror, the run's `.git`, and the history
+//   repositories (the queue folder is left out: it may be shared on purpose). CONTROL: the walks
+//   saw the staged tree, the store, the run's tree, its `.git` and a history repository, and the
+//   test there read the sent data. And the user's own ssh words with a shared master and
+//   `ServerAliveInterval=0`: a target that freezes after the start still ends RED within the
+//   bound, and is parked.
 // - REVIEW ROUND 4 (ssh-container only: it needs the image): a repository another user owns that
 //   root's git trusts through `safe.directory` goes (a snapshot, a push from the store); CONTROL:
 //   with no entry, git refuses it and the reason names the dubious ownership.
@@ -827,7 +835,8 @@ it('waits until it is let go, and its data arrived', async () => {
           kind === 'rtest'
             ? ['/work/caches/dvitest', top, ...t.sh(`ls -d /work/sources/*/ 2>/dev/null || true`).trim().split('\n').filter(Boolean)]
             : kind === 'ssh-container'
-              ? ['/home/runner/.dvitest']
+              ? // the target's queue folder (~/.dvitest/queue) keeps the umask's mode by design (README)
+                ['/home/runner/.dvitest/runs', '/home/runner/.dvitest/git']
               : [String(target.dir), dirname(String(target.gitDir))]
         const there = walkThere(paths)
         t.sh(`touch ${go}`)
