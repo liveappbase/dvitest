@@ -11,9 +11,10 @@ const SUPPORT = join(REPO, 'test', 'support')
 /** The harness modules are imported by a PACKAGE name (`dvt-harness/<file>`), from a copy in the
  *  tree's node_modules (ignored: never sent; the target's copy finds it above its run folder). Vite
  *  bundles the config's own imports and the module net reads them (configFileDependencies), so a
- *  harness imported by its path would be a module from outside the tree; a package in a
- *  node_modules folder is loaded by node, not bundled. A COPY, not a link: vite bundles a linked
- *  package whose real path is in no node_modules folder. */
+ *  harness imported by its path would be a module from outside the tree; vite leaves every package
+ *  import to node (it externalizes every bare import), so the net does not see a package. A COPY,
+ *  not a link: a node_modules link to a folder outside the tree that is in no node_modules folder
+ *  keeps a run here (the supported shape, item (j)). */
 const url = (f: string) => JSON.stringify(`dvt-harness/${f}`)
 const HARNESS = ['witness.mjs', 'local-transport.mjs', 'seam.mjs']
 /** Copy the harness into `dir`'s node_modules (a clone of a fixture has none: it is ignored). */

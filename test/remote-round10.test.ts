@@ -77,6 +77,8 @@ const facts = (top: string, sent: string[], specs: string[] = []): ShapeFacts =>
     specs: specs.map((s) => join(top, s)),
     sent,
     links,
+    configs: [],
+    packages: [],
     ownAllowOnly: [],
     ssh: [],
     selection: null,

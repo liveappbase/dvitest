@@ -1,6 +1,12 @@
 // What comes back from a target: its stdout carries ONE tar of the run's result folder, and nothing
 // else (the target's own output goes to stderr). The folder holds `rc` (the exit code of vitest on
-// the target), `top` (the target's root of the tree) and `blob/` (vitest's blob report).
+// the target), `top` (the target's root of the tree), `blob/<run id>.json` (vitest's blob report) and
+// `modules` (modules.ts).
+//
+// THIS RUN'S RESULT ONLY: a run folder may be reused (a transport that runs in its mirror), and
+// nothing in it is deleted. So the report is named after the run (any other name in `blob/` is
+// another run's, and is not read), and the module list must carry the run's id: a list from another
+// run is not whole.
 //
 // THE TAR IS READ HERE, not by a tar program: only plain files named `rc`, `top`, `modules` and `blob/<name>`
 // are taken, so what a target sends can never write outside the folder it is read into.
@@ -139,9 +145,9 @@ export function fileSetProblem(top: string, here: readonly RanFile[], there: rea
 const asJson = (s: string): string => JSON.stringify(s).slice(1, -1)
 
 /** Read the result tar into `into`; the report goes to `into/blob`, paths rewritten. */
-export function readResult(tar: Buffer, into: string, localVersion: string, localTop: string): Result {
+export function readResult(tar: Buffer, into: string, localVersion: string, localTop: string, run: string): Result {
   const files = untar(tar)
-  const blobs = [...files].filter(([n]) => n.startsWith('blob/') && BLOB_NAME.test(n.slice(5)))
+  const blobs = [...files].filter(([n]) => n === `blob/${run}.json` && BLOB_NAME.test(n.slice(5)))
   if (blobs.length === 0) return { ok: false, why: 'no test report came back' }
   const rcText = files.get('rc')?.toString('utf8').trim()
   if (rcText === undefined || !/^\d+$/.test(rcText)) return { ok: false, why: 'no exit code came back' }
@@ -165,5 +171,6 @@ export function readResult(tar: Buffer, into: string, localVersion: string, loca
   }
   const modules = parseModules(files.get('modules')?.toString('utf8') ?? '')
   if (modules === null) return { ok: false, why: 'the target did not list the modules the run loaded' }
+  if (modules.run !== run) return { ok: false, why: 'the module list is from another run (a run folder the target reused), and this run wrote none' }
   return { ok: true, blobDir, rc: Number(rcText), files: ran, top: targetTop, modules }
 }

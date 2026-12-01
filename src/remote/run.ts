@@ -175,7 +175,7 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
       continue
     }
     // STARTED: whatever comes back is the result; no other target is tried
-    const r = readResult(res.stdout, i.into, i.localVersion, i.top)
+    const r = readResult(res.stdout, i.into, i.localVersion, i.top, i.run)
     const ms = d.now() - t0
     // THE TRANSPORT'S OWN STATUS counts, also when a whole report came back: a connection that
     // failed (255: the keepalive gave up on a target that stopped answering; the target is parked)

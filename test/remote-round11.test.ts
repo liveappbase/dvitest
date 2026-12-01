@@ -197,7 +197,7 @@ describe('round 11, A: the tree check, on a tree', () => {
     expect(r.err).toMatch(/: a\.txt \(changed\), d\/b\.sh \(changed\), \.env\.test \(not sent\) and 1 more\. /)
   })
 
-  it('a sent file missing, and a link where a file was sent: not ready', () => {
+  it('a sent file missing, and a file where a link was sent: not ready', () => {
     const top = sent()
     execFileSync('mv', [join(top, 'a.txt'), join(top, 'a2.txt')])
     expect(check(top).err).toMatch(/a\.txt \(missing\), a2\.txt \(not sent\)/)
@@ -207,7 +207,7 @@ describe('round 11, A: the tree check, on a tree', () => {
     expect(check(top2).err).toMatch(/: l \(changed\), l\.old \(not sent\)/)
   })
 
-  it('a file of the same name as a node_modules folder is still checked; a node_modules link is not compared', () => {
+  it('a folder whose name only BEGINS with node_modules is still walked; a node_modules link is not walked', () => {
     const top = sent()
     symlinkSync('/nowhere', join(top, 'node_modules'))
     expect(check(top).code).toBe(0)

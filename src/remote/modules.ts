@@ -5,9 +5,13 @@
 // a path reaches whatever the target has at that place: an older copy, another project's file. So
 // the target's MAIN process, when vitest closes (after the global teardown, which can import too),
 // lists every module vite transformed for it (`listModules`: every vite server of the run, every
-// environment's module graph, and the config file's own imports, which vite bundles into the config
-// and no graph holds; never the workers, so a worker that crashed or was killed cannot hide a
-// module), by REAL path on the target, and the list comes home in the result tar (`modules`). It is judged HERE
+// environment's module graph, each server's config file and the config file's own imports, which
+// vite bundles into the config and no graph holds (vite's native loader leaves the config file itself
+// out of those: the shape keeps a config from outside the tree here before anything is sent, and the
+// net lists each config file too); never the workers, so a worker that crashed or was killed cannot
+// hide a module), by REAL path on the target, and the list comes home in the result tar (`modules`),
+// with THIS RUN's id (DVITEST_RUN): a list from another run, left in a reused run folder, is not this
+// run's, and the result is not whole (result.ts). It is judged HERE
 // (`moduleProblem`): a module whose real path is outside the target's top, has no `node_modules`
 // part, and is not inside vitest's or dvitest's own code folder makes the run RED. The line names
 // up to three paths RELATIVE to the top (no absolute path in the line or the journal) and says what
@@ -23,6 +27,8 @@ import { fileURLToPath } from 'node:url'
 
 /** What a target lists: the real paths of the modules it loaded, and its own code folders. */
 export interface ModuleList {
+  /** The run that wrote it (DVITEST_RUN on the target). */
+  run: string
   modules: string[]
   own: string[]
 }
@@ -42,7 +48,7 @@ interface ServerLike {
   moduleGraph?: GraphLike
   environments?: Record<string, { moduleGraph?: GraphLike }>
   /** The config file and every file it imports (vite bundles the config: no graph holds them). */
-  config?: { configFileDependencies?: readonly string[] }
+  config?: { configFile?: string; configFileDependencies?: readonly string[] }
 }
 interface VitestModules {
   vite?: ServerLike
@@ -57,7 +63,7 @@ export function listModules(vitest: VitestModules): ModuleList {
   for (const s of servers) {
     const graphs = [s.moduleGraph, ...Object.values(s.environments ?? {}).map((e) => e.moduleGraph)]
     for (const g of graphs) for (const m of g?.idToModuleMap?.values() ?? []) if (typeof m.file === 'string' && isAbsolute(m.file)) files.add(m.file)
-    for (const f of s.config?.configFileDependencies ?? []) if (typeof f === 'string' && isAbsolute(f)) files.add(f)
+    for (const f of [s.config?.configFile, ...(s.config?.configFileDependencies ?? [])]) if (typeof f === 'string' && isAbsolute(f)) files.add(f)
   }
   const own = [real(fileURLToPath(new URL('..', import.meta.url)))]
   try {
@@ -65,7 +71,7 @@ export function listModules(vitest: VitestModules): ModuleList {
   } catch {
     // no vitest to resolve from the root: its modules have a node_modules part anyway
   }
-  return { modules: [...new Set([...files].map(real))].sort(), own }
+  return { run: process.env.DVITEST_RUN ?? '', modules: [...new Set([...files].map(real))].sort(), own }
 }
 
 /** Write the list to `path` (on the target). */
@@ -83,8 +89,8 @@ export function parseModules(text: string): ModuleList | null {
   }
   const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((s) => typeof s === 'string')
   if (v === null || typeof v !== 'object') return null
-  const { modules, own } = v as Record<string, unknown>
-  return strings(modules) && strings(own) ? { modules, own } : null
+  const { run, modules, own } = v as Record<string, unknown>
+  return strings(modules) && strings(own) ? { run: typeof run === 'string' ? run : '', modules, own } : null
 }
 
 const inside = (p: string, dir: string): boolean => {
@@ -93,7 +99,7 @@ const inside = (p: string, dir: string): boolean => {
 }
 
 /** Why the run must be RED for the modules it loaded on the target (whose top is `top`), or null. */
-export function moduleProblem(top: string, list: ModuleList): string | null {
+export function moduleProblem(top: string, list: Pick<ModuleList, 'modules' | 'own'>): string | null {
   const out = list.modules.filter((m) => !inside(m, top) && !m.split(/[\\/]/).includes('node_modules') && !list.own.some((o) => inside(m, o)))
   if (out.length === 0) return null
   const shown = out.slice(0, 3).map((m) => relative(top, m).split(sep).join('/'))

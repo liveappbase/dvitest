@@ -16,7 +16,7 @@ import { routeStart } from '../src/remote/start.js'
 import type { Transport, TransportRun } from '../src/remote/types.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { freshRemote } from './support/remote.js'
-import { NO_MODULES, tarOf } from './support/tar.js'
+import { tarOf } from './support/tar.js'
 
 afterAll(cleanupFixtures)
 
@@ -41,7 +41,7 @@ function transport(part: Part): Transport {
         return { code: 130, stdout: Buffer.alloc(0) }
       }
       const blob = part === 'red' ? '{"cut' : goodBlob()
-      return { code: 0, stdout: tarOf({ 'blob/blob.json': blob, rc: '0\n', top: '/target/top', modules: NO_MODULES }) }
+      return { code: 0, stdout: tarOf({ [`blob/${r.run}.json`]: blob, rc: '0\n', top: '/target/top', modules: JSON.stringify({ run: r.run, modules: [], own: [] }) }) }
     },
   }
 }

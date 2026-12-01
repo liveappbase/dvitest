@@ -247,37 +247,51 @@ Anything else stays here, and one line names the first item that failed:
    (3) and (4), the target has that path. So a chain of links, a link through another link and a
    detour through a folder that is not sent all keep the run here: a test that imports a helper
    through such a link could import, on the target, whatever the target has at that place.
-5. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
+5. Every config file vitest loaded (the root's, each project's, an inline project's `extends`
+   file) is inside the tree and sent: `--config ../shared/vitest.config.mjs`, or a config git
+   ignores, would be the target's own file at that place, or none. (vite's native config loader,
+   `--configLoader native`, leaves the config file out of what the module net below can see, so
+   this is checked here, before anything is sent.)
+6. No package in a `node_modules` folder of the tree (at the top, or next to a sent file;
+   `node_modules/@scope/<name>` too) is a link to a folder outside the tree that is in no
+   `node_modules` folder: a `file:` or `link:` dependency on a folder next to the repository.
+   vite leaves every package import to node, so the module net never sees it, from a config or
+   from a test, and the target would load its own copy, or none. Install it as a copy, move it
+   into the repository, or run here. A link to a folder inside the tree (a workspace package) and
+   a link into a `node_modules` folder (pnpm's store) go.
+7. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
    `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
    `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
    message names it: `-S` and `-M` would share a connection that has no keepalive (a run on a
    target that freezes would never end), and a jump host (`-J`, `ProxyJump`) gets none of
    dvitest's options. Put a jump host in your ssh config instead.
-6. No project sets an `allowOnly` of its own that differs from the root's: the root's value goes
+8. No project sets an `allowOnly` of its own that differs from the root's: the root's value goes
    on the target's command line (see "What a target gets"), and vitest gives it to every project
    there.
-7. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
+9. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
    pick files from this checkout's changes and results, which a target does not have (its tree is
    clean at the snapshot).
-8. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
-   folder are not the queue folder (`DVITEST_QUEUE_DIR`) or inside it, because the queue folder
-   may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
-   config loads.
+10. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
+    folder are not the queue folder (`DVITEST_QUEUE_DIR`) or inside it, because the queue folder
+    may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
+    config loads.
 
 THE TREE CHECK, before the install: the target compares its copy of the tree with the list of what
 was sent (the path, mode and blob id of every sent file, sent with them). A sent file that is
 missing (rtest leaves out what a `.rtestignore` names, and deletes it from its mirror), a sent file
 whose content differs (a mirror that kept an older copy), or a file that was not sent (an ignored or
 generated file a mirror kept from an earlier run) makes the target not ready: the run moves to the
-next target, and after the last one it runs here, and the line names up to three paths. Only
-`node_modules` (at any depth) is not compared, besides the history and the run's own folder
-(`.dvitest-run/`: a sent file there keeps the run here). The
+next target, and after the last one it runs here, and the line names up to three paths. Files
+that were not sent are not looked for in `node_modules` (at any depth: what the install makes),
+nor in the history (`.git`) and the run's own folder (`.dvitest-run/`: a sent file there keeps the
+run here) at the top of the tree. A sent (tracked) file in `node_modules` is still compared, but
+the install, which runs after the check, may change it. The
 time of every sent file is made from its content, so rsync's quick check (same size, same time)
 never keeps an old copy of a changed file.
 
 THE MODULE NET, after the run: the target lists every module vite transformed for the run (from
-vitest's main process, so a worker that crashed cannot hide one), and the config file's own imports
-(vite bundles them into the config), by its real path there, when vitest closes (after the global
+vitest's main process, so a worker that crashed cannot hide one), each config file and the config
+file's own imports (vite bundles them into the config), by its real path there, when vitest closes (after the global
 teardown, which can import too), and sends the list back with the result. A module outside the target's tree that has no `node_modules` part
 of its path and is not vitest's or dvitest's own code makes the run RED; the line names up to three
 of them, as paths from the top of the tree. Move the file into the repository, or run here with
@@ -332,7 +346,12 @@ Gaps this does not close, both directions:
   - the tree is clean: uncommitted and untracked files are in the snapshot, so `git status`
     shows nothing;
   - with no remote ref (or no history in common with it), there is no history at all: the
-    snapshot has no parent.
+    snapshot has no parent;
+  - the time of every file is made up: it is derived from the file's content (its blob id), not
+    the time here, so a test that reads a file's modification time sees another time.
+  The list of what was sent travels in `.dvitest-run/` at the top of the tree: on an `rtest`
+  target, a repository whose ignore rules match `.dvitest-run/` is not ready (rtest would leave the
+  list out), so the run moves, and runs here.
   A clean tree that is on the remote branch already is sent as that commit, with no snapshot.
   The repository on the target belongs to dvitest: one made by an older dvitest (which pushed
   HEAD with all its history) is removed and made again, and so is one of the other object format
@@ -463,7 +482,7 @@ says `redirectFailed: true` and one line says so.
   come first on every ssh line, before your own `ssh` words and before any config file: OpenSSH
   takes the first value of an option, so your ssh config (`ControlMaster`, `ControlPath`,
   `ServerAliveInterval 0`) cannot undo them. `-S` and `-M` are the exception (they set their value
-  each time), so they are not allowed in `ssh` (the supported shape, item 5). In the same way,
+  each time), so they are not allowed in `ssh` (the supported shape, item 7). In the same way,
   `ForwardAgent=no` and `ClearAllForwardings=yes` come first: your agent and your ports are never
   forwarded to a target, whatever your ssh config says (a shared target could use your agent
   while a run is there).

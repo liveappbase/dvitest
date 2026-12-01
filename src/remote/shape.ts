@@ -27,6 +27,17 @@
 // collapse `..` by text) are the same path, and with (3) and (4) that path is on the target. So
 // a chain of links, a link through another link, and a detour through a folder that is not sent
 // all stay here: v1 sends only the shape it can prove.
+// (i) CONFIG: every config file vitest resolved (the root's, each project's, an inline project's
+//     `extends` file, a container's) is inside the tree and sent. The target loads the config by the
+//     same path: one outside the tree, or one git ignores, would be the target's own file there, or
+//     none. vite's native config loader leaves the config file itself out of the module net's list,
+//     so the wall is here, before anything is sent, not in the net.
+// (j) PACKAGES: no `node_modules/<pkg>` or `node_modules/@scope/<pkg>` entry in the tree (at the top,
+//     or in a folder that holds a sent file) is a link whose REAL path is outside the top and has no
+//     `node_modules` part (a `file:` or `link:` dependency), dvitest's own folder excepted. vite
+//     externalizes every bare import, so the module net never sees such a package, from a config or
+//     from a test; on the target the install makes its own. A link inside the tree (a workspace
+//     package) and a link into a node_modules folder (pnpm's store) go.
 // (d) SSH: every target's own ssh words are inside the allowlist (config.ts; also refused when the
 //     config loads).
 // (e) SELECTION: no file selection made from this checkout's state (`--changed`, `--last-failed`,
@@ -37,6 +48,10 @@
 //     target gets the root's value on its command line (script.ts), and vitest gives it to every
 //     project there.
 //
+// THE TREE CHECK on the target (script.ts) skips node_modules at any depth only in its walk for
+// files that were NOT sent: a TRACKED file under node_modules is still compared (missing, changed),
+// but the install, which runs after the check, may change it there.
+//
 // The merge base being an ancestor of the remote sha by real parents is checked in the store, as a
 // guard behind (a) (sendcheck.ts).
 //
@@ -44,8 +59,8 @@
 // variable set on one side only that changes which tests run (the same files run; a test skips on
 // one side), and a file read outside the tree by a plain path (fs reads, an externalized require).
 // A MODULE vite transforms from outside the tree is caught after the run (modules.ts).
-import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, posix, relative } from 'node:path'
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, posix, relative, sep } from 'node:path'
 import { sshWordProblem } from './config.js'
 
 /** The real path of `p`: of its nearest folder that exists, with the rest joined on (a folder made
@@ -185,7 +200,58 @@ export function specPath(top: string, p: string, sent: ReadonlySet<string>, link
   return { kind: 'in', rel: at.join('/'), spelled }
 }
 
-export type ShapeItem = 'history' | 'tree' | 'specs' | 'links' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
+const within = (p: string, dir: string): boolean => {
+  const rel = relative(dir, p)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/** (j): every `node_modules/<pkg>` and `node_modules/@scope/<pkg>` entry at the top of the tree at
+ *  `top` (a real path) or in a folder that holds a sent file, that is a link whose real path is
+ *  outside the top, has no `node_modules` part, and is not inside an `own` folder: their paths from
+ *  the top, sorted. A dangling link reaches nothing here, and is not named. */
+export function linkedPackages(top: string, sent: readonly string[], own: readonly string[]): string[] {
+  const out: string[] = []
+  const look = (rel: string) => {
+    let st
+    try {
+      st = lstatSync(join(top, rel))
+    } catch {
+      return
+    }
+    if (!st.isSymbolicLink()) return
+    let r: string
+    try {
+      r = realpathSync(join(top, rel))
+    } catch {
+      return
+    }
+    if (!within(r, top) && !r.split(sep).includes('node_modules') && !own.some((o) => within(r, o))) out.push(rel)
+  }
+  for (const f of ['', ...foldersOf(new Set(sent))]) {
+    const nm = f === '' ? 'node_modules' : `${f}/node_modules`
+    let names: string[]
+    try {
+      names = readdirSync(join(top, nm))
+    } catch {
+      continue
+    }
+    for (const n of names) {
+      const rel = `${nm}/${n}`
+      if (n.startsWith('@') && !linkAt(top, rel)) {
+        let scoped: string[] = []
+        try {
+          scoped = readdirSync(join(top, rel))
+        } catch {
+          // not a folder
+        }
+        for (const m of scoped) look(`${rel}/${m}`)
+      } else look(rel)
+    }
+  }
+  return out.sort()
+}
+
+export type ShapeItem = 'history' | 'tree' | 'specs' | 'links' | 'config' | 'packages' | 'ssh' | 'selection' | 'folders' | 'allowOnly'
 
 export interface ShapeFacts {
   /** Why the history is not a full one (store.ts `historyProblem`), or null. */
@@ -205,6 +271,10 @@ export interface ShapeFacts {
   /** Every sent file that is a link here, with its text (`sentLinks`): what the link items read,
    *  and what the staged links are compared with (`linksMoved`). */
   links: ReadonlyMap<string, string>
+  /** (i): every config file vitest resolved (absolute paths). */
+  configs: readonly string[]
+  /** (j): the linked packages out of the tree (`linkedPackages`), from the top. */
+  packages: readonly string[]
   /** Each target the run may go to: its name and its ssh words (the program first). */
   ssh: readonly (readonly [string, readonly string[] | undefined])[]
   /** A file selection made from this checkout (`--changed`, `--last-failed`, `vitest related`), or null. */
@@ -219,11 +289,6 @@ export interface ShapeFailure {
   line: string
   /** The journal row's reason: no absolute path, no value. */
   journal: string
-}
-
-const within = (p: string, dir: string): boolean => {
-  const rel = relative(dir, p)
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
 /** The link rule, as the lines say it. */
@@ -287,6 +352,26 @@ export function supportedShape(f: ShapeFacts): ShapeFailure | null {
       item: 'links',
       line: `a sent link does not keep to the link rule (${RULE}), so on the target it could reach another file, or none: ${list}. Make the link keep to the rule, or run here.`,
       journal: `links break the link rule: ${list}`,
+    }
+  }
+  const configs: string[] = []
+  for (const c of new Set(f.configs)) {
+    const rel = relative(f.top, realPath(c)).split(sep).join('/')
+    if (rel.startsWith('../') || isAbsolute(rel) || !sent.has(rel)) configs.push(rel)
+  }
+  if (configs.length > 0) {
+    return {
+      item: 'config',
+      line: `a config file this run loaded is not sent (it is outside the git work tree, or git ignores it), so the target would load its own file at that place, or none: ${few(configs)}. Move it into the repository and track it, or run here.`,
+      journal: `config: ${configs.length} not sent`,
+    }
+  }
+  if (f.packages.length > 0) {
+    const list = few(f.packages)
+    return {
+      item: 'packages',
+      line: `a package in node_modules is a link to a folder outside the tree that is in no node_modules folder (a file: or link: dependency), so the target would load its own copy, or none: ${list}. Install it as a copy, move it into the repository, or run here.`,
+      journal: `packages: ${list}`,
     }
   }
   for (const [name, words] of f.ssh) {

@@ -5,8 +5,12 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tempDir } from './fixture.js'
 
-/** The module list of a run that loaded nothing from outside its tree (remote/modules.ts). */
-export const NO_MODULES = '{"modules":[],"own":[]}'
+/** The run id of the unit cells' remote runs (their `input`), and the name its report has. */
+export const RUN = 'r1'
+export const BLOB = `blob/${RUN}.json`
+
+/** The module list of run RUN, which loaded nothing from outside its tree (remote/modules.ts). */
+export const NO_MODULES = `{"run":"${RUN}","modules":[],"own":[]}`
 
 export function tarOf(files: Record<string, string>): Buffer {
   const dir = tempDir()

@@ -78,7 +78,11 @@
 //   names the file, and the run runs here RED; on the ssh kinds it goes, RED there as here. A test
 //   changed to red with the same size and its time put back, after a first run filled rtest's
 //   mirror: RED, never green. CONTROLS: no `.rtestignore`, the run goes, RED there as here; the same
-//   change with a new time, RED.
+//   steps with the file written again unchanged, the run goes, GREEN.
+// - REVIEW ROUND 12, A WARM SLOT: two runs one after the other from the same staged folder, the
+//   first one's install writing ignored outputs (a build folder, a generated module a test
+//   imports): both go and are green. rtest copies its mirror into a fresh run folder per run (and
+//   deletes what it leaves out from the mirror); the ssh transport syncs into a fresh folder per run.
 // - REVIEW ROUND 4 (ssh-container only: it needs the image): a repository another user owns that
 //   root's git trusts through `safe.directory` goes (a snapshot, a push from the store); CONTROL:
 //   with no entry, git refuses it and the reason names the dubious ownership.
@@ -87,7 +91,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
-import { freshE2E, runE2E, startE2E, writeE2EConfig, type E2ERun, type E2ESpec } from './support/e2e.js'
+import { freshE2E, INSTALL, runE2E, startE2E, writeE2EConfig, type E2ERun, type E2ESpec } from './support/e2e.js'
 import { git } from './support/remote.js'
 import { startTarget, targetImage, wanted, type E2ETarget, type Kind } from './support/targets.js'
 import { parkKey } from '../src/remote/health.js'
@@ -105,10 +109,11 @@ const GREEN = ['tests/b.test.mjs', 'tests/c.test.mjs']
 const read = (f: string) => readFileSync(f, 'utf8')
 /** The run went to the target and its result was merged here: the line, no globalSetup here,
  *  and the one remote row. (A run that moved back here also prints the sending line.) */
-const wentAway = (r: E2ERun, to = 'box') => {
+const wentAway = (r: E2ERun, to = 'box', rows = 1) => {
   expect(r.output).toContain(`to target "${to}"`)
   expect(r.globalSetup, r.output).toBe(0)
-  expect(r.admits.filter((a) => a.remote === to), r.output).toHaveLength(1)
+  // the journal of the fixture's queue: one remote row per run that went (`rows` runs of it so far)
+  expect(r.admits.filter((a) => a.remote === to), r.output).toHaveLength(rows)
 }
 /** The report without vitest's own stack frames: here vitest is linked from this repo, on the
  *  target it is installed in the tree, so only those frames' paths differ. */
@@ -997,15 +1002,17 @@ it('waits', async () => {
       expect(away.code, away.output).toBe(1)
     }, 600_000)
 
-    const sameSize = async (keepTime: boolean) => {
+    /** A first run fills the mirror; then the test is written again, RED (`change`) or the same, at
+     *  the same size, and its time put back. */
+    const sameSize = async (change: boolean) => {
       const dir = fresh()
       const f = join(dir, 'tests', 'q.test.mjs')
       writeFileSync(f, `import { it, expect } from 'vitest'\nit('q', () => { expect(1).toBe(1) })\n`)
       commitAll(dir, 'green')
       const first = await runE2E(dir, ['q.test'])
       const m = statSync(f).mtime
-      writeFileSync(f, `import { it, expect } from 'vitest'\nit('q', () => { expect(1).toBe(2) })\n`)
-      if (keepTime) utimesSync(f, m, m)
+      writeFileSync(f, `import { it, expect } from 'vitest'\nit('q', () => { expect(1).toBe(${change ? 2 : 1}) })\n`)
+      utimesSync(f, m, m)
       const here = await runE2E(dir, ['q.test'], { DVITEST_LOCAL: '1' })
       const away = await runE2E(dir, ['q.test'])
       return { first, here, away }
@@ -1023,10 +1030,29 @@ it('waits', async () => {
       expect(r.away.output).not.toMatch(/this run stays here/)
     }, 900_000)
 
-    it('round 11 CONTROL: the same change with a new time: RED', async () => {
+    it('round 11 CONTROL: the same steps, the file written again UNCHANGED: the run goes, GREEN there as here', async () => {
       const r = await sameSize(false)
       expect(r.first.code, r.first.output).toBe(0)
-      expect(r.away.code, r.away.output).toBe(1)
+      expect(r.here.code, r.here.output).toBe(0)
+      // the first run went too: the second remote row of the fixture's journal
+      wentAway(r.away, 'box', 2)
+      expect(r.away.code, r.away.output).toBe(0)
+    }, 900_000)
+
+    it('round 12: a WARM SLOT: two runs one after the other, the first one\'s install writes ignored outputs (a build folder, a generated module a test imports): BOTH go, green', async () => {
+      // the install makes them in the target's copy of the tree; the second run must not find them
+      // there (the tree check would call them "not sent" and the run would never go again)
+      const dir = fresh({ opts: { install: `${INSTALL} && mkdir -p ignored/build && echo built > ignored/build/out.txt && printf 'export const made = 1\\n' > ignored/gen.mjs` } })
+      writeFileSync(join(dir, 'tests', 'w.test.mjs'), `import { it, expect } from 'vitest'\nimport { made } from '../ignored/gen.mjs'\nit('the install made it', () => { expect(made).toBe(1) })\n`)
+      commitAll(dir, 'a test imports a generated module')
+      const one = await runE2E(dir, ['w.test'])
+      const two = await runE2E(dir, ['w.test'])
+      for (const [i, r] of [one, two].entries()) {
+        wentAway(r, 'box', i + 1)
+        expect(r.output).toMatch(/dvitest: started \S+/)
+        expect(r.output).not.toMatch(/not ready/)
+        expect(r.code, r.output).toBe(0)
+      }
     }, 900_000)
 
     it('cell 11: Ctrl-C leaves no process of the run and no run folder on the target', async () => {

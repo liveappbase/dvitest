@@ -5,9 +5,10 @@
 // 2. THE POLICY, with the target in its context, BEFORE ANY TRANSPORT CALL: a refusal is journaled
 //    and the run does not run (a run the policy refuses cannot leave by DVITEST_TARGET).
 // 3. THE SUPPORTED SHAPE (shape.ts), one check before anything is staged, packed, probed or pushed:
-//    a full clone, a tree with no filter attribute and no nested repository, every resolved spec in
-//    the sent list, ssh words in the allowlist, no selection from this checkout, no content folder
-//    in the queue folder. Anything else stays here, one line naming the first item that failed.
+//    a full clone, a tree with no filter attribute and no nested repository, every resolved spec and
+//    every config file in the sent list, no package linked from outside the tree, ssh words in the
+//    allowlist, no selection from this checkout, no content folder in the queue folder. Anything
+//    else stays here, one line naming the first item that failed.
 // 4. THE SEND CHECK (sendcheck.ts): a credential-like file that is not on the remote branch keeps
 //    the run here. What goes is the staged list, and as history ONE snapshot commit of it on top
 //    of the remote branch's own history.
@@ -20,9 +21,10 @@
 //
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
 import { queueConfig, type QueueConfig } from '../queue/config.js'
@@ -34,7 +36,7 @@ import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
-import { linksMoved, realPath, sentLinks, supportedShape } from './shape.js'
+import { linkedPackages, linksMoved, realPath, sentLinks, supportedShape } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
@@ -43,7 +45,10 @@ import type { RemoteOptions, Target } from './types.js'
 interface VitestLike {
   version: string
   config: Record<string, any> & { watch: boolean; reporters: unknown[]; root: string }
-  projects?: { config: Record<string, any> }[]
+  projects?: { config: Record<string, any>; vite?: { config?: { configFile?: string } }; viteConfig?: { configFile?: string } }[]
+  /** The root's vite server and config: their config file (vitest 5.1). */
+  vite?: { config?: { configFile?: string } }
+  viteConfig?: { configFile?: string }
   globTestSpecifications: (filters?: string[]) => Promise<TestSpecification[]>
   /** Public since vitest 3: forget the spec lists globbed so far. */
   clearSpecificationsCache?: (moduleId?: string) => void
@@ -123,6 +128,28 @@ async function localSlotFree(opts: { queue?: RemoteOptions & { dir?: string } } 
 export function ownAllowOnly(vitest: Pick<VitestLike, 'config' | 'projects'>): string[] {
   const root = vitest.config.allowOnly === true
   return (vitest.projects ?? []).filter((p) => (p.config.allowOnly === true) !== root).map((p) => String(p.config.name ?? '') || '(unnamed)')
+}
+
+/** Every config file vitest resolved: the root's, each project's (an inline project's `extends`
+ *  file is its server's), and each container's (vitest 5.1 keeps them in `_containerConfigFiles`). */
+export function configFiles(vitest: Pick<VitestLike, 'config' | 'projects' | 'vite' | 'viteConfig'>): string[] {
+  const out = [vitest.vite?.config?.configFile, vitest.viteConfig?.configFile]
+  for (const p of vitest.projects ?? []) out.push(p.vite?.config?.configFile, p.viteConfig?.configFile)
+  const containers: unknown = vitest.config._containerConfigFiles
+  if (Array.isArray(containers)) out.push(...containers)
+  return [...new Set(out.filter((f): f is string => typeof f === 'string' && f !== ''))]
+}
+
+/** dvitest's own package folder (a real path): a link to it in node_modules is not a linked
+ *  package of the project (shape.ts (j)). */
+function ownPackage(): string {
+  let d = dirname(fileURLToPath(import.meta.url))
+  while (!existsSync(join(d, 'package.json'))) {
+    const up = dirname(d)
+    if (up === d) break
+    d = up
+  }
+  return realPath(d)
 }
 
 const say = (line: string) => process.stderr.write(`${line}\n`)
@@ -272,6 +299,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     ownAllowOnly: ownAllowOnly(vitest),
     sent: list.files,
     links,
+    configs: configFiles(vitest),
+    packages: linkedPackages(realPath(g.top), list.files, [ownPackage()]),
     ssh: choice.targets.map((t) => [t.name, t.ssh] as const),
     selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),
     folders: { content: [join(cache, 'stage'), join(cache, 'history'), join(cache, 'known'), tmpdir()].map(realPath), queue: cfg?.enabled === true ? realPath(cfg.dir) : null },

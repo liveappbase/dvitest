@@ -19,15 +19,17 @@
 //    missing (rtest leaves out what a `.rtestignore` names, and deletes it from its mirror) or
 //    changed (a mirror that kept an older copy), or any file that was not sent (an ignored file a
 //    mirror kept from an earlier run, a generated module), is NOT READY: 125, with one line naming
-//    up to three paths, so the run moves. Not compared: node_modules at any depth (what the install
-//    makes; a mirror may keep it), and at the top `.git` (the history, step 4) and `.dvitest-run`
-//    (this run's own folder). The raw bytes are compared, never git's stored form, so a filter or
+//    up to three paths, so the run moves. Not walked for files that were not sent: node_modules at
+//    any depth (what the install makes; a mirror may keep it; a TRACKED file in it is still compared,
+//    and the install, after the check, may change it), and at the top only `.git` (the history,
+//    step 4) and `.dvitest-run` (this run's own folder). The raw bytes are compared, never git's stored form, so a filter or
 //    an eol rule (a Git LFS file) does not need the same git setup on the target.
 // 6. The project's INSTALL command (not ready, 125, when it fails).
 // 7. The run itself in the TARGET ROLE (DVITEST_ROLE=target: it never
 //    routes again), with vitest's default reporter (on stderr, live) and the blob reporter.
-// 8. The result folder (exit code, the target's root, the blob, and the list of modules the run
-//    loaded: modules.ts) as a tar on stdout.
+// 8. The result folder (exit code, the target's root, the blob named after the run, and the list
+//    of modules the run loaded, with the run's id: modules.ts) as a tar on stdout. Nothing in it is
+//    deleted: a report or a list another run left there is not this run's (result.ts).
 // Everything it writes stays under the run's folder.
 
 export interface ScriptParts {
@@ -108,7 +110,7 @@ try {
   const walk = (rel) => {
     for (const d of fs.readdirSync(path.join(top, rel), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       if (rel === '' && (d.name === '.git' || d.name === '.dvitest-run')) continue
-      if (d.name === 'node_modules' && !want.has(rel === '' ? d.name : rel + '/' + d.name)) continue
+      if (d.name === 'node_modules') continue
       const r = rel === '' ? d.name : rel + '/' + d.name
       if (d.isDirectory()) walk(r)
       else if (!want.has(r)) bad.push(r + ' (not sent)')
@@ -182,7 +184,7 @@ export function targetScript(p: ScriptParts): string {
   if (p.install !== undefined && p.install.trim() !== '') lines.push(`( ${p.install}\n) || notready 'the install command failed'`)
   lines.push('export DVITEST_ROLE=target DVITEST_RUN="$RUN" DVITEST_MODULES="$O/modules"')
   const only = p.ci?.allowOnly === undefined ? '' : p.ci.allowOnly ? ' --allowOnly' : ' --no-allowOnly'
-  lines.push(`${p.command.map((w) => mapWord(w, p.localTop)).join(' ')}${only} --reporter=default --reporter=blob --outputFile.blob="$O/blob/blob.json"`)
+  lines.push(`${p.command.map((w) => mapWord(w, p.localTop)).join(' ')}${only} --reporter=default --reporter=blob --outputFile.blob="$O/blob/$RUN.json"`)
   lines.push(
     'rc=$?',
     `printf '%s\\n' "$rc" > "$O/rc"`,
