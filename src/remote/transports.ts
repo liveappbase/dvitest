@@ -62,7 +62,7 @@
 // are 0700 whatever the umask, and the repository is made with `--shared=0600`, so every folder a
 // later push adds is 0700 too (a run folder gets the staged folder's 0700 through rsync).
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { shellQuote } from './script.js'
 import { OWN_CONFIG, ownEnv, USER_GIT, USER_GIT_ENV, userConfigEnv, userEnv } from './store.js'
@@ -252,51 +252,85 @@ export function rtestTransport(): Transport {
       // rtest sends the folder that holds the staged tree (and nothing else): its run folder then
       // holds the tree under the top's own name, with room beside it for the run's TMPDIR (script.ts)
       const root = dirname(r.send.dir)
-      let gitDir: string
-      try {
-        gitDir = execFileSync('git', ['-C', r.top, ...USER_GIT, 'rev-parse', '--absolute-git-dir'], { env: userEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-      } catch {
-        return notReady(r, 'the git folder of the tree could not be found')
+      // RTEST'S GIT sees that folder with an index of the run's snapshot (the tree as sent) under the
+      // tree's name, so every sent file is tracked there and no ignore rule drops one (a file added
+      // with -f); from the history store, which is bare, so it is read as a work tree. With no
+      // history (`history: false`): the tree's own git, whose index does not line up with the folder
+      const index = `${root}.rtest-index`
+      let git: Record<string, string>
+      if (r.history !== null) {
+        try {
+          unlinkSync(index)
+        } catch {
+          // none left by an earlier run
+        }
+        try {
+          execFileSync('git', ['--git-dir', r.history.repo, ...OWN_CONFIG, '-c', 'core.bare=false', '--work-tree', root, 'read-tree', `--prefix=${basename(r.send.dir)}/`, r.history.head], {
+            env: ownEnv({ GIT_INDEX_FILE: index }, childEnv()),
+            stdio: ['ignore', 'ignore', 'ignore'],
+          })
+        } catch {
+          return notReady(r, "the index for rtest's git could not be made")
+        }
+        git = { GIT_DIR: r.history.repo, GIT_INDEX_FILE: index, GIT_WORK_TREE: root, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.bare', GIT_CONFIG_VALUE_0: 'false' }
+      } else {
+        try {
+          git = { GIT_DIR: execFileSync('git', ['-C', r.top, ...USER_GIT, 'rev-parse', '--absolute-git-dir'], { env: userEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(), GIT_WORK_TREE: root }
+        } catch {
+          return notReady(r, 'the git folder of the tree could not be found')
+        }
       }
       const env: NodeJS.ProcessEnv = {
         ...childEnv(),
-        // rtest's own git reads the user's config and ignore files as the send list did, and the
-        // real history too (store.ts)
+        // rtest's own git reads the user's config and ignore files as the send list did (store.ts)
         ...userConfigEnv(),
         ...USER_GIT_ENV,
-        GIT_DIR: gitDir,
-        GIT_WORK_TREE: root,
+        ...git,
         RTEST_SSH: sshLine(t, r.answerMs).join(' '),
         RTEST_NO_MUX: '1',
       }
-      // WHAT RTEST WOULD LEAVE OUT, asked as rtest asks it, in the staged folder, with its own
-      // environment: an ignore file that is ignored itself (and so not sent) can un-ignore a file
-      // here, and in the staged folder the same file is ignored. Anything listed keeps the run off
-      // this target, before anything is pushed or synced
-      let ignored: string[]
       try {
-        ignored = execFileSync('git', ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-          .split('\0')
-          .filter((p) => p !== '')
-      } catch {
-        return notReady(r, "rtest's git could not list the staged copy")
+        return await rtestWith(r, root, env)
+      } finally {
+        try {
+          unlinkSync(index)
+        } catch {
+          // there was none
+        }
       }
-      if (ignored.length > 0) {
-        const list = ignored.length <= 3 ? ignored.join(', ') : `${ignored.slice(0, 3).join(', ')} and ${ignored.length - 3} more`
-        return notReady(r, `rtest's git ignores a sent file in the staged copy (an ignore file that is not sent un-ignores it here), so rtest would leave it out: ${list}. Track that ignore file, or run here`)
-      }
-      const early = await pushHistory(r)
-      if (early !== null) return early
-      // rtest sends the folder it is given (the staged list), and runs the script from the same
-      // place in it as the folder it is started from
-      const cwd = join(r.send.dir, relative(r.top, r.cwd))
-      mkdirSync(cwd, { recursive: true })
-      // the client keeps the session's stdin open while it runs: no TTY, so the server stops the
-      // run when it closes (a Ctrl-C here)
-      const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', root, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
-      return { code: res.code, stdout: res.stdout }
     },
   }
+}
+
+/** The rtest client's run, with its environment `env`, of the folder `root`. */
+async function rtestWith(r: TransportRun, root: string, env: NodeJS.ProcessEnv): Promise<TransportResult> {
+  const t = r.target
+  // WHAT RTEST WOULD LEAVE OUT, asked as rtest asks it, in the staged folder, with its own
+  // environment: an ignore file that is ignored itself (and so not sent) can un-ignore a file
+  // here, and in the staged folder the same file is ignored. Anything listed keeps the run off
+  // this target, before anything is pushed or synced
+  let ignored: string[]
+  try {
+    ignored = execFileSync('git', ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split('\0')
+      .filter((p) => p !== '')
+  } catch {
+    return notReady(r, "rtest's git could not list the staged copy")
+  }
+  if (ignored.length > 0) {
+    const list = ignored.length <= 3 ? ignored.join(', ') : `${ignored.slice(0, 3).join(', ')} and ${ignored.length - 3} more`
+    return notReady(r, `rtest's git ignores a sent file in the staged copy (an ignore file that is not sent un-ignores it here), so rtest would leave it out: ${list}. Track that ignore file, or run here`)
+  }
+  const early = await pushHistory(r)
+  if (early !== null) return early
+  // rtest sends the folder it is given (the staged list), and runs the script from the same
+  // place in it as the folder it is started from
+  const cwd = join(r.send.dir, relative(r.top, r.cwd))
+  mkdirSync(cwd, { recursive: true })
+  // the client keeps the session's stdin open while it runs: no TTY, so the server stops the
+  // run when it closes (a Ctrl-C here)
+  const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', root, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
+  return { code: res.code, stdout: res.stdout }
 }
 
 export function sshTransport(): Transport {

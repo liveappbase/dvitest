@@ -194,8 +194,18 @@ const request = (o: { transport: 'ssh' | 'rtest'; ssh: string[]; rtest?: string;
     signal: new AbortController().signal,
     onStderr: () => {},
     answerMs: 30_000,
-    send: { dir: top, files: ['notes.txt'] },
+    send: { dir: stageCopy(top, ['notes.txt']), files: ['notes.txt'] },
   } as TransportRun
+}
+/** A staged copy of `files` of `top`, in a folder of its own (as the start stages it: the folder
+ *  that holds it holds nothing else). */
+const stageCopy = (top: string, files: string[]): string => {
+  const stage = join(tempDir(), 'repo')
+  for (const f of files) {
+    mkdirSync(dirname(join(stage, f)), { recursive: true })
+    writeFileSync(join(stage, f), readFileSync(join(top, f)))
+  }
+  return stage
 }
 
 describe('round 9, C: no agent and no forwarding on EVERY ssh line', () => {
@@ -283,7 +293,7 @@ describe("round 9, D: rtest's own git reads the user's config files", () => {
     const rlog = join(home, 'rtest.log')
     await withFakeEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: rlog, HOME: home, GIT_CONFIG_GLOBAL: own, XDG_CONFIG_HOME: xdg }, async () => {
       const r = request({ transport: 'rtest', ssh: [fakeSsh()], rtest: fakeRtest(), top })
-      await rtestTransport().run({ ...r, send: { dir: top, files: ['extra.txt', 'notes.txt'] } })
+      await rtestTransport().run({ ...r, send: { dir: stageCopy(top, ['extra.txt', 'notes.txt']), files: ['extra.txt', 'notes.txt'] } })
     })
     expect(ignored(rlog)).toEqual([''])
   })

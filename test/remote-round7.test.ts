@@ -201,8 +201,15 @@ describe('round 7, B: every child a transport starts gets a fixed environment', 
       signal: new AbortController().signal,
       onStderr: () => {},
       answerMs: 30_000,
-      send: { dir: top, files: ['notes.txt'] },
+      send: { dir: stageOf(top), files: ['notes.txt'] },
     } as TransportRun
+  }
+  /** The staged copy of `top`'s one file, in a folder of its own (as the start stages it). */
+  const stageOf = (top: string) => {
+    const stage = join(tempDir(), 'repo')
+    mkdirSync(stage)
+    writeFileSync(join(stage, 'notes.txt'), readFileSync(join(top, 'notes.txt')))
+    return stage
   }
 
   it('the ssh transport: the probe, the history push, rsync and the run', async () => {

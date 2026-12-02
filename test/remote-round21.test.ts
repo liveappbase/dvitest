@@ -309,6 +309,56 @@ describe('round 21, D: a module the run itself makes in its temp folder', () => 
 //   the tree under the top's own name, with the run's TMPDIR beside it; and it reads no
 //   `.rtestignore` of the tree (one at the top of the folder it is given, which holds none).
 describe('round 21, F: what rtest is given', () => {
+  /** The rtest transport's run of a repository `top` (made by `make`), staged as the start stages it,
+   *  with the fake rtest client: what it was given, and the transport's own stderr. */
+  const rtestRun = async (make: (top: string) => void) => {
+    const { rtestTransport } = await import('../src/remote/transports.js')
+    const base = tempDir()
+    const top = join(base, 'repo')
+    mkdirSync(top)
+    git(top, 'init', '-q')
+    make(top)
+    git(top, 'add', '.')
+    git(top, 'commit', '-qm', 'h')
+    const list = listSend(top, null)
+    const stage = join(base, 'stage', 'repo')
+    mkdirSync(stage, { recursive: true })
+    const files = stageSend(list, stage)
+    const home = tempDir()
+    const rlog = join(home, 'rtest.log')
+    let err = ''
+    await withFakeEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: rlog }, async () => {
+      await rtestTransport().run({
+        target: { name: 'box', transport: 'rtest', host: 'h', ssh: [fakeSsh()], rtest: fakeRtest() },
+        run: `${Date.now()}-1-f`,
+        top,
+        cwd: top,
+        script: 'true',
+        history: { head: git(top, 'rev-parse', 'HEAD').trim(), base: null, repo: join(top, '.git') },
+        gitDir: '.dvitest/git/k.git',
+        signal: new AbortController().signal,
+        onStderr: (c: Buffer) => {
+          err += c.toString('utf8')
+        },
+        answerMs: 30_000,
+        send: { dir: stage, files },
+      } as unknown as TransportRun)
+    })
+    return { base, files, err, log: lines(rlog).join('\n') }
+  }
+
+  it('a TRACKED file an ignore rule matches (added with -f) is sent, and rtest\'s git ignores nothing: rtest is called', async () => {
+    const r = await rtestRun((top) => {
+      writeFileSync(join(top, '.gitignore'), '*.log\n')
+      writeFileSync(join(top, 'kept.log'), 'k\n')
+      git(top, 'add', '-f', 'kept.log')
+    })
+    expect(r.files).toContain('kept.log')
+    expect(r.err).not.toMatch(/rtest's git ignores/)
+    expect(r.log).toMatch(/^ARGS=/m)
+    expect(r.log).toMatch(/^IGNORED=$/m)
+  })
+
   it('-C names the folder that holds the staged tree, and that folder holds the tree only; rtest\'s git there ignores nothing', async () => {
     const { rtestTransport } = await import('../src/remote/transports.js')
     const base = tempDir()
