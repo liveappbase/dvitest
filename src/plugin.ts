@@ -707,7 +707,19 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
       g[HOOKED] ??= new WeakMap<object, Hooked>()
       const hooked = g[HOOKED] as WeakMap<object, Hooked>
       const prior = hooked.get(vitest)
-      if (prior?.config === vitest.config) return
+      if (prior?.config === vitest.config) {
+        // TARGETS IN ONLY SOME PROJECT CONFIGS: a dvitest() with no targets took this start first,
+        // so these targets cannot send it; a run that would have gone says so (once per start)
+        if ((opts.targets?.length ?? 0) > 0 && !asked().has(vitest.config)) {
+          asked().add(vitest.config)
+          if (await wouldGo(vitest as never, opts)) {
+            process.stderr.write(
+              "dvitest: this run stays here — the targets are set in only some project configs, and a dvitest() with no targets took the run first. Put the same dvitest({ targets }) in each project's config, or use `extends: true`.\n",
+            )
+          }
+        }
+        return
+      }
       // a restart (a config edit) happens only in watch mode, which admits nothing, so the
       // globalSetup mark of the earlier start is never read again
       if (prior !== undefined) prior.run.close()
@@ -755,6 +767,19 @@ function asked(): WeakSet<object> {
   return g[ASKED] as WeakSet<object>
 }
 
+/** Would this start have asked for a target with these targets (anything but a quiet local route)?
+ *  A DVITEST_TARGET no target has counts: the run would have failed there. */
+async function wouldGo(vitest: { config: object } & Record<string, any>, opts: RemoteOptions): Promise<boolean> {
+  try {
+    const { chooseRoute } = await import('./remote/route.js')
+    const { runShape } = await import('./remote/start.js')
+    const choice = await chooseRoute(opts, runShape(vitest as never), { env: process.env, localTraits: [process.platform, process.arch], localSlotFree: async () => false, isParked: () => false })
+    return !(choice.kind === 'local' && choice.quiet)
+  } catch {
+    return true
+  }
+}
+
 /** TARGETS NO HOOK READ: a plugin with targets in the ROOT config of a project-based run is asked
  *  for no route (vitest 5.1 calls `configureVitest` only for each project's plugins, and a project
  *  that does not extend the root config does not get the root's plugins; a project's own dvitest()
@@ -763,14 +788,7 @@ function asked(): WeakSet<object> {
  *  it stays here, and how to fix it. */
 export async function rootTargetsUnread(vitest: { config: object } & Record<string, any>, opts: RemoteOptions): Promise<void> {
   if (asked().has(vitest.config)) return
-  try {
-    const { chooseRoute } = await import('./remote/route.js')
-    const { runShape } = await import('./remote/start.js')
-    const choice = await chooseRoute(opts, runShape(vitest as never), { env: process.env, localTraits: [process.platform, process.arch], localSlotFree: async () => false, isParked: () => false })
-    if (choice.kind === 'local' && choice.quiet) return
-  } catch {
-    // a DVITEST_TARGET no target has: the run would have failed there; it says so here
-  }
+  if (!(await wouldGo(vitest, opts))) return
   process.stderr.write(
     "dvitest: this run stays here — the targets are set in the root config, and vitest calls a root plugin for a project only when the project extends the root config. Put dvitest({ targets }) in each project's config, or use `extends: true`.\n",
   )

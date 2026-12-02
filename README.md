@@ -213,7 +213,9 @@ dvitest({ targets }) }`, vitest calls no plugin hook, so the run fails at its fi
 one line that says so. In a config with `test.projects`, put the plugin with its targets in each
 project's config (or use inline projects with `extends: true`): vitest calls the root config's
 plugin for a project only when the project extends the root config. Targets in the root config
-alone keep the run here, and one line says why.
+alone keep the run here, and one line says why. So do targets in only some project configs when a
+project whose dvitest() has no targets comes first: give each project the same
+`dvitest({ targets })`.
 
 ### Where a run goes
 
@@ -488,8 +490,12 @@ here.
 EVERYTHING ELSE THAT GOES TO A TARGET is scanned the same way, before any call to a target: the
 whole script it runs (the install command, the command-line arguments, the branch name, the
 `requires` values, the allowed variables), the list of the sent paths, and the target's own
-settings a transport passes on (host, folders, ssh words). A match keeps the run here, and the
-line names the part and the rule, never the value.
+settings a transport passes on (host, folders, ssh words). And every program a built-in transport
+starts (ssh, rsync, git push, the rtest client) is scanned as it would be started: its whole
+command line (the top's folder name and the folder you start in are in it), what is written to its
+stdin, the folder it starts in, and the variables set for it. The whole run is checked that way
+before its first call, so a match starts nothing. A match keeps the run here, and the line names
+the part and the rule, never the value.
 
 rtest keeps a mirror of what it was sent on its server after the run, so this check is the only
 wall against what is sent; the tree check (above) is the wall against what the mirror keeps.

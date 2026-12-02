@@ -9,14 +9,14 @@
 // nothing else: start.ts) to the server's mirror of that folder, so the tree is
 // `<run folder>/<the top's name>` there too, copies it into a private run folder, runs the script there behind the server's own
 // queue, and deletes the run folder at the end. The mirror STAYS on the server for the next run:
-// that is why the send check runs before any call. rtest asks git what to leave out; it is pointed
-// at the tree's own git (GIT_DIR, and GIT_WORK_TREE = the staged folder), with the user's config
-// and ignore files as the send list read them (`userConfigEnv`): with no git, rtest reads
-// `.gitignore` files itself, and would drop a tracked file that a pattern matches. That alone does
-// NOT make its answer the send list's: the staged folder holds only sent files, so an ignore file
-// that is ignored itself (not sent) can un-ignore a file here that the staged folder's ignore files
-// ignore. So before rtest is called, the same question is asked in the staged folder with rtest's
-// environment, and a non-empty answer keeps the run off the target. What rtest leaves out it also
+// that is why the send check runs before any call. rtest asks git what to leave out; its git sees
+// the folder it is given (GIT_WORK_TREE = the folder that holds the staged folder) with the user's
+// config and ignore files as the send list read them (`userConfigEnv`): with no git, rtest reads
+// `.gitignore` files itself, and would drop a tracked file that a pattern matches. GIT_DIR is the
+// run's history store, with an index of the run's snapshot read in under the tree's name, so every
+// sent file is tracked there; with no history (`history: false`) it is the tree's own git, whose
+// index does not line up with that folder. So before rtest is called, the same question is asked
+// there with rtest's environment, and a non-empty answer keeps the run off the target. What rtest leaves out it also
 // deletes from the mirror (`--delete-excluded`), so a file it ignored is MISSING there, never an old
 // copy.
 //
@@ -29,6 +29,11 @@
 // end. THE JANITOR, at every start: a run folder whose run is gone (its pid is dead) goes; one with
 // no pid (the connection was lost between the sync and the run) goes once its run id is an hour
 // old.
+//
+// THE WALL: every program a transport starts (ssh, rsync, git push, the rtest client) is started
+// through one function (`exec`), which scans its command line, its stdin, its folder and the
+// variables set for it first, and starts nothing on a match; the start rehearses the whole run that
+// way before its first call (`rehearseOutbound`), so a match starts nothing at all.
 //
 // KEEPALIVE: every ssh this starts (the probe, the history push, the sync, the run; and rtest's own
 // ssh, through RTEST_SSH) sends a keepalive a third of `answerMs` apart and gives up after three
@@ -61,10 +66,12 @@
 // modes (layout 2). PRIVATE FOLDERS: the history repository and the ssh transport's runs folder
 // are 0700 whatever the umask, and the repository is made with `--shared=0600`, so every folder a
 // later push adds is 0700 too (a run folder gets the staged folder's 0700 through rsync).
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { shellQuote } from './script.js'
+import { scanOutbound } from './sendcheck.js'
 import { OWN_CONFIG, ownEnv, USER_GIT, USER_GIT_ENV, userConfigEnv, userEnv } from './store.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
 
@@ -133,13 +140,53 @@ interface Done {
   stderr: string
 }
 
+/** A part of a start that looks like a credential: the part's name and the rule, never the value. */
+export interface OutboundHit {
+  part: string
+  rule: string
+}
+
+/** A start that the scan refused: nothing was started. */
+class OutboundRefused extends Error {
+  constructor(readonly hit: OutboundHit) {
+    super(`the ${hit.part} that would go to the target looks like a credential (${hit.rule})`)
+  }
+}
+
+/** Set while a run is REHEARSED (`rehearseOutbound`): every start is scanned and none is made. */
+const REHEARSAL = new AsyncLocalStorage<true>()
+
+/** THE SCAN OF ONE START, the one wall in front of every program a transport starts: its whole
+ *  command line, the bytes written to its stdin, the folder it starts in (rtest sends its place in
+ *  the tree) and the variables set for it (rtest's and git's ssh line) besides the fixed ones
+ *  passed on from here. Never the tree's files, which the send check scans. */
+function scanStart(what: string, cmd: string, args: readonly string[], o: { cwd?: string; env?: NodeJS.ProcessEnv; input?: Buffer }): OutboundHit | null {
+  const own = Object.entries(o.env ?? {}).filter(([k]) => !CHILD_ENV.includes(k))
+  const parts: [string, string][] = [
+    [`${what} command line`, [cmd, ...args].join('\n')],
+    ['script sent on stdin', o.input?.toString('latin1') ?? ''],
+    [`${what} working folder`, o.cwd ?? ''],
+    [`${what} environment`, own.map(([, v]) => v ?? '').join('\n')],
+  ]
+  return scanOutbound(
+    parts.map(([, text]) => text),
+    parts,
+  )
+}
+
 /** Run a child; stderr goes to `onStderr` (or is kept), stdout is kept. The signal stops it.
- *  `input` is written to its stdin, which then stays open (`keepStdin`). */
+ *  `input` is written to its stdin, which then stays open (`keepStdin`). EVERY program a transport
+ *  starts goes through here (`what` names it in a refusal), and is scanned first (`scanStart`): a
+ *  match starts nothing and rejects. In a rehearsal nothing is started, and every start succeeds. */
 function exec(
+  what: string,
   cmd: string,
   args: string[],
   o: { cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; onStderr?: (c: Buffer) => void; keepStdin?: boolean; input?: Buffer },
 ): Promise<Done> {
+  const hit = scanStart(what, cmd, args, o)
+  if (hit !== null) return Promise.reject(new OutboundRefused(hit))
+  if (REHEARSAL.getStore() === true) return Promise.resolve({ code: 0, stdout: Buffer.alloc(0), stderr: '' })
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>
     try {
@@ -180,7 +227,7 @@ function exec(
 async function sshProbe(t: Target, o: { answerMs: number; signal: AbortSignal }): Promise<void> {
   const [cmd, ...pre] = sshLine(t, o.answerMs)
   const secs = connectSecs(o.answerMs)
-  const r = await exec(cmd!, [...pre, t.host!, 'true'], { signal: o.signal })
+  const r = await exec('ssh', cmd!, [...pre, t.host!, 'true'], { signal: o.signal })
   if (o.signal.aborted) throw new Error(`no answer in ${secs} s`)
   if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || `ssh exited with ${r.code}`)
 }
@@ -188,7 +235,7 @@ async function sshProbe(t: Target, o: { answerMs: number; signal: AbortSignal })
 /** One command on the target over ssh; its stderr is kept for the reason line. */
 function sshRun(r: TransportRun, script: string): Promise<Done> {
   const [cmd, ...pre] = sshLine(r.target, r.answerMs)
-  return exec(cmd!, [...pre, r.target.host!, `bash -c ${shellQuote(script)}`], { signal: r.signal })
+  return exec('ssh', cmd!, [...pre, r.target.host!, `bash -c ${shellQuote(script)}`], { signal: r.signal })
 }
 
 const notReady = (r: TransportRun, why: string, code = 125): TransportResult => {
@@ -234,7 +281,7 @@ async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResu
   const refs = [`+${r.history.head}:refs/dvitest/${r.run}/head`, ...(r.history.base === null ? [] : [`+${r.history.base.sha}:refs/dvitest/${r.run}/base`])]
   // FROM THE STORE, never the user's repository; nothing of the user's config decides what goes
   const env = ownEnv({ GIT_SSH_COMMAND: sshLine(t, r.answerMs).map(shellQuote).join(' ') }, childEnv())
-  const pushed = await exec('git', ['--git-dir', r.history.repo, ...OWN_CONFIG, ...PUSH_CONFIG, 'push', '-q', '--no-verify', '--no-follow-tags', '--no-signed', `${t.host!}:${r.gitDir}`, ...refs], {
+  const pushed = await exec('git push', 'git', ['--git-dir', r.history.repo, ...OWN_CONFIG, ...PUSH_CONFIG, 'push', '-q', '--no-verify', '--no-follow-tags', '--no-signed', `${t.host!}:${r.gitDir}`, ...refs], {
     env,
     signal: r.signal,
   })
@@ -329,7 +376,7 @@ async function rtestWith(r: TransportRun, root: string, env: NodeJS.ProcessEnv):
   mkdirSync(cwd, { recursive: true })
   // the client keeps the session's stdin open while it runs: no TTY, so the server stops the
   // run when it closes (a Ctrl-C here)
-  const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', root, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
+  const res = await exec('rtest', t.rtest ?? 'rtest', ['-H', t.host!, '-C', root, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
   return { code: res.code, stdout: res.stdout }
 }
 
@@ -359,7 +406,7 @@ export function sshTransport(): Transport {
       // EXACTLY THE STAGED LIST: the folder holds it and nothing else; a link stays a link (no -L)
       const name = basename(r.send.dir)
       const dest = `${t.host!}:${base}/${r.run}/${name}/`
-      const sync = await exec('rsync', ['-rlpt', '--delete', '-e', [cmd!, ...pre].map(shellQuote).join(' '), `${r.send.dir}/`, dest], { signal: r.signal })
+      const sync = await exec('rsync', 'rsync', ['-rlpt', '--delete', '-e', [cmd!, ...pre].map(shellQuote).join(' '), `${r.send.dir}/`, dest], { signal: r.signal })
       if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
       if (sync.code !== 0) return notReady(r, `the tree could not be sent (${sync.stderr.trim().split('\n').pop() ?? sync.code})`, 255)
       // the wrapper: the script arrives on stdin, into a file only the user can read; the run in
@@ -395,10 +442,30 @@ export function sshTransport(): Transport {
         'exit "$rc"',
       ].join('\n')
       const input = Buffer.concat([Buffer.from(`${Buffer.byteLength(r.script)}\n`), Buffer.from(r.script)])
-      const res = await exec(cmd!, [...pre, t.host!, `bash -c ${shellQuote(wrapper)}`], { signal: r.signal, onStderr: r.onStderr, keepStdin: true, input })
+      const res = await exec('ssh', cmd!, [...pre, t.host!, `bash -c ${shellQuote(wrapper)}`], { signal: r.signal, onStderr: r.onStderr, keepStdin: true, input })
       return { code: res.code, stdout: res.stdout }
     },
   }
+}
+
+/** THE REHEARSAL of a built-in transport's run of `r`, before its first start: the probe and the
+ *  run, with every start scanned (`exec`) and none made, so a part that looks like a credential is
+ *  found before anything is started, not halfway through. The first such part, or null (also for a
+ *  transport of the user's own, which starts nothing here). Its local steps (rtest's index and its
+ *  ignore check) run as in the run itself. */
+export async function rehearseOutbound(r: TransportRun): Promise<OutboundHit | null> {
+  if (typeof r.target.transport === 'object') return null
+  const tr = transportFor(r.target)
+  try {
+    await REHEARSAL.run(true, async () => {
+      await tr.probe(r.target, { answerMs: r.answerMs, signal: r.signal })
+      await tr.run({ ...r, onStderr: () => {} })
+    })
+  } catch (e) {
+    if (e instanceof OutboundRefused) return e.hit
+    // any other failure is the run's own, and the run meets it again
+  }
+  return null
 }
 
 /** The transport of a target. */

@@ -204,6 +204,8 @@ export interface RunOptions {
   watch?: boolean
   /** Start `vitest` with NO command (stdin is never a TTY here), as an agent or CI starts it. */
   bare?: boolean
+  /** The folder vitest is started in (default: the fixture's top). */
+  cwd?: string
 }
 
 export interface SetupRecord {
@@ -292,7 +294,7 @@ export function runArgs(dir: string, cli: Cli, args: string[], reporters?: strin
 export function spawnRun(dir: string, opts: RunOptions = {}, detached = false): ChildProcess {
   const cli = opts.cli ?? 'vitest'
   return spawn(process.execPath, runArgs(dir, cli, opts.args ?? [], opts.reporters, opts.watch, opts.bare), {
-    cwd: dir,
+    cwd: opts.cwd ?? dir,
     env: fixtureEnv(dir, opts.env),
     stdio: ['ignore', 'pipe', 'pipe'],
     detached,

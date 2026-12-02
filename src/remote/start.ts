@@ -31,14 +31,14 @@ import { queueConfig, type QueueConfig } from '../queue/config.js'
 import { recordAdmit } from '../queue/record.js'
 import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
-import { cacheDir, park, parkedUntil, parkKey } from './health.js'
+import { ANSWER_MS, cacheDir, park, parkedUntil, parkKey } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanOutbound, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
 import { declaredPackages, installCode, linkedPackages, linksMoved, realPath, sentLinks, supportedShape, unlockedManifests } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
-import { defaultGitDir, transportFor } from './transports.js'
+import { defaultGitDir, rehearseOutbound, transportFor } from './transports.js'
 import type { RemoteOptions, Target } from './types.js'
 
 /** The parts of vitest this reads and sets (vitest 5.1). */
@@ -422,7 +422,9 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     }
     // EVERY BYTE THAT GOES TO A TARGET BESIDES THE FILES, through the same content scan as the files,
     // before any transport call: the whole script (whatever went into it), the list of the sent
-    // paths, and the target's own settings a transport passes on. Names the part, never the value
+    // paths, and the target's own settings a transport passes on, named; then THE WALL, a built-in
+    // transport's whole run rehearsed with every program it would start scanned as it would start
+    // it (transports.ts): its command line, its stdin, its folder. Names the part, never the value
     let sentText: string
     try {
       sentText = readFileSync(join(set.dir, sentFile), 'latin1')
@@ -443,7 +445,19 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
           ['sent path', set.sent.map((e) => e.rel).join('\n')],
           ['target setting', settings.join('\n')],
         ],
-      )
+      ) ?? await rehearseOutbound({
+        target: t,
+        run: runId,
+        top: g.top,
+        cwd: process.cwd(),
+        script: scripts.get(t.name)!,
+        history: t.history === false ? null : history,
+        send: { dir: set.dir, files: [...set.files, sentFile] },
+        answerMs: opts.health?.answerMs ?? ANSWER_MS,
+        gitDir: defaultGitDir(t, g.key),
+        signal: ctl.signal,
+        onStderr: () => {},
+      })
       if (hit !== null) {
         say(`dvitest: this run stays here, not on target "${t.name}" — the ${hit.part} that would go to the target looks like a credential (${hit.rule}). Remove it, or run here.`)
         run.keepHere(`outbound: ${hit.part} (${hit.rule})`)
