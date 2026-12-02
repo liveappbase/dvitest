@@ -739,7 +739,39 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
         vitest.onClose(() => hooked.get(vitest)?.run.close())
         process.once('exit', () => hooked.get(vitest)?.run.close())
       }
-      if ((opts.targets?.length ?? 0) > 0) await routeStart(vitest as never, opts, run)
+      if ((opts.targets?.length ?? 0) > 0) {
+        asked().add(vitest.config)
+        await routeStart(vitest as never, opts, run)
+      }
     },
   }
+}
+
+/** The starts (by `vitest.config`) whose route a dvitest plugin with targets was asked for. */
+const ASKED = Symbol.for('dvitest.routeAsked')
+function asked(): WeakSet<object> {
+  const g = globalThis as unknown as Globals
+  g[ASKED] ??= new WeakSet<object>()
+  return g[ASKED] as WeakSet<object>
+}
+
+/** TARGETS NO HOOK READ: a plugin with targets in the ROOT config of a project-based run is asked
+ *  for no route (vitest 5.1 calls `configureVitest` only for each project's plugins, and a project
+ *  that does not extend the root config does not get the root's plugins; a project's own dvitest()
+ *  with no targets wins the start). Called when the run starts (a root reporter's onInit, plugin
+ *  configureServer): too late to send the run, so a run that would have gone says in one line that
+ *  it stays here, and how to fix it. */
+export async function rootTargetsUnread(vitest: { config: object } & Record<string, any>, opts: RemoteOptions): Promise<void> {
+  if (asked().has(vitest.config)) return
+  try {
+    const { chooseRoute } = await import('./remote/route.js')
+    const { runShape } = await import('./remote/start.js')
+    const choice = await chooseRoute(opts, runShape(vitest as never), { env: process.env, localTraits: [process.platform, process.arch], localSlotFree: async () => false, isParked: () => false })
+    if (choice.kind === 'local' && choice.quiet) return
+  } catch {
+    // a DVITEST_TARGET no target has: the run would have failed there; it says so here
+  }
+  process.stderr.write(
+    "dvitest: this run stays here — the targets are set in the root config, and vitest calls a root plugin for a project only when the project extends the root config. Put dvitest({ targets }) in each project's config, or use `extends: true`.\n",
+  )
 }

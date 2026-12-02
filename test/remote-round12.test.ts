@@ -85,7 +85,7 @@ const runWith = (dir: string, cfg: string, args: string[], env: Record<string, s
 
 describe('round 12, A: every config file vitest resolved is inside the tree and sent', () => {
   /** The fixture's config, its imports made out-of-tree-safe, at `../shared-x/vitest.config.mjs`
-   *  with FLAG 'new' here and 'old' next to the target's run folder. */
+   *  with FLAG 'new' here and 'old' next to the tree on the target. */
   const outOfTree = () => {
     const dir = freshRemote({}, outsideRoot())
     const outer = dirname(dir)
@@ -95,7 +95,7 @@ describe('round 12, A: every config file vitest resolved is inside the tree and 
     const name = `shared-${id()}`
     const make = (flag: string) => cfg.replace(`import { base } from './base.mjs'\n`, `const base = ${BASE(`, env: { FLAG: '${flag}' }`)}\n`)
     put(join(outer, name, 'vitest.config.mjs'), make('new'))
-    put(join(dir, 'target-root', name, 'vitest.config.mjs'), make('old'))
+    put(join(dir, 'target-beside', name, 'vitest.config.mjs'), make('old'))
     put(join(dir, 'tests', 'f.test.mjs'), FLAG)
     commit(dir, 'a config out of the tree')
     return { dir, cfg: `../${name}/vitest.config.mjs` }
@@ -119,7 +119,7 @@ describe('round 12, A: every config file vitest resolved is inside the tree and 
     const name = `shared-${id()}`
     const ext = (flag: string) => `export default { test: { env: { FLAG: '${flag}' } } }\n`
     put(join(dirname(dir), name, 'base.mjs'), ext('new'))
-    put(join(dir, 'target-root', name, 'base.mjs'), ext('old'))
+    put(join(dir, 'target-beside', name, 'base.mjs'), ext('old'))
     const cfg = readFileSync(join(dir, 'vitest.config.mjs'), 'utf8')
     writeFileSync(join(dir, 'vitest.config.mjs'), cfg.replace('test: { ...base },', `test: { ...base, projects: [{ test: { name: 'main', include: ['tests/b.test.mjs'] } }, { extends: '../${name}/base.mjs', test: { name: 'p', include: ['tests/f.test.mjs'] } }] },`))
     put(join(dir, 'tests', 'f.test.mjs'), FLAG)
@@ -179,11 +179,11 @@ describe('round 12, A: the config item of the shape', () => {
 })
 
 describe('round 12, B: a linked package whose real path is outside the tree', () => {
-  /** A package `shared-cfg` exporting FLAG: 'new' next to the tree, 'old' next to the target's run folder. */
+  /** A package `shared-cfg` exporting FLAG: 'new' next to the tree, 'old' next to the tree on the target. */
   const sharedPkg = (dir: string) => {
     const pkg = (flag: string) => ({ 'package.json': JSON.stringify({ name: 'shared-cfg', type: 'module', main: 'index.mjs' }), 'index.mjs': `export const FLAG = '${flag}'\n` })
     for (const [f, b] of Object.entries(pkg('new'))) put(join(dirname(dir), 'shared-lk', f), b)
-    for (const [f, b] of Object.entries(pkg('old'))) put(join(dir, 'target-root', 'shared-lk', f), b)
+    for (const [f, b] of Object.entries(pkg('old'))) put(join(dir, 'target-beside', 'shared-lk', f), b)
     link(dir, 'node_modules/shared-cfg', '../../shared-lk')
   }
   const INSTALL = { opts: { install: 'mkdir -p node_modules && ln -sfn ../../shared-lk node_modules/shared-cfg' } }

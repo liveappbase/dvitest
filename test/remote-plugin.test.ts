@@ -31,7 +31,7 @@
 //   here and the transport is never called.
 // - cell 14: a mutant in the fixture's test is RED on the target; reverted, GREEN.
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { cleanupFixtures } from './support/fixture.js'
@@ -235,7 +235,9 @@ describe('cells 7 and P2-1: the send check keeps a run here', () => {
     expect(r.globalSetup, 'the run went away: no globalSetup here').toBe(0)
     const runs = readdirSync(join(dir, 'target-root'))
     expect(runs).toHaveLength(1)
-    expect(existsSync(join(dir, 'target-root', runs[0]!, '.env'))).toBe(false)
+    // the tree is in the run folder under the top's own name
+    expect(existsSync(join(dir, 'target-root', runs[0]!, basename(dir), 'package.json'))).toBe(true)
+    expect(existsSync(join(dir, 'target-root', runs[0]!, basename(dir), '.env'))).toBe(false)
   })
 
   it('untracked notes with a token: the run is local and the token is never printed', async () => {

@@ -59,7 +59,7 @@
 // UTF-16 (a byte order mark, or NUL bytes) is scanned as UTF-16 text too.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync, readlinkSync, readSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { KnownCacheError, knownFile, knownSet, type KnownBuild } from './known.js'
 import { SENT_FILE } from './script.js'
@@ -86,8 +86,6 @@ export interface SendList {
   /** What `base` is: the merge base, no remote branch (`no-remote`), or no common history
    *  (`none`). */
   since: 'merge-base' | 'no-remote' | 'none'
-  /** A `.rtestignore` at the top: the rtest transport sends less than the list. */
-  rtestignore: boolean
   /** The sha of the default branch's remote ref, or null when there is none. */
   remote: string | null
 }
@@ -226,7 +224,7 @@ export function listSend(top: string, remote: string | null): SendList {
       since = 'none'
     }
   }
-  return { top, files, nested: nested.sort(), base, since, rtestignore: existsSync(join(top, '.rtestignore')), remote }
+  return { top, files, nested: nested.sort(), base, since, remote }
 }
 
 /** Copy exactly the list into `dir`: a link as a link, a file with its mode and time. Returns the
@@ -696,6 +694,23 @@ export function scanValues(pairs: readonly (readonly [string, string])[]): { nam
     if (rule !== null && !out.some((o) => o.name === name)) out.push({ name, rule })
   }
   return out
+}
+
+/** THE BYTES THAT GO TO A TARGET BESIDES THE FILES (its whole script, the list of the sent paths, the
+ *  target's own settings a transport passes on), through the same content scan as the files: null
+ *  when none of `whole` looks like a credential. On a match, the first of `parts` that matches by
+ *  itself names it (the install command, a CLI word, ...); a match no single part holds is named as
+ *  the target script. Names and rules, never a value. */
+export function scanOutbound(whole: readonly string[], parts: readonly (readonly [string, string])[]): { part: string; rule: string } | null {
+  let rule: string | null = null
+  for (const text of whole) if ((rule = contentRule(text)) !== null) break
+  if (rule === null) return null
+  const bare = (r: string) => r.replace(/^content: /, '')
+  for (const [part, text] of parts) {
+    const own = contentRule(text)
+    if (own !== null) return { part, rule: bare(own) }
+  }
+  return { part: 'target script', rule: bare(rule) }
 }
 
 /** THE LIST OF WHAT WAS SENT, written into the staged folder `dir` for the target's tree check

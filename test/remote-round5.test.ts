@@ -31,7 +31,7 @@
 //   a target repository of the other format is made again. CONTROL: a sha1 checkout still goes.
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { readResult } from '../src/remote/result.js'
 import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
@@ -118,7 +118,7 @@ it('waits until it is let go', async () => {
     // CONTROL: the files still arrive on the target
     const runs = readdirSync(join(dir, 'target-root')).filter((f) => f.startsWith('run-'))
     expect(runs).toHaveLength(1)
-    expect(readFileSync(join(dir, 'target-root', runs[0]!, 'tests', 'deep', 'er', 'data.txt'), 'utf8')).toBe('arrives\n')
+    expect(readFileSync(join(dir, 'target-root', runs[0]!, basename(dir), 'tests', 'deep', 'er', 'data.txt'), 'utf8')).toBe('arrives\n')
   })
 
   it('the folder the report is read into', () => {
@@ -160,8 +160,10 @@ it('waits until it is let go', async () => {
     expect(r.code).toBe(0)
     const w = JSON.parse(readFileSync(out, 'utf8')) as { open: string[]; seen: string[] }
     // the walk saw the run folder's .git and .dvitest-run, and the history repository's objects
-    expect(w.seen.some((p) => p.endsWith(`${run}/.git`))).toBe(true)
-    expect(w.seen.some((p) => p.endsWith(`${run}/.dvitest-run/blob`))).toBe(true)
+    // the tree is in the run folder under the top's own name, and the run's TMPDIR beside it
+    expect(w.seen.some((p) => p.endsWith(`${run}/${basename(stage)}/.git`))).toBe(true)
+    expect(w.seen.some((p) => p.endsWith(`${run}/${basename(stage)}/.dvitest-run/blob`))).toBe(true)
+    expect(w.seen.some((p) => p.endsWith(`${run}/.dvitest-tmp`))).toBe(true)
     expect(w.seen.some((p) => /k\.git\/objects\/[0-9a-f]{2}$/.test(p))).toBe(true)
     expect(w.open).toEqual([])
   })
@@ -343,7 +345,9 @@ function history(format: 'sha1' | 'sha256' = 'sha1'): { gitDir: string; head: st
 /** Run the target script for `branch` in a fresh tree; what git says HEAD is there. */
 function headThere(branch: string | null): { symbolic: string; head: string; want: string } {
   const h = history()
-  const tree = tempDir()
+  // the tree in a run folder of its own: the script makes the run's TMPDIR beside it
+  const tree = join(tempDir(), 'tree')
+  mkdirSync(tree)
   // next to the tree, in a temp dir of its own (removed with the others)
   const out = join(tempDir(), 'head')
   const record = `git symbolic-ref -q HEAD > ${JSON.stringify(out)} || echo DETACHED > ${JSON.stringify(out)}; git rev-parse HEAD >> ${JSON.stringify(out)}`

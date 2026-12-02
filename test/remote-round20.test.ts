@@ -60,7 +60,7 @@ describe('round 20, A: a yarn 1 workspace (a whole run)', () => {
 
   it("round 19's wrong-green tree, an extglob member `packages/@(a)` with a header-only yarn.lock: RED here; the run stays here with the yarn 1 line", async () => {
     // `helper` exports FLAG 'new' next to the tree (and in the local install), 'old' next to the
-    // target's run folder; the target's install copies its own `../helper`, as yarn 1 does
+    // tree on the target; the target's install copies its own `../helper`, as yarn 1 does
     const install = 'mkdir -p node_modules/helper && cp ../helper/index.mjs ../helper/package.json node_modules/helper/'
     const dir = freshRemote({ opts: { install } }, outsideRoot())
     const files = (flag: string) => ({ 'package.json': JSON.stringify({ name: 'helper', version: '1.0.0', type: 'module', main: 'index.mjs' }), 'index.mjs': `export const FLAG = '${flag}'\n` })
@@ -68,7 +68,7 @@ describe('round 20, A: a yarn 1 workspace (a whole run)', () => {
       put(join(dirname(dir), 'helper', f), b)
       put(join(dir, 'node_modules', 'helper', f), b)
     }
-    for (const [f, b] of Object.entries(files('old'))) put(join(dir, 'target-root', 'helper', f), b)
+    for (const [f, b] of Object.entries(files('old'))) put(join(dir, 'target-beside', 'helper', f), b)
     setPkg(dir, { private: true, workspaces: ['packages/@(a)'] })
     put(join(dir, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { helper: 'x/../../helper' } }))
     put(join(dir, 'x', 'keep'), '')

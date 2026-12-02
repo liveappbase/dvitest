@@ -146,11 +146,11 @@ describe('round 13, A: a config file is read as vite loaded it, links and all', 
 })
 
 describe('round 13, B: a dependency declared on a folder outside the tree', () => {
-  /** A package `shared-cfg` exporting FLAG: 'new' next to the tree, 'old' next to the target's run folder. */
+  /** A package `shared-cfg` exporting FLAG: 'new' next to the tree, 'old' next to the tree on the target. */
   const sharedPkg = (dir: string) => {
     const pkg = (flag: string) => ({ 'package.json': JSON.stringify({ name: 'shared-cfg', type: 'module', main: 'index.mjs' }), 'index.mjs': `export const FLAG = '${flag}'\n` })
     for (const [f, b] of Object.entries(pkg('new'))) put(join(dirname(dir), 'shared-cp', f), b)
-    for (const [f, b] of Object.entries(pkg('old'))) put(join(dir, 'target-root', 'shared-cp', f), b)
+    for (const [f, b] of Object.entries(pkg('old'))) put(join(dir, 'target-beside', 'shared-cp', f), b)
     return pkg
   }
   const declare = (dir: string, deps: Record<string, string>) => {

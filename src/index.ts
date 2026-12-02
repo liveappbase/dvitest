@@ -1,7 +1,7 @@
 import { ForksPoolWorker, ThreadsPoolWorker } from 'vitest/node'
 import type { PoolOptions, PoolRunnerInitializer, PoolWorker } from 'vitest/node'
 import { fileURLToPath } from 'node:url'
-import { queuePlugin, tracker, type QueuePluginOptions } from './plugin.js'
+import { queuePlugin, rootTargetsUnread, tracker, type QueuePluginOptions } from './plugin.js'
 import { CHILD_ENV } from './queue/config.js'
 export type { QueuePluginOptions, QueueSeam, Decision, SeamContext } from './plugin.js'
 export type { QueueOptions } from './queue/config.js'
@@ -20,7 +20,17 @@ export interface DvitestPlugin extends PoolRunnerInitializer {
   readonly name: string
   config: (config: { test?: Record<string, unknown> }) => void
   configureVitest: (ctx: { vitest: any }) => void
+  configureServer?: (server: any) => void
 }
+
+/** The targets of a dvitest() object, for the plugin form to find on a pool it replaces. */
+const TARGETS = Symbol.for('dvitest.targets')
+/** The reporter that a plugin with targets adds to the root config (one per start). */
+const ROOT_WATCH = Symbol.for('dvitest.rootWatch')
+
+/** THE POOL FORM WITH TARGETS: vitest calls no plugin hook of a pool, so its targets cannot be read. */
+const POOL_TARGETS =
+  'dvitest: targets are set on dvitest() used as a pool (test.pool), and vitest calls no plugin hook of a pool, so the run cannot go to a target. Use the plugin form: plugins: [dvitest({ targets })]'
 
 /** The pool name vitest reports for files run by dvitest. */
 export const POOL_NAME = 'dvitest'
@@ -99,14 +109,19 @@ export function dvitest(opts: DvitestOptions = {}): DvitestPlugin | DvitestWorke
   /** The worker of each project, by project name, as the plugin's config hook found it. */
   const byProject = new Map<string, DvitestWorker>()
   const queue = queuePlugin(opts)
+  const targets = opts.targets?.length ?? 0
+  /** Did vite call this object's config hook (the plugin form)? A pool is called by vitest only. */
+  let asPlugin = false
   const self: DvitestPlugin = {
     name: POOL_NAME,
     config(config) {
+      asPlugin = true
       const test = (config.test ??= {})
       const prior = test.pool
       let chosen: DvitestWorker = worker
       if (prior !== undefined && prior !== self) {
         if (isWorker(prior)) chosen = opts.worker ?? prior
+        else if (typeof prior === 'object' && prior !== null && ((prior as Record<symbol, unknown>)[TARGETS] ?? 0) !== 0) throw new Error(POOL_TARGETS)
         else if (!(typeof prior === 'object' && prior !== null && (prior as { name?: unknown }).name === POOL_NAME)) {
           const name = typeof prior === 'string' ? prior : String((prior as { name?: unknown } | null)?.name)
           throw new Error(
@@ -123,11 +138,21 @@ export function dvitest(opts: DvitestOptions = {}): DvitestPlugin | DvitestWorke
       if (!list.includes(setup)) test.globalSetup = [setup, ...list]
     },
     configureVitest: queue.configureVitest,
+    // A ROOT CONFIG'S TARGETS (plugin.ts, rootTargetsUnread): vite calls this for the root's server
+    // too, which configureVitest never sees in a project-based run; the root's reporters are the run's
+    configureServer(server: any) {
+      if (targets === 0) return
+      const reporters: unknown = server?.config?.test?.reporters
+      if (!Array.isArray(reporters) || reporters.some((r) => (r as Record<symbol, unknown> | null)?.[ROOT_WATCH] === true)) return
+      reporters.push({ [ROOT_WATCH]: true, onInit: (vitest: any) => rootTargetsUnread(vitest, opts) })
+    },
     createPoolWorker(options: PoolOptions): PoolWorker {
+      if (!asPlugin && targets > 0) throw new Error(POOL_TARGETS)
       const kind = byProject.get(options.project.name) ?? byProject.get('') ?? (worker as DvitestWorker)
       return track(new WORKERS[kind](options))
     },
   }
+  Object.defineProperty(self, TARGETS, { value: targets })
   return self
 }
 

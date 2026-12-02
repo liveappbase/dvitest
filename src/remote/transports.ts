@@ -5,8 +5,9 @@
 // WHAT IS SENT: exactly the run's `send` (sendcheck.ts): the one list, staged in a folder of its
 // own. Neither transport looks at the tree itself.
 //
-// RTEST (github.com/tomMoulard/rtest): its client syncs the staged folder to the server's mirror of
-// that folder, copies it into a private run folder, runs the script there behind the server's own
+// RTEST (github.com/tomMoulard/rtest): its client syncs the folder that holds the staged folder (and
+// nothing else: start.ts) to the server's mirror of that folder, so the tree is
+// `<run folder>/<the top's name>` there too, copies it into a private run folder, runs the script there behind the server's own
 // queue, and deletes the run folder at the end. The mirror STAYS on the server for the next run:
 // that is why the send check runs before any call. rtest asks git what to leave out; it is pointed
 // at the tree's own git (GIT_DIR, and GIT_WORK_TREE = the staged folder), with the user's config
@@ -19,7 +20,9 @@
 // deletes from the mirror (`--delete-excluded`), so a file it ignored is MISSING there, never an old
 // copy.
 //
-// SSH: rsync sends the staged folder into a fresh run folder under `dir` (default ~/.dvitest/runs).
+// SSH: rsync sends the staged folder into a fresh run folder under `dir` (default ~/.dvitest/runs),
+// as `<run folder>/<the top's name>`: the target's top has this machine's folder name (vitest names
+// a project with no name after it), and the run's TMPDIR is beside it (script.ts).
 // The run script goes over the session's stdin into a file only the user can read, next to the
 // folder (so no variable value is in an argument list on the target, and a shell's job line can
 // name only that file), and runs in its own process group; the folder and the script go at the
@@ -60,7 +63,7 @@
 // later push adds is 0700 too (a run folder gets the staged folder's 0700 through rsync).
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { shellQuote } from './script.js'
 import { OWN_CONFIG, ownEnv, USER_GIT, USER_GIT_ENV, userConfigEnv, userEnv } from './store.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
@@ -246,6 +249,9 @@ export function rtestTransport(): Transport {
     probe: sshProbe,
     async run(r) {
       const t = r.target
+      // rtest sends the folder that holds the staged tree (and nothing else): its run folder then
+      // holds the tree under the top's own name, with room beside it for the run's TMPDIR (script.ts)
+      const root = dirname(r.send.dir)
       let gitDir: string
       try {
         gitDir = execFileSync('git', ['-C', r.top, ...USER_GIT, 'rev-parse', '--absolute-git-dir'], { env: userEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
@@ -259,7 +265,7 @@ export function rtestTransport(): Transport {
         ...userConfigEnv(),
         ...USER_GIT_ENV,
         GIT_DIR: gitDir,
-        GIT_WORK_TREE: r.send.dir,
+        GIT_WORK_TREE: root,
         RTEST_SSH: sshLine(t, r.answerMs).join(' '),
         RTEST_NO_MUX: '1',
       }
@@ -269,7 +275,7 @@ export function rtestTransport(): Transport {
       // this target, before anything is pushed or synced
       let ignored: string[]
       try {
-        ignored = execFileSync('git', ['-C', r.send.dir, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+        ignored = execFileSync('git', ['-C', root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
           .split('\0')
           .filter((p) => p !== '')
       } catch {
@@ -287,7 +293,7 @@ export function rtestTransport(): Transport {
       mkdirSync(cwd, { recursive: true })
       // the client keeps the session's stdin open while it runs: no TTY, so the server stops the
       // run when it closes (a Ctrl-C here)
-      const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', r.send.dir, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
+      const res = await exec(t.rtest ?? 'rtest', ['-H', t.host!, '-C', root, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
       return { code: res.code, stdout: res.stdout }
     },
   }
@@ -308,13 +314,17 @@ export function sshTransport(): Transport {
         `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac; ( umask 077 && mkdir -p "$R" ) && chmod 700 "$R" || exit 125`,
         'old=$(( $(date +%s) - 3600 ))',
         `for d in "$R"/*; do [ -d "$d" ] || continue; if [ -e "$d.pid" ]; then pid=$(cat "$d.pid" 2>/dev/null); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; else s=\${d##*/}; s=\${s%%-*}; case $s in ''|*[!0-9]*) continue ;; esac; [ "$((s / 1000))" -lt "$old" ] || continue; fi; rm -rf "$d" "$d.pid" "$d.sh"; done`,
-        `for p in "$R"/*.pid; do [ -e "$p" ] || continue; [ -d "\${p%.pid}" ] && continue; pid=$(cat "$p" 2>/dev/null); if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$p" "\${p%.pid}.sh"; fi; done; `,
+        `for p in "$R"/*.pid; do [ -e "$p" ] || continue; [ -d "\${p%.pid}" ] && continue; pid=$(cat "$p" 2>/dev/null); if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$p" "\${p%.pid}.sh"; fi; done`,
+        // THE RUN FOLDER, private: the tree goes in it under the top's own name, and the run's
+        // TMPDIR beside it (script.ts); both go with it at the end
+        `( umask 077 && mkdir -p "$R"/${shellQuote(r.run)} ) || exit 125; `,
       ].join('; ')
       const early = await pushHistory(r, prepare)
       if (early !== null) return early
       const [cmd, ...pre] = sshLine(t, r.answerMs)
       // EXACTLY THE STAGED LIST: the folder holds it and nothing else; a link stays a link (no -L)
-      const dest = `${t.host!}:${base}/${r.run}/`
+      const name = basename(r.send.dir)
+      const dest = `${t.host!}:${base}/${r.run}/${name}/`
       const sync = await exec('rsync', ['-rlpt', '--delete', '-e', [cmd!, ...pre].map(shellQuote).join(' '), `${r.send.dir}/`, dest], { signal: r.signal })
       if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
       if (sync.code !== 0) return notReady(r, `the tree could not be sent (${sync.stderr.trim().split('\n').pop() ?? sync.code})`, 255)
@@ -324,7 +334,7 @@ export function sshTransport(): Transport {
       const wrapper = [
         `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac`,
         `D="$R"/${shellQuote(r.run)}`,
-        `[ -d "$D" ] || { echo 'dvitest: target not ready: the tree did not arrive' >&2; exit 125; }`,
+        `[ -d "$D"/${shellQuote(name)} ] || { echo 'dvitest: target not ready: the tree did not arrive' >&2; exit 125; }`,
         'echo $$ > "$D.pid"',
         `child=''; watcher=''`,
         `cleanup() { [ -n "$watcher" ] && kill "$watcher" 2>/dev/null; [ -n "$child" ] && kill -TERM -- "-$child" 2>/dev/null; rm -rf "$D" "$D.pid" "$D.sh"; }`,
@@ -338,7 +348,7 @@ export function sshTransport(): Transport {
         // the session's stdin, kept for the watcher: a background job without job control reads
         // /dev/null instead
         'exec 4<&0',
-        `cd "$D"/${shellQuote(rel)} || exit 125`,
+        `cd "$D"/${shellQuote(name)}/${shellQuote(rel)} || exit 125`,
         // job control only while the run starts, so it gets a process group of its own; off again
         // at once, so bash prints no job lines
         'set -m',

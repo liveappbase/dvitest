@@ -39,7 +39,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { cleanupFixtures, freshQueueFixture, REPO, runFixture, tempDir } from './support/fixture.js'
@@ -56,11 +56,11 @@ const id = () => Math.random().toString(16).slice(2, 10)
 const GH = () => ['gh', 'p_', `Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0${id().slice(0, 6)}`].join('')
 const NPM = () => ['np', 'm_', `A1b2C3d4E5f6G7h8I9j0K1l2M3n4${id()}`].join('')
 
-/** The one run folder the fake target kept. */
+/** The tree in the one run folder the fake target kept (under the top's own name). */
 function runDir(dir: string): string {
   const runs = readdirSync(join(dir, 'target-root')).filter((f) => f.startsWith('run-'))
   expect(runs).toHaveLength(1)
-  return join(dir, 'target-root', runs[0]!)
+  return join(dir, 'target-root', runs[0]!, basename(dir))
 }
 
 /** Every file under `root` holding `needle` (a link's own text counts; a link is never followed). */

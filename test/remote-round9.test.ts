@@ -54,8 +54,8 @@ describe('round 9, A: a sent link that leaves the tree, on no test path', () => 
     const dir = freshRemote({}, outsideRoot())
     const name = `shared-${id()}`
     put(join(dirname(dir), name, 'helper.mjs'), `export const value = 'here'\n`)
-    // the target runs in <dir>/target-root/run-<id>: a sibling of it holds a green copy
-    put(join(dir, 'target-root', name, 'helper.mjs'), `export const value = 'fixed'\n`)
+    // the target's tree is in <dir>/target-root/run-<id>/<name>: a sibling of it holds a green copy
+    put(join(dir, 'target-beside', name, 'helper.mjs'), `export const value = 'fixed'\n`)
     mkdirSync(join(dir, 'lib'))
     symlinkSync(`../../${name}/helper.mjs`, join(dir, 'lib', 'helper.mjs'))
     put(join(dir, 'tests', 'imp.test.mjs'), IMPORTS)

@@ -91,7 +91,10 @@ export interface TransportRun {
   /** Where the history goes on the target. */
   gitDir: string
   /** THE ONE LIST (sendcheck.ts): the files the target gets, staged in `dir` (a link as a link).
-   *  A transport sends that folder and nothing else; nothing else of the tree. */
+   *  A transport sends that folder and nothing else; nothing else of the tree. On the target it
+   *  puts it in a run folder of the run's own, under `dir`'s own name (the top's name here), and
+   *  removes that run folder at the end: the script makes the run's TMPDIR beside the tree
+   *  (script.ts). `dir`'s parent folder holds `dir` and nothing else. */
   send: { dir: string; files: readonly string[] }
   /** The health bound (`health.answerMs`): a transport's connection that gets no answer for about
    *  this long ends (the ssh keepalive: one probe a third of it apart, three missed). */

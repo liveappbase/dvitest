@@ -21,7 +21,7 @@
 //
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,7 @@ import { cacheDir, park, parkedUntil, parkKey } from './health.js'
 import { chooseRoute, type RunShape } from './route.js'
 import { remoteRun } from './run.js'
 import { targetCommand, targetScript } from './script.js'
-import { listSend, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
+import { listSend, scanOutbound, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
 import { declaredPackages, installCode, linkedPackages, linksMoved, realPath, sentLinks, supportedShape, unlockedManifests } from './shape.js'
 import { filterAttrs, historyProblem } from './store.js'
 import { defaultGitDir, transportFor } from './transports.js'
@@ -372,10 +372,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       return
     }
     const shown = internal ?? filters
-    say(
-      `dvitest: sending ${all.length} test file${all.length === 1 ? '' : 's'}${shown.length > 0 ? ` (${shown.join(' ')})` : ''} to target "${first.name}"` +
-        (set.rtestignore && choice.targets.some((t) => t.transport === 'rtest') ? ' — a .rtestignore is in the tree: rtest sends less than git would' : ''),
-    )
+    say(`dvitest: sending ${all.length} test file${all.length === 1 ? '' : 's'}${shown.length > 0 ? ` (${shown.join(' ')})` : ''} to target "${first.name}"`)
     const runId = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`
     const up = cwdRel === '' ? '.' : cwdRel.split(/[\\/]/).map(() => '..').join('/')
     const command = ['node', ...targetCommand(process.argv)]
@@ -404,6 +401,55 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       say(`dvitest: this run stays here — the list of what is sent could not be written (${(e as Error).message.split('\n')[0]})`)
       return
     }
+    // THE SCRIPT OF EACH TARGET, made once: the text scanned below is the text that goes
+    const scripts = new Map<string, string>()
+    for (const t of choice.targets) {
+      scripts.set(
+        t.name,
+        targetScript({
+          run: runId,
+          up,
+          history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head, base: g.base },
+          requires: { node: opts.requires?.node, tools: opts.requires?.tools },
+          install: opts.install,
+          env: envOf.get(t.name) ?? [],
+          localTop: g.top,
+          command,
+          ci,
+          treeCheck: true,
+        }),
+      )
+    }
+    // EVERY BYTE THAT GOES TO A TARGET BESIDES THE FILES, through the same content scan as the files,
+    // before any transport call: the whole script (whatever went into it), the list of the sent
+    // paths, and the target's own settings a transport passes on. Names the part, never the value
+    let sentText: string
+    try {
+      sentText = readFileSync(join(set.dir, sentFile), 'latin1')
+    } catch (e) {
+      say(`dvitest: this run stays here — the list of what is sent could not be read (${(e as Error).message.split('\n')[0]})`)
+      return
+    }
+    for (const t of choice.targets) {
+      const settings = [t.host ?? '', t.dir ?? '', ...(t.ssh ?? []), defaultGitDir(t, g.key), t.rtest ?? '']
+      const hit = scanOutbound(
+        [scripts.get(t.name)!, sentText, settings.join('\n')],
+        [
+          ['install command', opts.install ?? ''],
+          ...command.map((w) => ['command-line argument', w] as const),
+          ['branch name', [g.branch ?? '', g.base?.name ?? ''].join('\n')],
+          ['requires value', [String(opts.requires?.node ?? ''), ...(opts.requires?.tools ?? [])].join('\n')],
+          ...(envOf.get(t.name) ?? []).map(([, v]) => ['variable value', v] as const),
+          ['sent path', set.sent.map((e) => e.rel).join('\n')],
+          ['target setting', settings.join('\n')],
+        ],
+      )
+      if (hit !== null) {
+        say(`dvitest: this run stays here, not on target "${t.name}" — the ${hit.part} that would go to the target looks like a credential (${hit.rule}). Remove it, or run here.`)
+        run.keepHere(`outbound: ${hit.part} (${hit.rule})`)
+        return
+      }
+    }
     // CTRL-C WAITS FOR THE TARGET: vitest's own handlers would exit at once and leave the run going
     // on the target, so while the run is away they are set aside, and put back after it, on every
     // path
@@ -427,19 +473,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
           localVersion: vitest.version,
           expected,
           into,
-          script: (t: Target) =>
-            targetScript({
-              run: runId,
-              up,
-              history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head, base: g.base },
-              requires: { node: opts.requires?.node, tools: opts.requires?.tools },
-              install: opts.install,
-              env: envOf.get(t.name) ?? [],
-              localTop: g.top,
-              command,
-              ci,
-              treeCheck: true,
-            }),
+          script: (t: Target) => scripts.get(t.name)!,
         },
         {
           out: say,

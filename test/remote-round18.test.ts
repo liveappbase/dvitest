@@ -49,7 +49,7 @@ const Y1_SYNCED = `${Y1}helper@x/../../helper:\n  version "1.0.0"\n`
 
 describe('round 18, A: a yarn 1 workspace member its yarn.lock does not hold (a whole run)', () => {
   /** `helper` exports FLAG 'new' next to the tree (and in the local install), 'old' next to the
-   *  target's run folder; the target's install copies its own `../helper`, as yarn 1 does. */
+   *  tree on the target; the target's install copies its own `../helper`, as yarn 1 does. */
   const tree = (lock: string, member: Record<string, string> = { helper: 'x/../../helper' }) => {
     const install = 'mkdir -p node_modules/helper && cp ../helper/index.mjs ../helper/package.json node_modules/helper/'
     const dir = freshRemote({ opts: { install } }, outsideRoot())
@@ -58,7 +58,7 @@ describe('round 18, A: a yarn 1 workspace member its yarn.lock does not hold (a 
       put(join(dirname(dir), 'helper', f), b)
       put(join(dir, 'node_modules', 'helper', f), b)
     }
-    for (const [f, b] of Object.entries(files('old'))) put(join(dir, 'target-root', 'helper', f), b)
+    for (const [f, b] of Object.entries(files('old'))) put(join(dir, 'target-beside', 'helper', f), b)
     setPkg(dir, { private: true, workspaces: ['packages/*'] })
     put(join(dir, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'a', version: '1.0.0', dependencies: member }))
     put(join(dir, 'x', 'keep'), '')
@@ -93,8 +93,8 @@ describe('round 18, B: a workspace member outside the tree (a whole run)', () =>
     const manifest = JSON.stringify({ name: 'helper', version: '1.0.0', scripts: { postinstall: 'node post.js' } })
     put(join(dirname(dir), 'helper', 'package.json'), manifest)
     put(join(dirname(dir), 'helper', 'post.js'), post('new'))
-    put(join(dir, 'target-root', 'helper', 'package.json'), manifest)
-    put(join(dir, 'target-root', 'helper', 'post.js'), post('old'))
+    put(join(dir, 'target-beside', 'helper', 'package.json'), manifest)
+    put(join(dir, 'target-beside', 'helper', 'post.js'), post('old'))
     writeFileSync(join(dir, 'generated.txt'), 'new')
     writeFileSync(join(dir, '.gitignore'), `${readFileSync(join(dir, '.gitignore'), 'utf8')}\ngenerated.txt\n`)
     put(join(dir, 'pnpm-workspace.yaml'), "packages: ['.', '../helper']\n")

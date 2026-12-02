@@ -88,8 +88,8 @@ describe('round 8, B: every link on the way to a test file is sent, and stays in
     const dir = freshRemote({}, outsideRoot())
     const name = `shared-${Math.random().toString(16).slice(2, 8)}`
     testFile(join(dirname(dir), name), 'x.test.mjs', RED)
-    // the target runs in <dir>/target-root/run-<id>: a sibling of it holds a green copy
-    testFile(join(dir, 'target-root', name), 'x.test.mjs', `it('green', () => {})`)
+    // the target's tree is in <dir>/target-root/run-<id>/<name>: a sibling of it holds a green copy
+    testFile(join(dir, 'target-beside', name), 'x.test.mjs', `it('green', () => {})`)
     symlinkSync(`../../${name}/x.test.mjs`, join(dir, 'tests', 'ext.test.mjs'))
     commit(dir, 'outside link')
     const here = await runRemote(dir, { args: ['b.test', 'ext.test'], env: { DVITEST_LOCAL: '1' } })

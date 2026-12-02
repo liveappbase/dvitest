@@ -87,9 +87,9 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   }
   const pool = targets.filter((t) => fits(t) && !deps.isParked(t.name))
   const localFits = need.every((x) => deps.localTraits.includes(x))
-  if (pool.length === 0) {
-    return local(need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', !(need.length > 0 && !localFits))
-  }
+  // no target to try (every one parked, or none has the traits): a run on the auto route that may
+  // go says why it stays here
+  if (pool.length === 0) return local(need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', false)
   if (localFits && (await deps.localSlotFree())) return local('a local slot is free')
   return { kind: 'remote', targets: pool }
 }

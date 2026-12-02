@@ -78,8 +78,8 @@
 //   the bound (round 2, K1).
 // - REVIEW ROUND 11, THE TARGET'S TREE IS THE TREE THAT WAS SENT: a tracked `.rtestignore` that
 //   names the snapshots (rtest leaves them out and deletes them from its mirror; the missing
-//   snapshot would be WRITTEN there, green, while here is red): on rtest the target is not ready,
-//   names the file, and the run runs here RED; on the ssh kinds it goes, RED there as here. A test
+//   snapshot would be WRITTEN there, green, while here is red): it goes, RED there as here (round 21:
+//   rtest is given the folder that holds the tree, so it reads no .rtestignore of the tree). A test
 //   changed to red with the same size and its time put back, after a first run filled rtest's
 //   mirror: RED, never green. CONTROLS: no `.rtestignore`, the run goes, RED there as here; the same
 //   steps with the file written again unchanged, the run goes, GREEN.
@@ -918,7 +918,9 @@ it('waits until it is let go, and its data arrived', async () => {
         expect(there.seen.some((p) => p === `${top}/.git`), there.seen.join('\n')).toBe(true)
         expect(there.seen.some((p) => p.endsWith('.git/objects/pack') && !p.startsWith(top)), there.seen.join('\n')).toBe(true)
         expect(here.open).toEqual([])
-        expect(there.open).toEqual([])
+        // what the run's own processes write in its TMPDIR (node's compile cache) keeps their umask;
+        // the TMPDIR itself is private (round 21), so it is in no list here
+        expect(there.open.filter((p) => !p.includes('/.dvitest-tmp/'))).toEqual([])
         // round 6: no folder of the run is under the queue folder: the walks above saw none, and the
         // queue folders (here under the same parent as the cache and the temp folder; there the
         // target's own) hold no folder of a copy, a store or a result
@@ -987,17 +989,14 @@ it('waits', async () => {
       return dir
     }
 
-    it('round 11: a tracked .rtestignore that names the snapshots: never green (rtest: not ready, naming the file, the run runs here RED)', async () => {
+    it('round 11 (round 21: rtest is given the folder that holds the tree, whose top has no .rtestignore): a tracked .rtestignore that names the snapshots: the run goes, RED there as here', async () => {
       const dir = snapFixture(true)
       const here = await runE2E(dir, ['s.test'], { DVITEST_LOCAL: '1' })
       const away = await runE2E(dir, ['s.test'])
       expect(here.code, here.output).toBe(1)
       expect(away.output).toContain('to target "box"')
       expect(away.code, away.output).toBe(1)
-      if (kind === 'rtest') {
-        expect(away.output).toMatch(/target "box" could not start the run \(not ready: its copy of the tree is not the tree that was sent: [^\n]*tests\/__snapshots__\/s\.test\.mjs\.snap \(missing\)/)
-        expect(away.output).toMatch(/dvitest: this run stays here — no target could start the run/)
-      } else wentAway(away)
+      wentAway(away)
     }, 600_000)
 
     it('round 11 CONTROL: no .rtestignore: the run goes, RED there as here', async () => {

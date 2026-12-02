@@ -254,11 +254,11 @@ describe('round 11, A: the time of a staged file is its content’s', () => {
 })
 
 describe('round 11, B and C: the module net sees the config file and the global teardown', () => {
-  /** A file next to the tree here, and an OLDER copy next to the target's run folder. */
+  /** A file next to the tree here, and an OLDER copy next to the tree on the target. */
   const outsideBoth = (dir: string, file: string, here: string, there: string) => {
     const name = `shared-${Math.random().toString(16).slice(2, 10)}`
     put(join(dirname(dir), name, file), here)
-    put(join(dir, 'target-root', name, file), there)
+    put(join(dir, 'target-beside', name, file), there)
     return name
   }
   const FLAG = `import { it, expect } from 'vitest'\nit('flag is old', () => { expect(process.env.FLAG).toBe('old') })\n`

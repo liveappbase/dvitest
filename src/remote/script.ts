@@ -16,7 +16,7 @@
 // 5. THE TREE CHECK (`TREE_CHECK`, with the target's node): the target's copy of the tree must be
 //    the tree that was sent, file for file, as the list of what was sent says (`SENT_FILE`: the
 //    path, mode and raw blob id of every sent file, written next to them, sendcheck.ts): a sent file
-//    missing (rtest leaves out what a `.rtestignore` names, and deletes it from its mirror) or
+//    missing (a transport that leaves a file out, as rtest did for a `.rtestignore` of the tree) or
 //    changed (a mirror that kept an older copy), or any file that was not sent (an ignored file a
 //    mirror kept from an earlier run, a generated module), is NOT READY: 125, with one line naming
 //    up to three paths, so the run moves. Not walked for files that were not sent: node_modules at
@@ -30,7 +30,8 @@
 // 8. The result folder (exit code, the target's root, the blob named after the run, and the list
 //    of modules the run loaded, with the run's id: modules.ts) as a tar on stdout. Nothing in it is
 //    deleted: a report or a list another run left there is not this run's (result.ts).
-// Everything it writes stays under the run's folder.
+// Everything it writes stays under the run's folder: the tree's `.dvitest-run`, and the run's TMPDIR
+// beside the tree (`TMP_NAME`), a fresh folder that goes with the run folder.
 
 export interface ScriptParts {
   run: string
@@ -76,6 +77,12 @@ export function mapWord(word: string, localTop: string): string {
 
 const SHA = /^[0-9a-f]{40,64}$/
 
+/** THE RUN'S OWN TEMP FOLDER on the target, BESIDE its copy of the tree in the run's own folder (a
+ *  transport puts the tree at `<run folder>/<the top's name>`, and removes the run folder at the
+ *  end): the run's TMPDIR. Not in the tree, so no include glob, tree check or module net sees what a
+ *  test writes there as part of the tree; the module net leaves out a module in it (modules.ts). */
+export const TMP_NAME = '.dvitest-tmp'
+
 /** The list of what was sent, from the top of the tree (written there by sendcheck.ts's
  *  `writeSent`; in the run's own folder, which the check does not compare). */
 export const SENT_FILE = '.dvitest-run/sent.json'
@@ -117,7 +124,7 @@ try {
     }
   }
   walk('')
-  if (bad.length > 0) say('its copy of the tree is not the tree that was sent: ' + bad.slice(0, 3).join(', ') + (bad.length > 3 ? ' and ' + (bad.length - 3) + ' more' : '') + '. A file it kept from an earlier run, or one its transport left out (rtest leaves out what a .rtestignore names)')
+  if (bad.length > 0) say('its copy of the tree is not the tree that was sent: ' + bad.slice(0, 3).join(', ') + (bad.length > 3 ? ' and ' + (bad.length - 3) + ' more' : '') + '. A file it kept from an earlier run, or one its transport left out')
 } catch (e) {
   say('the tree could not be checked (' + String(e && e.message || e).split('\\n')[0] + ')')
 }
@@ -143,6 +150,12 @@ export function targetScript(p: ScriptParts): string {
   const unset = (p.ci?.unset ?? []).filter((n) => NAME.test(n))
   if (unset.length > 0) lines.push(`unset ${unset.join(' ')}`)
   if (p.ci?.updateSnapshot !== undefined) lines.push(`export UPDATE_SNAPSHOT=${q(p.ci.updateSnapshot)}`)
+  // THE RUN'S TEMP FOLDER, fresh, beside the tree (TMP_NAME); after the allowlist, so it is this one
+  lines.push(
+    `P=$(cd "$T/.." && pwd -P) || notready 'the run folder is not there'`,
+    `( umask 077 && mkdir "$P/${TMP_NAME}" ) || notready "cannot make the run's temp folder"`,
+    `export TMPDIR="$P/${TMP_NAME}"`,
+  )
   if (p.requires.node !== undefined) {
     const want = q(String(p.requires.node))
     lines.push(

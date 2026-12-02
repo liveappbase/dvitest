@@ -52,14 +52,14 @@ const setDeps = (dir: string, extra: Record<string, unknown>) => {
 
 describe('round 14, A: a local spec is read with the package managers\' own grammar', () => {
   /** `shared-cfg` exports FLAG 'new' next to the tree (and in the local install, a COPY), 'old' next
-   *  to the target's run folder; the install on the target copies its own `../shared-cp`. */
+   *  to the tree on the target; the install on the target copies its own `../shared-cp`. */
   const copied = (declare: (dir: string) => void) => {
     const dir = freshRemote({ opts: { install: 'mkdir -p node_modules/shared-cfg && cp ../shared-cp/index.mjs ../shared-cp/package.json node_modules/shared-cfg/' } }, outsideRoot())
     for (const [f, b] of Object.entries(pkgFiles('shared-cfg', 'new'))) {
       put(join(dirname(dir), 'shared-cp', f), b)
       put(join(dir, 'node_modules', 'shared-cfg', f), b)
     }
-    for (const [f, b] of Object.entries(pkgFiles('shared-cfg', 'old'))) put(join(dir, 'target-root', 'shared-cp', f), b)
+    for (const [f, b] of Object.entries(pkgFiles('shared-cfg', 'old'))) put(join(dir, 'target-beside', 'shared-cp', f), b)
     declare(dir)
     put(join(dir, 'tests', 'f.test.mjs'), flagTest('shared-cfg'))
     commit(dir, 'a copied dependency')
@@ -185,7 +185,7 @@ describe("round 14, B: pnpm's deep links", () => {
     if (inside) for (const [f, b] of Object.entries(pkgFiles('helper', 'old'))) put(join(dir, 'packages', 'helper', f), b)
     else {
       for (const [f, b] of Object.entries(pkgFiles('helper', 'new'))) put(join(dirname(dir), 'helper', f), b)
-      for (const [f, b] of Object.entries(pkgFiles('helper', 'old'))) put(join(dir, 'target-root', 'helper', f), b)
+      for (const [f, b] of Object.entries(pkgFiles('helper', 'old'))) put(join(dir, 'target-beside', 'helper', f), b)
     }
     put(join(dir, 'vendor', 'dep', 'package.json'), JSON.stringify({ name: 'dep', version: '1.0.0', type: 'module', main: 'index.mjs', dependencies: { helper: '^1.0.0' } }))
     put(join(dir, 'vendor', 'dep', 'index.mjs'), `export { FLAG } from 'helper'\n`)

@@ -61,7 +61,7 @@ describe('round 14b, A: a sent file that can change what the install resolves (a
     if (o.inside) for (const [f, b] of Object.entries(pkgFiles('helper', 'old'))) put(join(dir, 'packages', 'helper', f), b)
     else {
       for (const [f, b] of Object.entries(pkgFiles('helper', 'new'))) put(join(dirname(dir), 'helper', f), b)
-      for (const [f, b] of Object.entries(pkgFiles('helper', 'old'))) put(join(dir, 'target-root', 'helper', f), b)
+      for (const [f, b] of Object.entries(pkgFiles('helper', 'old'))) put(join(dir, 'target-beside', 'helper', f), b)
     }
     const depDeps = o.pnpmfile ? {} : { dependencies: { helper: `link:../../${helperAt}` } }
     put(join(dir, 'vendor', 'dep', 'package.json'), JSON.stringify({ name: 'dep', version: '1.0.0', type: 'module', main: 'index.mjs', ...depDeps }))

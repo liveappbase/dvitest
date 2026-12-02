@@ -208,13 +208,21 @@ Then send a run:
 DVITEST_TARGET=box npx vitest run tests/a.test.ts
 ```
 
+Targets need the PLUGIN form, `plugins: [dvitest({ targets })]`. As a pool, `test: { pool:
+dvitest({ targets }) }`, vitest calls no plugin hook, so the run fails at its first test file with
+one line that says so. In a config with `test.projects`, put the plugin with its targets in each
+project's config (or use inline projects with `extends: true`): vitest calls the root config's
+plugin for a project only when the project extends the root config. Targets in the root config
+alone keep the run here, and one line says why.
+
 ### Where a run goes
 
 - `route: 'manual'` (the default): a run goes to the target that `DVITEST_TARGET` names. Without
   it, the run is local and nothing is said.
 - `route: 'auto'`: a run goes to the first healthy target ONLY when every local slot of the queue
   is held. With a free local slot it stays here, because a small local run with a free slot ends
-  sooner than the fixed cost of a remote run.
+  sooner than the fixed cost of a remote run. With no healthy target (each one parked, or none
+  with the traits), it stays here, and one line says so.
 - `requires.traits`: a run goes only to a target that has all of them. Under `auto`, a run that
   needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
   its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).
@@ -309,7 +317,7 @@ Anything else stays here, and one line names the first item that failed:
 
 THE TREE CHECK, before the install: the target compares its copy of the tree with the list of what
 was sent (the path, mode and blob id of every sent file, sent with them). A sent file that is
-missing (rtest leaves out what a `.rtestignore` names, and deletes it from its mirror), a sent file
+missing (a transport left it out), a sent file
 whose content differs (a mirror that kept an older copy), or a file that was not sent (an ignored or
 generated file a mirror kept from an earlier run) makes the target not ready: the run moves to the
 next target, and after the last one it runs here, and the line names up to three paths. Files
@@ -327,15 +335,17 @@ config; the native loader, `--configLoader native`, lists only the config's stat
 imports: a dynamic `import()` or an absolute or URL import in a native config is node's own
 loading, which the net does not see), by its real path there, when vitest closes (after the global
 teardown, which can import too), and sends the list back with the result. A module outside the target's tree that has no `node_modules` part
-of its path and is not vitest's or dvitest's own code makes the run RED; the line names up to three
+of its path, is not vitest's or dvitest's own code, and is not in the run's own temp folder (a module
+a test wrote to `os.tmpdir()` during the run; the target's temp folder as a whole still counts) makes the run RED; the line names up to three
 of them, as paths from the top of the tree. Move the file into the repository, or run here with
 `DVITEST_LOCAL=1`. It does not see a module vite leaves to node (vitest externalizes dependencies in
 `node_modules`), node's own loading of a dependency, or a plain file read.
 
 Gaps this does not close, both directions:
 
-- AN ENVIRONMENT VARIABLE SET ON ONE SIDE ONLY: one set here and not listed in `env`, or one the
-  target's own environment sets and this machine does not, that changes which tests run. The same
+- AN ENVIRONMENT VARIABLE SET ON ONE SIDE ONLY: one set here and not listed in `env`, one the
+  target's own environment sets and this machine does not, or one from an ignored local env file
+  that vite loads (for example `.env.local`, which is not sent), that changes which tests run. The same
   files run (that is checked), but a test that skips on one side (`it.skipIf(process.env.X)`, a
   `describe.runIf`) does not run, and the verdict can differ. List the variable in `env`, or run
   here (`DVITEST_LOCAL=1`).
@@ -346,6 +356,8 @@ Gaps this does not close, both directions:
 - A PACKAGE FROM OUTSIDE THE TREE, BY A FORM BEYOND WHAT THE LOCKFILE NAMES: an unusual package
   manager setting, a brace set that spans a `/`, or a rare spec form. Item 6 reads the lockfile and
   the manifests for the forms the package managers write, not every form they accept.
+- NODE FLAGS GIVEN BEFORE THE VITEST ENTRY (`node --expose-gc node_modules/.bin/vitest`) are not
+  passed: the target runs `node` with the vitest entry and the arguments after it.
 - A FILE GIT IGNORES BECAUSE IT IS GENERATED (built JavaScript, generated code): a test that
   imports it runs on the target against the target's own build of it, made by your `install`
   command, which can differ from yours. For a project that generates files, a run here and a run
@@ -386,6 +398,9 @@ Gaps this does not close, both directions:
     snapshot has no parent;
   - the time of every file is made up: it is derived from the file's content (its blob id), not
     the time here, so a test that reads a file's modification time sees another time.
+  The tree is in the run's folder on the target under the same folder name as here (vitest names
+  a project that has no name after its folder), and the run's TMPDIR is a fresh folder beside it
+  (`.dvitest-tmp`), which goes with the run folder.
   The list of what was sent travels in `.dvitest-run/` at the top of the tree: on an `rtest`
   target, a repository whose ignore rules match `.dvitest-run/` is not ready (rtest would leave the
   list out), so the run moves, and runs here.
@@ -463,12 +478,18 @@ only you can read in dvitest's cache folder; the first run that needs it reads t
 once, later runs read only what the remote ref gained. A cache file that cannot be read or
 written, or that others could change, makes every string count, and the line says why. Ignore
 the file in `.gitignore`, or move it out of the tree. A file over 8 MB is not scanned, and keeps
-the run here too. A `.rtestignore` in the tree is named in the first line:
-the rtest transport then sends less than git would. Before rtest is called, dvitest asks git in the
-copy that is sent, the way rtest asks it, which files it ignores: an ignore file that git ignores
+the run here too. rtest is given the folder that holds the copy (and nothing else), so it reads no
+`.rtestignore` of the tree. Before rtest is called, dvitest asks git in that folder, the way rtest
+asks it, which files it ignores: an ignore file that git ignores
 itself is not sent, and can un-ignore a file here that the copy then ignores. Anything listed
 keeps the run off an rtest target, and the line names the files; track that ignore file, or run
 here.
+
+EVERYTHING ELSE THAT GOES TO A TARGET is scanned the same way, before any call to a target: the
+whole script it runs (the install command, the command-line arguments, the branch name, the
+`requires` values, the allowed variables), the list of the sent paths, and the target's own
+settings a transport passes on (host, folders, ssh words). A match keeps the run here, and the
+line names the part and the rule, never the value.
 
 rtest keeps a mirror of what it was sent on its server after the run, so this check is the only
 wall against what is sent; the tree check (above) is the wall against what the mirror keeps.
@@ -537,7 +558,7 @@ says `redirectFailed: true` and one line says so.
   an error, Ctrl-C.
 - Every folder dvitest makes is private (mode 0700, whatever the umask), here and on the target:
   here the staged copy, the history repository and the other files in its cache folder, and its
-  temp folders; on the target the runs folder (ssh), the run's `.git` and result folder, and the
+  temp folders; on the target the runs folder (ssh), the run folder, its temp folder, the run's `.git` and result folder, and the
   history repository (made with `--shared=0600`, so the folders a push adds are private too). A
   copied file keeps its own mode inside them. One made by an older dvitest is closed again, or
   made again (the history repository on a target). The queue folder is not: it may be shared on

@@ -3,7 +3,8 @@
 //
 // It counts its calls (one line per call in DVT_TRANSPORT_LOG: `probe NAME` or `run NAME`), copies
 // EXACTLY what a real transport sends (the run's `send`: the files of the one list, from the folder
-// they were staged in; links as links) into a fresh run folder under DVT_FAKE_ROOT, runs dvitest's
+// they were staged in; links as links) into a fresh run folder under DVT_FAKE_ROOT (the tree in it
+// under the top's own name, as the real transports put it), runs dvitest's
 // target script there with bash in its own process group, with only PATH and HOME from this
 // environment, and removes the run folder at the end. A Ctrl-C (the run's signal) stops the whole
 // process group, as a real target does. A build whose run has no `send` (before the one list) is
@@ -27,11 +28,13 @@
 // DVT_FAKE_TREE_<NAME>=<JSON {drop?: [path], write?: {path: text}}>: after the copy, the run folder of
 // that target loses the files `drop` names and gets the files `write` names (a mirror that kept an
 // old copy, a file its transport left out, an ignored file from an earlier run).
+// A `target-beside/` folder next to DVT_FAKE_ROOT: its files are put in the run folder, beside the
+// tree (a target that has its own file at `../x` from its top).
 // DVT_FAKE_STALL_MS=<ms>: after `die-after` set its kill, this process's event loop is blocked for
 // that long, as on a busy host: the run on the target may end before the kill is due.
 import { spawn, execFileSync } from 'node:child_process'
-import { appendFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative } from 'node:path'
 
 const log = (line) => {
   if (process.env.DVT_TRANSPORT_LOG) appendFileSync(process.env.DVT_TRANSPORT_LOG, `${line}\n`)
@@ -120,8 +123,16 @@ export function localTransport() {
       }
       if (p === 'throw') throw new Error('the fake transport throws')
       mkdirSync(process.env.DVT_FAKE_ROOT, { recursive: true })
-      const runDir = join(process.env.DVT_FAKE_ROOT, `run-${r.run}`)
+      // the run folder holds the tree under the top's own name, as the real transports put it (the
+      // run's TMPDIR goes beside it), and goes at the end
+      const runFolder = join(process.env.DVT_FAKE_ROOT, `run-${r.run}`)
+      mkdirSync(runFolder)
+      const runDir = join(runFolder, basename(r.send?.dir ?? r.top))
       mkdirSync(runDir)
+      // a target that has its own files beside the tree (`../x` from its top): the files of the
+      // fixture's `target-beside/` folder, when there is one
+      const beside = join(dirname(process.env.DVT_FAKE_ROOT), 'target-beside')
+      if (existsSync(beside)) cpSync(beside, runFolder, { recursive: true })
       if (r.send !== undefined) copySent(r.send, runDir)
       else copyWhole(r.top, runDir)
       const tree = JSON.parse(process.env[`DVT_FAKE_TREE_${r.target.name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`] ?? '{}')
@@ -168,7 +179,7 @@ export function localTransport() {
       r.signal.addEventListener('abort', stop, { once: true })
       const code = await new Promise((resolve) => child.on('close', (c, s) => resolve(c ?? 128 + (s === 'SIGKILL' ? 9 : 15))))
       r.signal.removeEventListener('abort', stop)
-      if (process.env.DVT_FAKE_KEEP !== '1') rmSync(runDir, { recursive: true, force: true })
+      if (process.env.DVT_FAKE_KEEP !== '1') rmSync(runFolder, { recursive: true, force: true })
       if (died) return { code: 255, stdout: Buffer.alloc(0) }
       let stdout = Buffer.concat(chunks)
       if (p === 'no-blob') stdout = rewrite(stdout, (d) => rmSync(join(d, 'blob'), { recursive: true, force: true }))

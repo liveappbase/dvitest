@@ -246,13 +246,6 @@ describe('cell 7 and P2-1: the send check', () => {
     symlinkSync(join(outside, 'far.txt'), join(dir, 'link.txt'))
     expect(sendCheck(dir).findings).toEqual([])
   })
-
-  it('a .rtestignore in the tree is reported', () => {
-    const dir = gitRepo()
-    expect(sendCheck(dir).rtestignore).toBe(false)
-    writeFileSync(join(dir, '.rtestignore'), 'x\n')
-    expect(sendCheck(dir).rtestignore).toBe(true)
-  })
 })
 
 describe('cell 10: the park file', () => {

@@ -15,7 +15,9 @@
 // with THIS RUN's id (DVITEST_RUN): a list from another run, left in a reused run folder, is not this
 // run's, and the result is not whole (result.ts). It is judged HERE
 // (`moduleProblem`): a module whose real path is outside the target's top, has no `node_modules`
-// part, and is not inside vitest's or dvitest's own code folder makes the run RED. The line names
+// part, is not inside vitest's or dvitest's own code folder, and is not in the run's own TMPDIR (a
+// fresh folder beside the tree, script.ts: a module a test made there during the run; never the
+// target's temp folder as a whole, which holds files from before the run) makes the run RED. The line names
 // up to three paths RELATIVE to the top (no absolute path in the line or the journal) and says what
 // to do. A result with no list is not whole, and is RED too (result.ts).
 //
@@ -26,6 +28,7 @@ import { realpathSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { TMP_NAME } from './script.js'
 
 /** What a target lists: the real paths of the modules it loaded, and its own code folders. */
 export interface ModuleList {
@@ -102,7 +105,9 @@ const inside = (p: string, dir: string): boolean => {
 
 /** Why the run must be RED for the modules it loaded on the target (whose top is `top`), or null. */
 export function moduleProblem(top: string, list: Pick<ModuleList, 'modules' | 'own'>): string | null {
-  const out = list.modules.filter((m) => !inside(m, top) && !m.split(/[\\/]/).includes('node_modules') && !list.own.some((o) => inside(m, o)))
+  // the run's own TMPDIR, beside the tree (script.ts): what a test makes there during the run
+  const tmp = join(dirname(top), TMP_NAME)
+  const out = list.modules.filter((m) => !inside(m, top) && !inside(m, tmp) && !m.split(/[\\/]/).includes('node_modules') && !list.own.some((o) => inside(m, o)))
   if (out.length === 0) return null
   const shown = out.slice(0, 3).map((m) => relative(top, m).split(sep).join('/'))
   const more = out.length > 3 ? ` and ${out.length - 3} more` : ''

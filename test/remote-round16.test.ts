@@ -61,14 +61,14 @@ const importer = (specifier: string) => `importers:\n\n  .:\n    dependencies:\n
 describe("round 16, A: round 15's three trees (a whole run)", () => {
   const STORE = 'node_modules/.pnpm/helper@file+..+helper/node_modules'
   /** `helper` exports FLAG 'new' next to the tree (and in the local install, a copy deep in .pnpm),
-   *  'old' next to the target's run folder; the install on the target makes the same layout from its
+   *  'old' next to the tree on the target; the install on the target makes the same layout from its
    *  own `../helper`. `declare(dir)` writes the declaration pnpm reads; `lock`, the lockfile pnpm wrote. */
   const tree = (declare: (dir: string) => void, lock?: string) => {
     const install = `mkdir -p ${STORE}/helper && cp ../helper/index.mjs ../helper/package.json ${STORE}/helper/ && ln -s .pnpm/helper@file+..+helper/node_modules/helper node_modules/helper`
     const dir = freshRemote({ opts: { install } }, outsideRoot())
     const files = (flag: string) => ({ 'package.json': JSON.stringify({ name: 'helper', version: '1.0.0', type: 'module', main: 'index.mjs' }), 'index.mjs': `export const FLAG = '${flag}'\n` })
     for (const [f, b] of Object.entries(files('new'))) put(join(dirname(dir), 'helper', f), b)
-    for (const [f, b] of Object.entries(files('old'))) put(join(dir, 'target-root', 'helper', f), b)
+    for (const [f, b] of Object.entries(files('old'))) put(join(dir, 'target-beside', 'helper', f), b)
     mkdirSync(join(dir, STORE, 'helper'), { recursive: true })
     cpSync(join(dirname(dir), 'helper'), join(dir, STORE, 'helper'), { recursive: true })
     symlinkSync('.pnpm/helper@file+..+helper/node_modules/helper', join(dir, 'node_modules', 'helper'))

@@ -10,7 +10,7 @@
 //   whole runs: a link out of the tree through an ignored folder, through node_modules (made by the
 //   install step on the target), `deep -> a/b/c` then `deep/../..` (as a helper and as a test file),
 //   and a backslash in a link's name: each stays here. CONTROLS that go: a detour through a sent
-//   folder, and a folder link of the shape a real project has (`.agents/skills/land`), whose files
+//   folder, and a folder link of the shape a real project has (`.links/a/notes`), whose files
 //   arrive.
 // - B, RTEST'S VIEW OF THE STAGE: an ignore file that is ignored itself, and so not sent, can un-ignore
 //   a file here; in the staged copy git then ignores that sent file, and rtest would leave it out (and
@@ -90,14 +90,14 @@ const facts = (top: string, sent: string[], specs: string[] = []): ShapeFacts =>
 }
 
 describe('round 10, A: the link rule, one rule at a time', () => {
-  /** A tree with sent files at shared/x.mjs, in.test.mjs and .claude/skills/land/SKILL.md, a folder
+  /** A tree with sent files at shared/x.mjs, in.test.mjs and .tools/notes/x.md, a folder
    *  that holds no sent file (ignored/), and one that does (lib2/). */
   const tree = () => {
     const top = tempDir()
-    for (const f of ['shared/x.mjs', 'in.test.mjs', 'lib2/x.mjs', '.claude/skills/land/SKILL.md', 'ignored/x.mjs', 'a/b/c/keep.txt', 'a/b/x.mjs']) put(join(top, f), '')
+    for (const f of ['shared/x.mjs', 'in.test.mjs', 'lib2/x.mjs', '.tools/notes/x.md', 'ignored/x.mjs', 'a/b/c/keep.txt', 'a/b/x.mjs']) put(join(top, f), '')
     return top
   }
-  const SENT = ['shared/x.mjs', 'in.test.mjs', 'lib2/x.mjs', '.claude/skills/land/SKILL.md', 'a/b/c/keep.txt', 'a/b/x.mjs']
+  const SENT = ['shared/x.mjs', 'in.test.mjs', 'lib2/x.mjs', '.tools/notes/x.md', 'a/b/c/keep.txt', 'a/b/x.mjs']
   /** The (h) line for one link: item `links`, and the link named with its reason. */
   const refused = (top: string, sent: string[], rel: string, why: string) => {
     const f = supportedShape(facts(top, sent))
@@ -173,13 +173,13 @@ describe('round 10, A: the link rule, one rule at a time', () => {
     refused(top, [...SENT, 'a.mjs', 'b.mjs'], 'a.mjs', 'through another link')
   })
 
-  it('CONTROL: a plain link, a detour through a sent folder, a link to its own folder, and a folder link like `.agents/skills/land`: they go', () => {
+  it('CONTROL: a plain link, a detour through a sent folder, a link to its own folder, and a folder link like `.links/a/notes`: they go', () => {
     const top = tree()
     link(top, 'lib/plain.mjs', '../shared/x.mjs')
     link(top, 'lib/helper.mjs', '../shared/../lib2/x.mjs')
     link(top, 'self', '.')
-    link(top, '.agents/skills/land', '../../.claude/skills/land')
-    expect(supportedShape(facts(top, [...SENT, 'lib/plain.mjs', 'lib/helper.mjs', 'self', '.agents/skills/land']))).toBeNull()
+    link(top, '.links/a/notes', '../../.tools/notes')
+    expect(supportedShape(facts(top, [...SENT, 'lib/plain.mjs', 'lib/helper.mjs', 'self', '.links/a/notes']))).toBeNull()
   })
 
   it('a TEST FILE reached through `deep/../..` (the kernel reaches a sent test file inside, the text leaves): stays here, naming it', () => {
@@ -202,11 +202,11 @@ describe('round 10, A: the link rule, one rule at a time', () => {
 
 describe('round 10, A: whole runs of the link rule', () => {
   const IMPORTS = `import { it, expect } from 'vitest'\nimport { value } from '../lib/helper.mjs'\nit('helper says fixed', () => { expect(value).toBe('fixed') })\n`
-  /** A helper out of the tree: 'here' next to the tree, 'fixed' next to the target's run folder. */
+  /** A helper out of the tree: 'here' next to the tree, 'fixed' next to the tree on the target. */
   const outside = (dir: string, file: string, body: (v: string) => string) => {
     const name = `shared-${id()}`
     put(join(dirname(dir), name, file), body('here'))
-    put(join(dir, 'target-root', name, file), body('fixed'))
+    put(join(dir, 'target-beside', name, file), body('fixed'))
     return name
   }
   const helper = (v: string) => `export const value = '${v}'\n`
@@ -240,7 +240,7 @@ describe('round 10, A: whole runs of the link rule', () => {
     const dir = freshRemote({}, outsideRoot())
     const name = `h-${id()}.mjs`
     put(join(dirname(dir), name), helper('here'))
-    put(join(dir, 'target-root', name), helper('fixed'))
+    put(join(dir, 'target-beside', name), helper('fixed'))
     put(join(dir, 'a', 'b', 'c', 'keep.txt'), 'k\n')
     put(join(dir, 'a', name), helper('inside'))
     link(dir, 'deep', 'a/b/c')
@@ -294,16 +294,16 @@ describe('round 10, A: whole runs of the link rule', () => {
     expect(away.json).toEqual(here.json)
   })
 
-  it('CONTROL: a folder link `.agents/skills/land -> ../../.claude/skills/land`: the run goes, and the files arrive', async () => {
+  it('CONTROL: a folder link `.links/a/notes -> ../../.tools/notes`: the run goes, and the files arrive', async () => {
     const dir = freshRemote()
-    put(join(dir, '.claude', 'skills', 'land', 'SKILL.md'), 'the skill\n')
-    link(dir, '.agents/skills/land', '../../.claude/skills/land')
+    put(join(dir, '.tools', 'notes', 'x.md'), 'the notes\n')
+    link(dir, '.links/a/notes', '../../.tools/notes')
     put(
-      join(dir, 'tests', 'skill.test.mjs'),
-      `import { it, expect } from 'vitest'\nimport { readFileSync } from 'node:fs'\nit('reads the skill through the link', () => { expect(readFileSync('.agents/skills/land/SKILL.md', 'utf8')).toBe('the skill\\n') })\n`,
+      join(dir, 'tests', 'notes.test.mjs'),
+      `import { it, expect } from 'vitest'\nimport { readFileSync } from 'node:fs'\nit('reads the notes through the link', () => { expect(readFileSync('.links/a/notes/x.md', 'utf8')).toBe('the notes\\n') })\n`,
     )
     commit(dir, 'a folder link')
-    const away = await runRemote(dir, { args: ['skill.test'] })
+    const away = await runRemote(dir, { args: ['notes.test'] })
     wentAway(away)
     expect(away.code, away.output).toBe(0)
   })
@@ -423,11 +423,11 @@ describe("round 10, B: rtest's git view of the staged folder", () => {
 })
 
 describe('round 10, D: THE MODULE NET, a module the target loaded from outside its tree', () => {
-  /** A file next to the tree here, and an OLDER copy next to the target's run folder. */
+  /** A file next to the tree here, and an OLDER copy next to the tree on the target. */
   const outsideBoth = (dir: string, file: string, here: string, there: string) => {
     const name = `shared-${id()}`
     put(join(dirname(dir), name, file), here)
-    put(join(dir, 'target-root', name, file), there)
+    put(join(dir, 'target-beside', name, file), there)
     return name
   }
 
@@ -471,7 +471,7 @@ describe('round 10, D: THE MODULE NET, a module the target loaded from outside i
   it('CONTROL: a dependency in a node_modules ABOVE the top (hoisted): the run goes, green', async () => {
     const dir = freshRemote({}, outsideRoot())
     const pkg = `hoisted-${id()}`
-    // above the tree here, and above the target's run folder too (node walks up from both)
+    // above the tree here, and above the target's tree too (node walks up from both)
     put(join(dirname(dir), 'node_modules', pkg, 'package.json'), JSON.stringify({ name: pkg, type: 'module', main: 'index.mjs' }))
     put(join(dirname(dir), 'node_modules', pkg, 'index.mjs'), `export const value = 'dep'\n`)
     put(join(dir, 'tests', 'dep.test.mjs'), `import { it, expect } from 'vitest'\nimport { value } from '${pkg}'\nit('the dependency', () => { expect(value).toBe('dep') })\n`)
