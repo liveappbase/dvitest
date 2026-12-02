@@ -5,13 +5,13 @@ A drop-in pool for [vitest](https://vitest.dev) 5.
 Status: early. It hands every test file to vitest's own `forks` or `threads` worker, so results
 are the same as with vitest's default pool. On top of that it has a machine-wide run queue with
 a fast lane for small runs. Remote runs and split runs are planned. On npm it is
-`@liveappbase/dvitest` (npm refuses the name `dvitest` as too close to `vitest`); the command
+`@liveapp/dvitest` (npm refuses the name `dvitest` as too close to `vitest`); the command
 is still `dvitest`.
 
 ## Install
 
 ```sh
-npm install --save-dev @liveappbase/dvitest
+npm install --save-dev @liveapp/dvitest
 ```
 
 Needs vitest `~5.1` and Node.js `^22.12.0 || ^24 || >=26` (the same as vitest 5).
@@ -23,7 +23,7 @@ Add one line to your vitest config:
 ```js
 // vitest.config.mjs
 import { defineConfig } from 'vitest/config'
-import { dvitest } from '@liveappbase/dvitest'
+import { dvitest } from '@liveapp/dvitest'
 
 export default defineConfig({
   plugins: [dvitest()],
@@ -183,7 +183,7 @@ with at most 2 workers, and its row says `policy: "skipped"`. `annotate` still r
 watch run.
 
 The queue itself is also exported, for a tool that wants to hold a slot around other work:
-`import { admit, queueConfig } from '@liveappbase/dvitest/queue'`.
+`import { admit, queueConfig } from '@liveapp/dvitest/queue'`.
 
 ## Known differences from the default pool
 

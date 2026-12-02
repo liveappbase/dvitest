@@ -1,5 +1,5 @@
 {
-  "name": "@liveappbase/dvitest",
+  "name": "@liveapp/dvitest",
   "version": "0.1.0",
   "description": "A drop-in pool for vitest 5.",
   "license": "MIT",

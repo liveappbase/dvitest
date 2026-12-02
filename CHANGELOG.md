@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-First release, published as `@liveappbase/dvitest` (npm refuses the unscoped name `dvitest`). The command, the pool name and the `DVITEST_*` settings are `dvitest`.
+First release, published as `@liveapp/dvitest` (npm refuses the unscoped name `dvitest`). The command, the pool name and the `DVITEST_*` settings are `dvitest`.
 
 - `plugins: [dvitest()]` in a vitest 5 config: every `vitest run` on a machine waits for a slot in one queue the machine shares, so runs take turns instead of starving each other.
 - The budget is one run per 8 effective CPUs (affinity and cgroup quota), from 1 to 4; config can set it.
