@@ -265,11 +265,10 @@ Anything else stays here, and one line names the first item that failed:
    `npm-shrinkwrap.json` or `yarn.lock` is sent in its folder or a folder above it (another
    lockfile, such as `bun.lock`, is not read). A manifest can name a folder in more ways than a
    check can list, and the lockfile is where the package manager has already written each such
-   package in its own form, which this check reads. yarn 1 does not check a workspace member
-   against `yarn.lock`, even with `--frozen-lockfile`, so a `yarn.lock` that is not yarn berry's
-   must hold, as a key `name@spec`, each dependency that the `package.json` beside it or a
-   workspace member its `workspaces` globs match declares (a member's range on another member
-   excepted), or the run stays here. (c) No sent lockfile resolves or links a
+   package in its own form, which this check reads. A yarn 1 workspace stays here: yarn 1 does not
+   check workspace members against its lockfile, even with `--frozen-lockfile`, so a `yarn.lock`
+   that is not yarn berry's, beside a `package.json` that declares `workspaces` (or does not parse),
+   keeps the run here; run here, or move to yarn 2+, npm or pnpm. (c) No sent lockfile resolves or links a
    package to a folder outside the tree, at any depth, and no sent `package.json` (its dependency
    fields, `overrides`, `resolutions`, `pnpm.overrides`, `pnpm.packageExtensions`) or
    `pnpm-workspace.yaml` (`overrides`, `packageExtensions`) declares one: an install that copies
@@ -279,8 +278,7 @@ Anything else stays here, and one line names the first item that failed:
    part; a `!` entry is not read), since the install runs that folder's own scripts. Make your
    `install` command a frozen install (`npm ci`, `pnpm install --frozen-lockfile`,
    `yarn install --frozen-lockfile` or `--immutable`): a lockfile that no longer matches its
-   manifests then fails the install on the target, instead of being resolved anew there (for a
-   yarn 1 workspace member, the check in (b) does this here). (d) No
+   manifests then fails the install on the target, instead of being resolved anew there. (d) No
    sent file can change what the install resolves by code,
    which cannot be read for what it adds: a pnpmfile (`.pnpmfile.cjs`, `.pnpmfile.mjs`), a
    `pnpmfile` or `global-pnpmfile` setting in a `.npmrc` (`pnpmfile` or `globalPnpmfile` in a
@@ -290,7 +288,8 @@ Anything else stays here, and one line names the first item that failed:
    config or from a test, and the target would install or load its own copy, or none. Move the
    package into the repository, or run here. A local spec on a folder inside the tree, a
    link to a folder inside the tree (a workspace package) and a link into a `node_modules` folder
-   (pnpm's store) go.
+   (pnpm's store) go. A package from outside the tree by a form beyond what the lockfile names is an
+   accepted gap (below).
 7. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
    `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
    `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
@@ -344,6 +343,9 @@ Gaps this does not close, both directions:
   module that vitest leaves to node (externalized) required from outside the tree. The target
   reads its own file at that place, or none, and the module net does not see it. Move the file
   into the repository, or run here.
+- A PACKAGE FROM OUTSIDE THE TREE, BY A FORM BEYOND WHAT THE LOCKFILE NAMES: an unusual package
+  manager setting, a brace set that spans a `/`, or a rare spec form. Item 6 reads the lockfile and
+  the manifests for the forms the package managers write, not every form they accept.
 - A FILE GIT IGNORES BECAUSE IT IS GENERATED (built JavaScript, generated code): a test that
   imports it runs on the target against the target's own build of it, made by your `install`
   command, which can differ from yours. For a project that generates files, a run here and a run

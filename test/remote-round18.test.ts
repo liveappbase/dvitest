@@ -2,13 +2,9 @@
 // (test/support/local-transport.mjs), and unit cells. Each failure cell has its control.
 // - A, A STALE YARN 1 LOCKFILE: yarn 1 does not check a WORKSPACE MEMBER against yarn.lock, even
 //   with `--frozen-lockfile` (yarn 1.22.22, measured offline: a member's `"helper": "x/../../helper"`
-//   installs with a header-only root yarn.lock, copying ../helper). So for a yarn 1 lockfile (any
-//   yarn.lock that is not yarn berry's, which has `__metadata`), each dependency the root manifest
-//   or a workspace member (the root's `workspaces` globs) declares must be a key `name@spec`; one that
-//   is not keeps the run here, naming the manifest and the dependency (`unlockedManifests`). A
-//   member's dependency on another member by a range is linked, never written, and is not asked for.
-//   CONTROLS: the yarn.lock yarn 1 writes for that tree (named by the yarn.lock reader instead); a
-//   registry range whose key is there (goes, green).
+//   installs with a header-only root yarn.lock, copying ../helper). Since round 20 a yarn 1
+//   workspace stays here whatever its lockfile holds (test/remote-round20.test.ts). CONTROL: the
+//   yarn.lock yarn 1 writes for that tree (named by the yarn.lock reader, which comes first).
 // - B, A WORKSPACE MEMBER OUTSIDE THE TREE that nothing depends on: pnpm 10 writes it as an importer
 //   (`importers: {.: {}, ../helper: {}}`) and runs its postinstall. Named (`declaredPackages`): a
 //   pnpm-lock.yaml importer key, a pnpm-workspace.yaml `packages` entry, a package.json or
@@ -44,7 +40,7 @@ const setPkg = (dir: string, extra: Record<string, unknown>) => {
   const p = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...p, ...extra }, null, 2))
 }
-const STALE_LINE = 'this run stays here — a manifest declares a dependency that the yarn 1 lockfile sent for it does not hold'
+const YARN1 = /this run stays here — yarn\.lock \(a yarn 1 workspace\)\. yarn 1 does not check members against its lockfile; run here, or move to yarn 2\+, npm or pnpm\./
 const DECLARED = 'this run stays here — a dependency is declared on a folder outside the tree'
 
 // what yarn 1.22.22 wrote for the tree before the member's dependency was added, and after
@@ -72,75 +68,18 @@ describe('round 18, A: a yarn 1 workspace member its yarn.lock does not hold (a 
     return dir
   }
 
-  it('the yarn.lock written BEFORE the member declared `helper` (header only): RED here; the run stays here, naming the member and helper', async () => {
+  it('the yarn.lock written BEFORE the member declared `helper` (header only): RED here; the run stays here, a yarn 1 workspace', async () => {
     const dir = tree(Y1)
     const here = await runRemote(dir, { args: ['f.test'], env: { DVITEST_LOCAL: '1' } })
     expect(here.code, here.output).toBe(1)
     const away = await runRemote(dir, { args: ['f.test'] })
-    keptHere(away, new RegExp(`${STALE_LINE}[^\\n]*: packages/a/package\\.json \\(helper not in yarn\\.lock\\)\\. Update the lockfile \\(yarn install\\), or run here\\.`))
+    keptHere(away, YARN1)
     expect(away.code, away.output).toBe(1)
   })
 
   it('CONTROL: the yarn.lock yarn 1 wrote for that tree: the run stays here, naming helper from yarn.lock', async () => {
     const away = await runRemote(tree(Y1_SYNCED), { args: ['f.test'] })
     keptHere(away, new RegExp(`${DECLARED}[^\\n]*: helper \\(x/\\.\\./\\.\\./helper, yarn\\.lock\\)\\. `))
-  })
-
-  it('CONTROL: a member with a registry range whose key `r@^1.0.0` is in yarn.lock: the run goes, green', async () => {
-    const dir = freshRemote({}, outsideRoot())
-    setPkg(dir, { private: true, workspaces: ['packages/*'] })
-    put(join(dir, 'packages', 'a', 'package.json'), JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { r: '^1.0.0' } }))
-    put(join(dir, 'yarn.lock'), `${Y1}r@^1.0.0:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/r/-/r-1.0.0.tgz"\n`)
-    commit(dir, 'a registry range')
-    const away = await runRemote(dir, { args: ['b.test'] })
-    wentAway(away)
-    expect(away.code, away.output).toBe(0)
-  })
-})
-
-describe('round 18, A: the yarn 1 coverage check (unit)', () => {
-  const unlocked = (files: Record<string, string>) => {
-    const top = join(tempDir(), 'top')
-    for (const [f, b] of Object.entries(files)) put(join(top, f), b)
-    return shape.unlockedManifests(top, Object.keys(files)).map((u) => `${u.manifest}${u.missing === undefined ? '' : ` (${u.missing.deps.join(', ')} not in ${u.missing.lock})`}`)
-  }
-  const ws = (workspaces: unknown) => JSON.stringify({ name: 'top', private: true, workspaces })
-  const dep = (deps: Record<string, string>, field = 'dependencies') => JSON.stringify({ name: 'a', version: '1.0.0', [field]: deps })
-
-  it('an EMPTY yarn.lock, or a header-only one, with a declared dependency: named, with that dependency', () => {
-    expect(unlocked({ 'package.json': dep({ r: '^1.0.0' }), 'yarn.lock': '' })).toEqual(['package.json (r not in yarn.lock)'])
-    expect(unlocked({ 'package.json': dep({ r: '^1.0.0' }, 'devDependencies'), 'yarn.lock': Y1 })).toEqual(['package.json (r not in yarn.lock)'])
-  })
-
-  it('a member matched by `workspaces` (an array, or `{packages: [...]}`): each missing dependency named, in a lockfile in a folder', () => {
-    expect(unlocked({ 'package.json': ws(['packages/*']), 'packages/a/package.json': dep({ helper: 'x/../../helper', r: '^1.0.0' }), 'yarn.lock': `${Y1}r@^1.0.0:\n  version "1.0.0"\n` })).toEqual(['packages/a/package.json (helper not in yarn.lock)'])
-    expect(unlocked({ 'w/package.json': ws({ packages: ['libs/**'] }), 'w/libs/x/a/package.json': dep({ o: '1.0.0' }, 'optionalDependencies'), 'w/yarn.lock': Y1 })).toEqual(['w/libs/x/a/package.json (o not in w/yarn.lock)'])
-  })
-
-  it('CONTROLS: keys as yarn 1 writes them (comma-joined, quoted, scoped) hold their dependencies: none named', () => {
-    const lock = `${Y1}"@s/n@^2.0.0":\n  version "2.0.0"\n\n"r@>=1.0.0 <2", r@^1.0.0:\n  version "1.0.0"\n\nhelper@x/../../helper:\n  version "1.0.0"\n`
-    expect(unlocked({ 'package.json': ws(['packages/*']), 'packages/a/package.json': dep({ r: '>=1.0.0 <2', '@s/n': '^2.0.0', helper: 'x/../../helper' }), 'packages/b/package.json': dep({ r: '^1.0.0' }, 'devDependencies'), 'yarn.lock': lock })).toEqual([])
-  })
-
-  it('CONTROLS: a dependency on another member by a range, a peer dependency, a manifest no glob matches, a yarn berry lockfile: none named', () => {
-    const files = {
-      'package.json': ws(['packages/*', '!packages/c']),
-      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { b: '^1.0.0' }, peerDependencies: { p: '*' } }),
-      'packages/b/package.json': JSON.stringify({ name: 'b', version: '1.0.0' }),
-      'tools/t/package.json': dep({ r: '^1.0.0' }),
-      'yarn.lock': Y1,
-    }
-    expect(unlocked(files)).toEqual([])
-    expect(unlocked({ 'package.json': dep({ r: '^1.0.0' }), 'yarn.lock': '__metadata:\n  version: 10\n' })).toEqual([])
-    expect(unlocked({ 'package.json': dep({ r: '^1.0.0' }), 'pnpm-lock.yaml': '' })).toEqual([])
-  })
-
-  it('the line names the manifest and each dependency not in yarn.lock', () => {
-    const base: shape.ShapeFacts = { history: null, nested: [], filters: [], top: '/w/top', specs: [], sent: [], links: new Map(), configs: [], packages: [], declared: [], code: [], unlocked: [], ownAllowOnly: [], ssh: [], selection: null, folders: { content: [], queue: null } }
-    const f = shape.supportedShape({ ...base, unlocked: [{ manifest: 'packages/a/package.json', unread: [], missing: { lock: 'yarn.lock', deps: ['helper', 'r'] } }] })
-    expect(f?.item).toBe('packages')
-    expect(f?.line).toMatch(/: packages\/a\/package\.json \(helper, r not in yarn\.lock\)\. Update the lockfile \(yarn install\), or run here\.$/)
-    expect(f?.journal).toBe('not in yarn.lock: packages/a/package.json')
   })
 })
 

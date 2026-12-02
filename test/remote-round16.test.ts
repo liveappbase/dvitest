@@ -163,11 +163,9 @@ describe('round 16, B: the rule (unit)', () => {
   })
 
   it('a lockfile it reads, in the folder or a folder above it inside the tree, satisfies it: none named', () => {
-    // a yarn 1 lockfile must also hold each dependency of the root and its members (round 18)
-    const body = (lock: string) => (lock === 'yarn.lock' ? '# yarn lockfile v1\n\n\nr@^1.0.0:\n  version "1.0.0"\n' : '')
     for (const lock of ['pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock']) {
-      expect(unlocked({ 'package.json': deps, [lock]: body(lock) }), lock).toEqual([])
-      expect(unlocked({ 'packages/a/package.json': deps, [lock]: body(lock) }), lock).toEqual([])
+      expect(unlocked({ 'package.json': deps, [lock]: '' }), lock).toEqual([])
+      expect(unlocked({ 'packages/a/package.json': deps, [lock]: '' }), lock).toEqual([])
     }
     expect(unlocked({ 'package.yaml': 'dependencies:\n  r: ^1.0.0\n', 'pnpm-lock.yaml': '' })).toEqual([])
   })
