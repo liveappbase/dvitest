@@ -1,5 +1,5 @@
 {
-  "name": "dvitest",
+  "name": "@liveappbase/dvitest",
   "version": "0.1.0",
   "description": "A drop-in pool for vitest 5.",
   "license": "MIT",
@@ -28,11 +28,14 @@
     }
   },
   "bin": {
-    "dvitest": "./dist/bin/dvitest.js"
+    "dvitest": "dist/bin/dvitest.js"
   },
   "files": [
     "dist"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
   },
