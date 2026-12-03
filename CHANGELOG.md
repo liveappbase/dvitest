@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `admit()` (from `@liveapp/dvitest/queue`) now returns `ts`, the `ts` of the row it wrote to `admits.jsonl`, so a consumer can name an admission the way the journal does; null when an aborted wait wrote no row.
+
 ## 0.1.0
 
 First release, published as `@liveapp/dvitest` (npm refuses the unscoped name `dvitest`). The command, the pool name and the `DVITEST_*` settings are `dvitest`.

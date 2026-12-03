@@ -72,6 +72,12 @@ export interface Admission {
   /** The locked descriptor; -1 when none is held. */
   fd: number
   /**
+   * The `ts` of the row this admission wrote to admits.jsonl, byte for byte; null when it wrote
+   * none (an abort). That row's `pid` is this process's `process.pid`. The hold row's `admitted`
+   * is the same value. Millisecond resolution: two admissions in one millisecond share it.
+   */
+  ts: string | null
+  /**
    * Gives the slot back, then writes ONE hold row. The slot goes first: a slow or failing write
    * must never keep a slot that every waiter is behind. A second call writes no second row.
    */
@@ -143,7 +149,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
     }
   }
   const say = (line: string): void => guarded(() => opts.onLine(line), undefined)
-  const aborted = (): Admission => ({ bypassed: false, aborted: true, waitedMs: now() - started, slot: null, index: -1, fd: -1, release: () => {} })
+  const aborted = (): Admission => ({ bypassed: false, aborted: true, waitedMs: now() - started, slot: null, index: -1, fd: -1, ts: null, release: () => {} })
 
   // THE LAST WORD ON AN ABORT comes after every callback that can still abort, and before the
   // row. Returns the row's time when it was written; the hold row joins on its `ts`.
@@ -166,8 +172,9 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   // ONE LINE PER BYPASSED RUN; when a slot FILE is the cause it names the file and the fix.
   const bypass = (cause: string, waitedMs: number, fix?: string): Admission => {
     say(`dvitest: admission bypassed (${cause}) — running unqueued${fix === undefined ? '' : `. ${fix}`}`)
-    if (journal(true, waitedMs, null) === null) return aborted()
-    return { bypassed: true, aborted: false, waitedMs, slot: null, index: -1, fd: -1, release: () => {} }
+    const row = journal(true, waitedMs, null)
+    if (row === null) return aborted()
+    return { bypassed: true, aborted: false, waitedMs, slot: null, index: -1, fd: -1, ts: row.ts, release: () => {} }
   }
 
   let announced = false
@@ -270,6 +277,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
     slot: kindOf,
     index: won.index,
     fd: won.fd,
+    ts: admitted.ts,
     release: () => {
       won.release()
       if (heldRowWritten) return
