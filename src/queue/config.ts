@@ -43,6 +43,11 @@ export interface QueueOptions {
   heartbeatMs?: number
   /** How often a waiting run tries again. Default: 1 s. */
   pollMs?: number
+  /**
+   * The command a waiting run's lines name to show the queue. Default: `dvitest status` for the
+   * default folder; for any other folder, the same command with DVITEST_QUEUE_DIR set to it.
+   */
+  statusCommand?: string
 }
 
 export interface QueueConfig extends HeldState {
@@ -57,6 +62,8 @@ export interface QueueConfig extends HeldState {
   heartbeatMs: number
   maxWaitMs: number
   pollMs: number
+  /** The caller's status command; undefined when none was given (admit.ts then names its own). */
+  statusCommand?: string
 }
 
 export const DIR_ENV = 'DVITEST_QUEUE_DIR'
@@ -100,8 +107,9 @@ export function heldState(env: Record<string, string | undefined> = process.env)
 }
 
 /** ~/.dvitest/queue, or '' when there is no home to put it in: no HOME, and os.homedir() throws
- *  (a uid with no passwd entry) or names none. */
-function defaultDir(env: Record<string, string | undefined>): string {
+ *  (a uid with no passwd entry) or names none. The folder a plain `dvitest status` reads when
+ *  DVITEST_QUEUE_DIR is not set. */
+export function defaultQueueDir(env: Record<string, string | undefined>): string {
   let home = env.HOME
   if (home === undefined) {
     try {
@@ -116,7 +124,7 @@ function defaultDir(env: Record<string, string | undefined>): string {
 export function queueConfig(o: QueueOptions = {}, env: Record<string, string | undefined> = process.env, cpus: number = effectiveCpus()): QueueConfig {
   const dirGiven = o.dir ?? (env[DIR_ENV] !== undefined && env[DIR_ENV] !== '' ? env[DIR_ENV] : undefined)
   // HOME is read only when no folder is given: a given folder must work with no HOME too
-  const dir = dirGiven ?? defaultDir(env)
+  const dir = dirGiven ?? defaultQueueDir(env)
   // A RELATIVE folder would give every working directory its own private queue while all of
   // them believe they share one. Off, and said.
   const placeless = !isAbsolute(dir)
@@ -143,5 +151,6 @@ export function queueConfig(o: QueueOptions = {}, env: Record<string, string | u
     heartbeatMs: pos(o.heartbeatMs) ?? DEFAULT_HEARTBEAT_MS,
     maxWaitMs: pos(o.maxWaitMs) ?? DEFAULT_MAX_WAIT_MS,
     pollMs: pos(o.pollMs) ?? DEFAULT_POLL_MS,
+    ...(typeof o.statusCommand === 'string' && o.statusCommand.trim() !== '' ? { statusCommand: o.statusCommand } : {}),
   }
 }

@@ -587,6 +587,7 @@ export class QueueRun {
       heartbeatMs: cfg.heartbeatMs,
       maxWaitMs: cfg.maxWaitMs,
       pollMs: cfg.pollMs,
+      ...(cfg.statusCommand === undefined ? {} : { statusCommand: cfg.statusCommand }),
       small: ctx.small,
       fields,
       label: `vitest ${process.argv.slice(2).join(' ')}`.trim(),
