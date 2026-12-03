@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+Remote runs: a whole run can go to another machine (a target) and its result comes back to your own reporters.
+
+- `plugins: [dvitest({ targets })]` with an `rtest` or `ssh` transport. `DVITEST_TARGET=<name>` sends a run (`route: 'manual'`, the default); `route: 'auto'` sends a run only when every local slot is held. `requires` (traits, Node.js version, tools) picks a target. Watch mode, coverage, `-u`, `--ui`, browser and typecheck modes, nested runs and `DVITEST_LOCAL=1` always stay here.
+- Before anything leaves, a send check scans every byte that is not on the remote branch yet (unpushed commits, staged, changed and untracked files) and every argument, script and setting given to the transport. A match keeps the run here, and one line names the part, never the value. A git filter other than LFS, a partial or shallow clone, and other shapes the target could not reproduce keep the run here with one line.
+- The target gets a snapshot of the tree plus the history it needs, a fresh `TMPDIR`, and only the listed environment variables. The run is admitted in the target's own queue; here it writes one journal row (`remote: "<target>"`).
+- A run whose test files differ between here and the target is red. A target that does not answer is parked for 10 minutes and the run stays here.
+- Not yet: `vitest related`, `--changed` and `--last-failed` on a target, and a run split across targets.
+
+### Queue
 
 - `admit()` (from `@liveapp/dvitest/queue`) now returns `ts`, the `ts` of the row it wrote to `admits.jsonl`, so a consumer can name an admission the way the journal does; null when no row was written (an aborted wait, or a journal that could not be written). `ts` is a new required field of `Admission`: code that builds its own `Admission` must add it. `recordAdmit()` also returns `written`, whether its row landed.
 
