@@ -154,7 +154,8 @@ export function unstamp(fd: number, path: string): void {
   }
 }
 
-/** The errnos that say "this process may not make or open the file": the fast lane is then absent. */
+/** The errnos that say "this process may not make or open the file": the fast lane is then absent. A full disk
+ * (ENOSPC, EDQUOT) is not in the set on purpose: it is a real fault, so it stays a loud bypass. */
 const NO_ACCESS = new Set(['EACCES', 'EPERM', 'EROFS'])
 
 function take(path: string, name: string, index: number, label: string | undefined, slots: string, absentIfNoAccess = false): Slot | 'contended' | 'absent' {
