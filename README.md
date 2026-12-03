@@ -200,7 +200,7 @@ admission is otherwise the same). `<pid>@<ts>` is not unique: two admissions by 
 same millisecond have the same `ts`. The entry also exports the slot lock
 (`acquireSlot`, `slotHolders`, `FAST_SLOT`), the budget (`slotBudget`, `effectiveCpus`,
 `CEILING`), the journals (`recordAdmit`, `readAdmits`, `readHolds`, `statsReport`), the waiters
-(`listWaiters`) and `statusReport`.
+(`listWaiters`), `statusReport`, and `defaultQueueDir`, the folder a plain `dvitest status` reads.
 
 ## Remote runs
 
