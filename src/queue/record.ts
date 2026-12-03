@@ -18,6 +18,10 @@
 // so the machine time of watch runs can be added up, and `policy: "skipped"`: a watch run never
 // asks the policy, so it is never refused. A watch run that was killed writes no row.
 //
+// A REMOTE RUN (it went to a target) took no slot HERE: its slot was in the target's own queue. It
+// writes ONE row, `remote: <target>`, with its file count, the project's annotate fields and
+// `resultS` (from the route decision to the result here), and no hold row.
+//
 // ONE ROW BUILDER. Every admission row (an admission, a bypass, an inherited run, a refusal) is
 // built by recordAdmit below, so the readers of the journal see one shape. A refusal is a row
 // with `refused: true` and the policy's message in `refusal`: a refused run did not run.
@@ -58,6 +62,14 @@ export interface AdmitRecord {
   unqueued?: true
   /** On a watch run's row: how long it ran, in seconds to one decimal. */
   durationS?: number
+  /** On a remote run's row: the target it ran on. It took no slot here. */
+  remote?: string
+  /** On a remote run's row: from the route decision to the result here, in seconds to one decimal. */
+  resultS?: number
+  /** On a remote run's row: vitest ran the run here too (it ignored the redirect into the merge). */
+  redirectFailed?: true
+  /** On a remote run's row: why the result was not whole (the run was RED). */
+  remoteFailed?: string
   [extra: string]: unknown
 }
 
@@ -109,7 +121,7 @@ export function treeName(cwd: string): string {
 
 /** The journal's own fields. A caller's extra field of the same name is dropped, never written
  *  over one of these: the readers of the journal key on them. */
-const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS', 'refused', 'refusal', 'watch', 'unqueued', 'durationS'])
+const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS', 'refused', 'refusal', 'watch', 'unqueued', 'durationS', 'remote', 'resultS', 'redirectFailed', 'remoteFailed'])
 
 /** A caller's extra fields, without the journal's own. */
 export function extraFields(fields: Fields | undefined): Fields {
@@ -136,6 +148,8 @@ export interface AdmitParts {
   watch?: { durationMs: number }
   /** The run took no slot because it had nothing to run (no test file): `unqueued: true`. */
   unqueued?: true
+  /** The run went to a target: it took no slot here, and its time is submit to result. */
+  remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string }
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
   fields?: Fields
 }
@@ -176,6 +190,14 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
     ...(p.watch === undefined ? {} : { watch: true as const }),
     ...(p.unqueued === true ? { unqueued: true as const } : {}),
     ...(p.watch?.durationMs === undefined ? {} : { unqueued: true as const, durationS: Math.round(p.watch.durationMs / 100) / 10 }),
+    ...(p.remote === undefined
+      ? {}
+      : {
+          remote: p.remote.target,
+          resultS: Math.round(p.remote.resultMs / 100) / 10,
+          ...(p.remote.redirectFailed === true ? { redirectFailed: true as const } : {}),
+          ...(p.remote.failed === undefined ? {} : { remoteFailed: p.remote.failed }),
+        }),
     ...extraFields(p.fields),
   }
   append(admitsFile(dir), dir, r)
@@ -282,7 +304,9 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
   const watched = all.filter((r) => r.refused !== true && r.watch === true)
   // a run of no test file took no slot either
   const noFiles = all.filter((r) => r.refused !== true && r.watch !== true && r.unqueued === true)
-  const ran = all.filter((r) => r.refused !== true && r.watch !== true && r.unqueued !== true)
+  // a remote run took its slot on the target, none here
+  const remote = all.filter((r) => r.refused !== true && r.remote !== undefined)
+  const ran = all.filter((r) => r.refused !== true && r.watch !== true && r.unqueued !== true && r.remote === undefined)
   const bypassed = ran.filter((r) => r.bypassed)
   const inherited = ran.filter((r) => !r.bypassed && String(r.kind).includes('inherited'))
   const rows = ran.filter((r) => !r.bypassed && !String(r.kind).includes('inherited'))
@@ -292,11 +316,12 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
   const watchS = Math.round(watched.reduce((t, r) => t + (typeof r.durationS === 'number' ? r.durationS : 0), 0))
   const watchLine = watched.length > 0 ? `watch:    ${watched.length} run${watched.length === 1 ? '' : 's'}, ${watchS}s  (not queued; at most 2 workers each)` : null
   const noFilesLine = noFiles.length > 0 ? `no files: ${noFiles.length}  (ran no test file; took no slot)` : null
+  const remoteLine = remote.length > 0 ? `remote:   ${remote.length} run${remote.length === 1 ? '' : 's'} on targets  (each took a slot on its target, none here)` : null
   if (rows.length === 0) {
     const unreadable = admitsUnreadable(dir)
     if (unreadable !== null) return `last 24h: the admission journal cannot be read (${unreadable}); this is NOT "no admissions"`
     if (all.length === 0) return 'last 24h: no admissions recorded yet'
-    return ['last 24h: no run took a slot of its own', ...(watchLine === null ? [] : [watchLine]), ...(noFilesLine === null ? [] : [noFilesLine]), ...(inheritedLine === null ? [] : [inheritedLine]), ...(refusedLine === null ? [] : [refusedLine]), bypassLine].join('\n')
+    return ['last 24h: no run took a slot of its own', ...(remoteLine === null ? [] : [remoteLine]), ...(watchLine === null ? [] : [watchLine]), ...(noFilesLine === null ? [] : [noFilesLine]), ...(inheritedLine === null ? [] : [inheritedLine]), ...(refusedLine === null ? [] : [refusedLine]), bypassLine].join('\n')
   }
   const waits = rows.map((r) => r.waitedS)
   const waited = rows.filter((r) => r.waitedS > 0).length
@@ -313,6 +338,7 @@ export function statsReport(dir: string, nowMs: number = Date.now()): string {
     `waited:   p50 ${pct(waits, 50)}s   p90 ${pct(waits, 90)}s   max ${Math.max(...waits)}s`,
     ...(kinds === '' ? [] : [`slots:    ${kinds}`]),
     ...(forced > 0 ? [`forced:   ${forced}  (waited past the bound and took the overflow slot: something held a slot too long)`] : []),
+    ...(remoteLine === null ? [] : [remoteLine]),
     ...(watchLine === null ? [] : [watchLine]),
     ...(noFilesLine === null ? [] : [noFilesLine]),
     ...(inheritedLine === null ? [] : [inheritedLine]),

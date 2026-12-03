@@ -38,8 +38,13 @@ jobs:
   # document: a reporter's onTestRunStart before globalSetup and the pool, configureVitest before
   # the reporters are built, a project's maxWorkers read at each run, close() ending the global
   # teardown and the workers before its onClose hooks run, and the API's overlapping run starts
-  # (overlap.test.ts). This leg runs those cells on the newest vitest 5; when it is green on a
-  # newer minor, widen the peer range.
+  # (overlap.test.ts). A remote run relies on vitest reading `config.mergeReports` after every
+  # configureVitest hook, and on the blob report's format (remote-plugin.test.ts); on vitest's
+  # SIGINT and SIGTERM handlers being plain process listeners, which the plugin sets aside while a
+  # run is away and puts back on every path (remote-signals.test.ts); and
+  # on `clearSpecificationsCache()` making vitest forget a spec list globbed in configureVitest, so
+  # a later plugin's include still applies (remote-send.test.ts). This leg runs those cells on the
+  # newest vitest 5; when it is green on a newer minor, widen the peer range.
   latest-vitest-5:
     name: cells on the latest vitest 5
     runs-on: ubuntu-latest
@@ -54,4 +59,49 @@ jobs:
       - run: npm i --no-save vitest@5
       - run: node -e "console.log('vitest', require('vitest/package.json').version)"
       - run: npm run build
-      - run: npx vitest run test/equal.test.ts test/cli.test.ts test/projects.test.ts test/plugin.test.ts test/fastlane.test.ts test/watch.test.ts test/release.test.ts test/overlap.test.ts
+      - run: npx vitest run test/equal.test.ts test/cli.test.ts test/projects.test.ts test/plugin.test.ts test/fastlane.test.ts test/watch.test.ts test/release.test.ts test/overlap.test.ts test/remote-plugin.test.ts test/remote-signals.test.ts test/remote-send.test.ts
+
+  # Remote runs on REAL targets (test/remote-e2e.test.ts): a container that runs rtest's own server
+  # scripts, reached with the rtest client and with the ssh transport. DVITEST_E2E names the kinds,
+  # so a kind here is never skipped. No secret is used: the keys are made per run.
+  remote-linux:
+    name: remote targets (ubuntu, rtest and ssh)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: the rtest client, pinned and checked
+        run: |
+          f=rtest_linux_amd64.tar.gz
+          curl -fsSLO "https://github.com/tomMoulard/rtest/releases/download/v0.1.1/$f"
+          echo "5d35accc20817feb581a70bac43c4c2a79449371a636de0e27753fbb9e5cd8f0  $f" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/rtest"
+          tar -xzf "$f" -C "$RUNNER_TEMP/rtest" rtest
+          echo "DVITEST_E2E_RTEST=$RUNNER_TEMP/rtest/rtest" >> "$GITHUB_ENV"
+      - run: npm run build
+      - run: npx vitest run test/remote-e2e.test.ts
+        env:
+          DVITEST_E2E: rtest,ssh-container
+
+  # The macOS trait: an sshd on this runner, as the runner's user, is the darwin target of the ssh
+  # transport.
+  remote-macos:
+    name: remote targets (macos, ssh)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx vitest run test/remote-e2e.test.ts
+        env:
+          DVITEST_E2E: ssh-local

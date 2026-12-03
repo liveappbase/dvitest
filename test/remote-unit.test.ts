@@ -1,0 +1,712 @@
+// Pins remote runs at function level, with fake transports that count their calls:
+// - cell 1, ROUTE: each local-only condition (watch, --ui, -u, coverage, --merge-reports, the target
+//   role, a nested run, no targets, DVITEST_LOCAL=1, route "local", a command that is not a run)
+//   keeps the run here; CONTROL: the same run with DVITEST_TARGET goes to that target.
+// - cell 13, TRAITS: a run that requires a trait goes only to a target that has it; with none, it
+//   is local. cell 12b, AUTO: `route: "auto"` sends a run away only when no local slot is free.
+// - cell 9, ENV: a credential-like name is refused at config load (the name is printed, never the
+//   value), also when listed and also in a target's fixed env; listed plain names travel, unlisted
+//   names do not.
+// - cells 7 and REV 2 P2-1, THE SEND CHECK: an untracked, not ignored file with a credential-like
+//   NAME, or whose CONTENT matches a secret pattern, is found (file and rule, never the value);
+//   CONTROL: the same file ignored, or without the token, is not.
+// - cell 5, MOVE ONLY BEFORE START: a target that does not answer, is not ready (125) or fails
+//   before `started` moves the run to the next target, then local, with one line why; CONTROL: a
+//   target that dies AFTER `started` is RED and no second target is called.
+// - cell 10, HEALTH: a target that does not answer in time is parked for parkMs and the next one
+//   used; while parked it gets no call; CONTROL: a healthy target is not parked.
+// - cell 4, EXIT RULES (the result half): a missing report, a garbled one, one from another vitest
+//   version, a missing exit code -> not usable, naming what is missing; CONTROL: an intact one is.
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it } from 'vitest'
+import { checkRemoteOptions, targetEnv } from '../src/remote/config.js'
+import { cacheDir, park, parkedUntil } from '../src/remote/health.js'
+import { readResult } from '../src/remote/result.js'
+import { chooseRoute, type RouteDeps, type RunShape } from '../src/remote/route.js'
+import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
+import { prepareSend } from '../src/remote/sendcheck.js'
+import type { RemoteOptions, Target, Transport, TransportRun } from '../src/remote/types.js'
+import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
+import { cleanupFixtures, tempDir } from './support/fixture.js'
+import { BLOB, NO_MODULES, RUN, tarOf } from './support/tar.js'
+
+afterAll(cleanupFixtures)
+
+const shape = (o: Partial<RunShape> = {}): RunShape => ({
+  watch: false,
+  ui: false,
+  update: false,
+  coverage: false,
+  mergeReports: false,
+  standalone: false,
+  browser: false,
+  blobReporter: false,
+  command: 'run',
+  ...o,
+})
+
+const A: Target = { name: 'a', transport: 'rtest', host: 'h-a', traits: ['linux'] }
+const B: Target = { name: 'b', transport: 'rtest', host: 'h-b', traits: ['darwin'] }
+
+const deps = (o: Partial<RouteDeps> = {}): RouteDeps => ({
+  env: { DVITEST_TARGET: 'a' },
+  localTraits: ['linux', 'x64'],
+  localSlotFree: async () => true,
+  isParked: () => false,
+  ...o,
+})
+
+describe('cell 1: the run stays local, no question asked', () => {
+  const opts: RemoteOptions = { targets: [A, B] }
+  const cases: [string, Partial<RunShape>, Record<string, string>, RemoteOptions?][] = [
+    ['watch mode', { watch: true }, {}],
+    ['--ui', { ui: true }, {}],
+    ['a snapshot update (-u)', { update: true }, {}],
+    ['coverage', { coverage: true }, {}],
+    ['--merge-reports already set', { mergeReports: true }, {}],
+    ['--standalone', { standalone: true }, {}],
+    ['browser mode', { browser: true }, {}],
+    ['a blob reporter given here', { blobReporter: true }, {}],
+    ['vitest list', { command: 'list' }, {}],
+    ['the target role (we ARE the remote run)', {}, { DVITEST_ROLE: 'target' }],
+    ['a nested run (DVITEST_CHILD)', {}, { DVITEST_CHILD: '1' }],
+    ['a nested run (DVITEST_QUEUE_HELD)', {}, { DVITEST_QUEUE_HELD: 'normal' }],
+    ['DVITEST_LOCAL=1', {}, { DVITEST_LOCAL: '1' }],
+    ['no target configured', {}, {}, { targets: [] }],
+    ['route "local"', {}, {}, { targets: [A, B], route: 'local' }],
+    ['manual route and no DVITEST_TARGET', {}, { DVITEST_TARGET: '' }],
+  ]
+  for (const [what, s, env, o] of cases) {
+    it(what, async () => {
+      const r = await chooseRoute(o ?? opts, shape(s), deps({ env: { DVITEST_TARGET: 'a', ...env } }))
+      expect(r.kind).toBe('local')
+    })
+  }
+
+  it('CONTROL: the same run with DVITEST_TARGET goes to that target', async () => {
+    const r = await chooseRoute(opts, shape(), deps())
+    expect(r).toMatchObject({ kind: 'remote', targets: [{ name: 'a' }] })
+  })
+
+  it('DVITEST_TARGET naming no configured target is an error that names the targets', async () => {
+    await expect(chooseRoute(opts, shape(), deps({ env: { DVITEST_TARGET: 'zz' } }))).rejects.toThrow(/zz.*a, b/)
+  })
+})
+
+describe('cell 13: traits', () => {
+  it('a run that requires darwin goes only to the darwin target', async () => {
+    const o: RemoteOptions = { targets: [A, B], route: 'auto', requires: { traits: ['darwin'] } }
+    const r = await chooseRoute(o, shape(), deps({ env: {}, localSlotFree: async () => false }))
+    expect(r).toMatchObject({ kind: 'remote', targets: [{ name: 'b' }] })
+  })
+
+  it('a trait the local machine lacks sends the run away even with a free local slot', async () => {
+    const o: RemoteOptions = { targets: [A, B], route: 'auto', requires: { traits: ['darwin'] } }
+    const r = await chooseRoute(o, shape(), deps({ env: {}, localSlotFree: async () => true }))
+    expect(r).toMatchObject({ kind: 'remote', targets: [{ name: 'b' }] })
+  })
+
+  it('with no target that has the trait, the run is local and says why', async () => {
+    const o: RemoteOptions = { targets: [A], route: 'auto', requires: { traits: ['darwin'] } }
+    const r = await chooseRoute(o, shape(), deps({ env: {}, localSlotFree: async () => false }))
+    expect(r).toMatchObject({ kind: 'local', quiet: false })
+    if (r.kind === 'local') expect(r.reason).toMatch(/darwin/)
+  })
+
+  it('manual: DVITEST_TARGET naming a target without the trait keeps the run local', async () => {
+    const o: RemoteOptions = { targets: [A, B], requires: { traits: ['darwin'] } }
+    const r = await chooseRoute(o, shape(), deps({ env: { DVITEST_TARGET: 'a' } }))
+    expect(r.kind).toBe('local')
+  })
+})
+
+describe('cell 12b: auto route', () => {
+  const o: RemoteOptions = { targets: [A, B], route: 'auto' }
+  it('every local slot held: the run goes to the first healthy target', async () => {
+    const r = await chooseRoute(o, shape(), deps({ env: {}, localSlotFree: async () => false }))
+    expect(r).toMatchObject({ kind: 'remote', targets: [{ name: 'a' }, { name: 'b' }] })
+  })
+  it('CONTROL: a local slot free: the run stays local', async () => {
+    const r = await chooseRoute(o, shape(), deps({ env: {}, localSlotFree: async () => true }))
+    expect(r.kind).toBe('local')
+  })
+  it('a parked target is skipped', async () => {
+    const r = await chooseRoute(o, shape(), deps({ env: {}, localSlotFree: async () => false, isParked: (n) => n === 'a' }))
+    expect(r).toMatchObject({ kind: 'remote', targets: [{ name: 'b' }] })
+  })
+})
+
+describe('cell 9: the env allowlist', () => {
+  it('a listed credential-like name is refused at config load, naming it and never its value', () => {
+    process.env.MY_TOKEN_FOR_CELL = 'value-that-must-not-print'
+    try {
+      expect(() => checkRemoteOptions({ targets: [A], env: ['PLAIN', 'MY_TOKEN_FOR_CELL'] })).toThrow(/MY_TOKEN_FOR_CELL/)
+      try {
+        checkRemoteOptions({ targets: [A], env: ['MY_TOKEN_FOR_CELL'] })
+      } catch (e) {
+        expect(String((e as Error).message)).not.toContain('value-that-must-not-print')
+      }
+    } finally {
+      delete process.env.MY_TOKEN_FOR_CELL
+    }
+  })
+
+  it('each credential-like spelling is refused', () => {
+    for (const n of ['GH_TOKEN', 'API_KEY', 'MY_SECRET', 'DB_PASSWORD', 'AWS_CREDENTIALS', 'AUTH_HEADER', 'SESSION_ID', 'COOKIE_JAR']) {
+      expect(() => checkRemoteOptions({ targets: [A], env: [n] }), n).toThrow(n)
+    }
+  })
+
+  it("a target's fixed env with a credential-like name is refused too", () => {
+    expect(() => checkRemoteOptions({ targets: [{ ...A, env: { NPM_TOKEN: 'x' } }] })).toThrow(/NPM_TOKEN/)
+  })
+
+  it('CONTROL: plain names pass', () => {
+    expect(() => checkRemoteOptions({ targets: [{ ...A, env: { PLAIN_TARGET: 'x' } }], env: ['PLAIN', 'LOG_LEVEL'] })).not.toThrow()
+  })
+
+  it('listed plain names and the base list travel, with their values; unlisted names do not', () => {
+    const env = { PLAIN: 'p', LOG_LEVEL: 'debug', TZ: 'UTC', UNLISTED: 'u', HOME: '/h' }
+    const got = Object.fromEntries(targetEnv({ env: ['PLAIN', 'LOG_LEVEL', 'NOT_SET'] }, { ...A, env: { FIXED: 'f' } }, env))
+    expect(got).toEqual({ TZ: 'UTC', PLAIN: 'p', LOG_LEVEL: 'debug', FIXED: 'f' })
+  })
+
+  it('targetEnv never passes a credential-like name, even if config checking was skipped', () => {
+    const got = targetEnv({ env: ['MY_TOKEN'] }, A, { MY_TOKEN: 'secret' })
+    expect(got).toEqual([])
+  })
+})
+
+/** The send check of a tree: the one list, staged into a fresh folder and scanned there. */
+const sendCheck = (dir: string) => prepareSend(dir, null, tempDir(), tempDir())
+
+function gitRepo(): string {
+  const dir = tempDir()
+  const git = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...a], { cwd: dir, stdio: 'ignore' })
+  git('init', '-q')
+  writeFileSync(join(dir, '.gitignore'), 'ignored/\n*.log\n')
+  writeFileSync(join(dir, 'tracked.txt'), 'tracked\n')
+  git('add', '.')
+  git('commit', '-q', '-m', 'init')
+  return dir
+}
+
+// shaped like a real token, made at run time so no token-shaped string is in this file
+const FAKE_TOKEN = ['gh', 'p_', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('')
+
+describe('cell 7 and P2-1: the send check', () => {
+  it('an untracked, not ignored .env is found by its name; the finding names the file and the rule', () => {
+    const dir = gitRepo()
+    mkdirSync(join(dir, 'sub'))
+    writeFileSync(join(dir, 'sub', '.env'), 'X=1\n')
+    const r = sendCheck(dir)
+    expect(r.findings).toEqual([{ file: 'sub/.env', rule: expect.stringMatching(/name/) }])
+  })
+
+  it('CONTROL: the same file ignored is not looked at', () => {
+    const dir = gitRepo()
+    mkdirSync(join(dir, 'ignored'))
+    writeFileSync(join(dir, 'ignored', '.env'), 'X=1\n')
+    expect(sendCheck(dir).findings).toEqual([])
+  })
+
+  it('each credential-like file name is found', () => {
+    const dir = gitRepo()
+    const names = ['.env.local', 'server.pem', 'tls.key', 'cert.p12', 'id_rsa', 'id_ed25519.pub', '.npmrc', '.netrc', 'credentials.json', 'my-secret.txt', 'token.txt']
+    for (const n of names) writeFileSync(join(dir, n), 'x\n')
+    expect(sendCheck(dir).findings.map((f) => f.file).sort()).toEqual([...names].sort())
+  })
+
+  it('an untracked notes.md holding a token-shaped string is found by its content, and the value is not in the finding', () => {
+    const dir = gitRepo()
+    writeFileSync(join(dir, 'notes.md'), `remember: ${FAKE_TOKEN}\n`)
+    const r = sendCheck(dir)
+    expect(r.findings).toEqual([{ file: 'notes.md', rule: expect.stringMatching(/content/) }])
+    expect(JSON.stringify(r)).not.toContain(FAKE_TOKEN)
+  })
+
+  it('a private key block is found by its content', () => {
+    const dir = gitRepo()
+    writeFileSync(join(dir, 'notes.md'), ['-----BEGIN', 'OPENSSH PRIVATE KEY-----', '\nabc\n'].join(' '))
+    expect(sendCheck(dir).findings).toHaveLength(1)
+  })
+
+  it('CONTROL: the same notes.md without the token is not found', () => {
+    const dir = gitRepo()
+    writeFileSync(join(dir, 'notes.md'), 'remember: buy milk\n')
+    expect(sendCheck(dir).findings).toEqual([])
+  })
+
+  it('a link is checked by its own text, never by what it points to', () => {
+    const dir = gitRepo()
+    const outside = tempDir()
+    writeFileSync(join(outside, 'far.txt'), `${FAKE_TOKEN}\n`)
+    symlinkSync(join(outside, 'far.txt'), join(dir, 'link.txt'))
+    expect(sendCheck(dir).findings).toEqual([])
+  })
+})
+
+describe('cell 10: the park file', () => {
+  it('a parked target stays parked until its time, then is free', () => {
+    const dir = tempDir()
+    expect(parkedUntil(dir, 'a', 1000)).toBeNull()
+    park(dir, 'a', 5000)
+    expect(parkedUntil(dir, 'a', 1000)).toBe(5000)
+    expect(parkedUntil(dir, 'b', 1000)).toBeNull()
+    expect(parkedUntil(dir, 'a', 5001)).toBeNull()
+  })
+  it('the cache dir: DVITEST_CACHE_DIR, else XDG_CACHE_HOME/dvitest, else ~/.cache/dvitest', () => {
+    expect(cacheDir({ DVITEST_CACHE_DIR: '/c' })).toBe('/c')
+    expect(cacheDir({ XDG_CACHE_HOME: '/x' })).toBe('/x/dvitest')
+    expect(cacheDir({ HOME: '/h' })).toBe('/h/.cache/dvitest')
+  })
+})
+
+// A fake transport: it counts its calls and plays a scripted part.
+type Part = 'ok' | 'no-answer' | 'refused' | 'not-ready' | 'fail-before-start' | 'die-after-start'
+function fake(parts: Record<string, Part>, log: string[], result: Buffer): Transport {
+  return {
+    name: 'fake',
+    async probe(t, o) {
+      log.push(`probe ${t.name}`)
+      if (parts[t.name] === 'no-answer') {
+        await new Promise<void>((resolve) => setTimeout(resolve, o.answerMs * 4))
+        return
+      }
+      if (parts[t.name] === 'refused') throw new Error('connection refused')
+    },
+    async run(r: TransportRun) {
+      log.push(`run ${r.target.name}`)
+      const p = parts[r.target.name]
+      if (p === 'not-ready') {
+        r.onStderr(Buffer.from('dvitest: target not ready: no gh on PATH\n'))
+        return { code: 125, stdout: Buffer.alloc(0) }
+      }
+      if (p === 'fail-before-start') return { code: 1, stdout: Buffer.alloc(0) }
+      r.onStderr(Buffer.from(`dvitest: started ${r.run}\n`))
+      if (p === 'die-after-start') return { code: 255, stdout: Buffer.alloc(0) }
+      return { code: 0, stdout: result }
+    },
+  }
+}
+
+const VERSION = '5.1.2'
+const goodBlob = (version = VERSION) => JSON.stringify([['1', '2', '3', null, 1, '4'], version, [], [], {}])
+
+function input(targets: Target[], into: string): RemoteInput {
+  return {
+    opts: { targets, health: { answerMs: 100, parkMs: 60_000 } },
+    targets,
+    top: '/local/top',
+    cwd: '/local/top',
+    run: 'r1',
+    script: () => 'true',
+    // the fake reports list no test file, and neither does this
+    expected: [],
+    history: null,
+    gitDir: () => '/g',
+    localVersion: VERSION,
+    into,
+    send: { dir: '/local/stage', files: [] },
+  }
+}
+
+function rdeps(t: Transport, o: { parked?: Set<string>; parkLog?: [string, number][]; lines?: string[] } = {}): RemoteDeps {
+  return {
+    out: (l) => o.lines?.push(l),
+    stderr: () => {},
+    transportFor: () => t,
+    isParked: (n) => o.parked?.has(n) ?? false,
+    park: (n, until) => o.parkLog?.push([n, until]),
+    now: () => 1000,
+    signal: new AbortController().signal,
+    ask: async () => ({ fields: {} }),
+  }
+}
+
+const intact = () => tarOf({ [BLOB]: goodBlob(), rc: '0\n', top: '/target/top', modules: NO_MODULES })
+
+describe('cell 5: a run moves only before it started', () => {
+  for (const part of ['refused', 'not-ready', 'fail-before-start'] as const) {
+    it(`target a ${part}: the run goes to b, with one line why`, async () => {
+      const log: string[] = []
+      const lines: string[] = []
+      const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: part, b: 'ok' }, log, intact()), { lines }))
+      expect(r).toMatchObject({ kind: 'merged', target: 'b' })
+      expect(log).toContain('run b')
+      expect(lines.filter((l) => l.includes('"a"'))).toHaveLength(1)
+    })
+  }
+
+  it('every target fails before it started: the run is local, and says why', async () => {
+    const log: string[] = []
+    const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: 'not-ready', b: 'refused' }, log, intact())))
+    expect(r.kind).toBe('local')
+  })
+
+  it('CONTROL: a target that dies AFTER it started is RED, names it, and no second target is called', async () => {
+    const log: string[] = []
+    const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: 'die-after-start', b: 'ok' }, log, intact())))
+    expect(r).toMatchObject({ kind: 'red', target: 'a' })
+    expect(log).not.toContain('probe b')
+    expect(log).not.toContain('run b')
+  })
+})
+
+describe('cell 10: health', () => {
+  it('a target that does not answer in time is parked for parkMs and the next one is used', async () => {
+    const log: string[] = []
+    const parkLog: [string, number][] = []
+    const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: 'no-answer', b: 'ok' }, log, intact()), { parkLog }))
+    expect(r).toMatchObject({ kind: 'merged', target: 'b' })
+    expect(parkLog).toEqual([['a', 1000 + 60_000]])
+    expect(log).not.toContain('run a')
+  })
+
+  it('a parked target gets no call at all', async () => {
+    const log: string[] = []
+    const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: 'ok', b: 'ok' }, log, intact()), { parked: new Set(['a']) }))
+    expect(r).toMatchObject({ kind: 'merged', target: 'b' })
+    expect(log.filter((l) => l.endsWith(' a'))).toEqual([])
+  })
+
+  it('CONTROL: a healthy target is not parked', async () => {
+    const parkLog: [string, number][] = []
+    const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: 'ok' }, [], intact()), { parkLog }))
+    expect(r).toMatchObject({ kind: 'merged', target: 'a' })
+    expect(parkLog).toEqual([])
+  })
+})
+
+describe('cell 4: the result rules', () => {
+  const read = (files: Record<string, string>) => readResult(tarOf(files), tempDir(), VERSION, '/local/top', RUN)
+
+  it('CONTROL: an intact result is used, with its exit code', () => {
+    const r = read({ [BLOB]: goodBlob(), rc: '1\n', top: '/target/top', modules: NO_MODULES })
+    expect(r).toMatchObject({ ok: true, rc: 1 })
+  })
+  it('no module list, or one that does not parse (round 10: the module net)', () => {
+    expect(read({ [BLOB]: goodBlob(), rc: '0\n', top: '/target/top' })).toMatchObject({ ok: false, why: expect.stringMatching(/did not list the modules/) })
+    expect(read({ [BLOB]: goodBlob(), rc: '0\n', top: '/target/top', modules: '{"modules":' })).toMatchObject({ ok: false, why: expect.stringMatching(/did not list the modules/) })
+  })
+  it('no report', () => {
+    expect(read({ rc: '0\n', top: '/t' })).toMatchObject({ ok: false, why: expect.stringMatching(/report/) })
+  })
+  it('nothing at all came back', () => {
+    expect(readResult(Buffer.alloc(0), tempDir(), VERSION, '/l', RUN)).toMatchObject({ ok: false })
+  })
+  it('a garbled report', () => {
+    expect(read({ [BLOB]: '{"not a blob', rc: '0\n', top: '/t' })).toMatchObject({ ok: false, why: expect.stringMatching(/report/) })
+  })
+  it('a report from another vitest version', () => {
+    expect(read({ [BLOB]: goodBlob('4.0.0'), rc: '0\n', top: '/t' })).toMatchObject({ ok: false, why: expect.stringMatching(/4\.0\.0/) })
+  })
+  it('no exit code', () => {
+    expect(read({ [BLOB]: goodBlob(), top: '/t' })).toMatchObject({ ok: false, why: expect.stringMatching(/exit code/) })
+  })
+  it("the target's root is rewritten to the local root in the report", () => {
+    const r = read({ [BLOB]: JSON.stringify([['1', '3'], VERSION, '/target/top/tests/a.test.mjs', ['4'], { filepath: '2', projectName: '5' }, '']), rc: '0\n', top: '/target/top', modules: NO_MODULES })
+    if (!r.ok) throw new Error(r.why)
+    expect(readFileSync(join(r.blobDir, `${RUN}.json`), 'utf8')).toContain('/local/top/tests/a.test.mjs')
+    expect(readFileSync(join(r.blobDir, `${RUN}.json`), 'utf8')).not.toContain('/target/top')
+    // round 7: the files it lists, rewritten too
+    expect(r.files).toEqual([{ project: '', file: '/local/top/tests/a.test.mjs' }])
+  })
+
+  it('round 7: a report that does not list its files the way vitest 5 writes them is not whole', () => {
+    expect(read({ [BLOB]: JSON.stringify([['1', '2'], VERSION, '/target/top/tests/a.test.mjs']), rc: '0\n', top: '/target/top', modules: NO_MODULES })).toEqual({ ok: false, why: `the test report ${RUN}.json does not list its test files` })
+  })
+})
+
+describe('the forwarded command line', () => {
+  it("the target runs the same entry and arguments, without this side's reporters and output files", async () => {
+    const { targetCommand } = await import('../src/remote/script.js')
+    const argv = ['/n/node', '/p/node_modules/vitest/vitest.mjs', 'run', '--root', '/p', '--reporter=json', '--reporter', 'verbose', '--outputFile.json=/p/r.json', '--outputFile', '/p/x', '-t', 'name', 'tests/a']
+    expect(targetCommand(argv)).toEqual(['/p/node_modules/vitest/vitest.mjs', 'run', '--root', '/p', '-t', 'name', 'tests/a'])
+  })
+  it('a bare vitest (no TTY: run mode) gets `run` there', async () => {
+    const { targetCommand } = await import('../src/remote/script.js')
+    expect(targetCommand(['/n/node', '/p/vitest.mjs', 'tests/a'])).toEqual(['/p/vitest.mjs', 'run', 'tests/a'])
+  })
+  it("a word naming a path in the tree names the target's copy, and every word is quoted", async () => {
+    const { mapWord, shellQuote } = await import('../src/remote/script.js')
+    expect(mapWord('/top/x y/a.test.ts', '/top')).toBe(`"$T"'/x y/a.test.ts'`)
+    expect(mapWord('--root=/top', '/top')).toBe(`--root="$T"`)
+    expect(mapWord("it's", '/top')).toBe(`'it'\\''s'`)
+    expect(shellQuote('$(rm -rf x)')).toBe(`'$(rm -rf x)'`)
+  })
+  it('the filters come from the command line; a line that cannot be read gives null', async () => {
+    const { cliFilters, commandOf } = await import('../src/remote/start.js')
+    expect(cliFilters(['/n/node', '/p/vitest.mjs', 'run', '--root', '/p', 'tests/a', 'tests/b'])).toEqual(['tests/a', 'tests/b'])
+    expect(commandOf(['/n/node', '/p/vitest.mjs', 'list'], false)).toBe('list')
+    expect(commandOf(['/n/node', '/p/vitest.mjs', 'tests/a'], false)).toBe('run')
+    expect(commandOf(['/n/node', '/p/my-script.mjs'], false)).toBeNull()
+  })
+})
+
+describe('the target script', () => {
+  it('a sha that cannot be passed on is refused; a branch name is quoted, whatever it holds', async () => {
+    const { targetScript } = await import('../src/remote/script.js')
+    const parts = { run: 'r', up: '.', requires: {}, install: undefined, env: [] as [string, string][], localTop: '/t', command: ['node', 'v'] }
+    const sha = 'a'.repeat(40)
+    expect(() => targetScript({ ...parts, history: { gitDir: '/g', branch: 'main', head: 'HEAD; true', base: null } })).toThrow(/sha/)
+    expect(targetScript({ ...parts, history: { gitDir: '/g', branch: 'x;rm -rf /', head: sha, base: null } })).toContain(`'refs/heads/x;rm -rf /'`)
+    // CONTROL
+    expect(targetScript({ ...parts, history: { gitDir: '/g', branch: 'feat/x', head: sha, base: { name: 'main', sha } } })).toContain('refs/heads/feat/x')
+  })
+  it('the env values are quoted: a value cannot run a command', async () => {
+    const { targetScript } = await import('../src/remote/script.js')
+    const s = targetScript({ run: 'r', up: '.', history: null, requires: {}, install: undefined, env: [['TZ', '$(touch /tmp/pwned)']], localTop: '/t', command: ['node', 'v'] })
+    expect(s).toContain(`export TZ='$(touch /tmp/pwned)'`)
+  })
+})
+
+// REVIEW ROUND 1 (function level, with a fake ssh that runs the command here: test/support/fake-ssh.sh)
+const FAKE_SSH = fakeSsh()
+
+/** Run `fn` with these variables set in this process (the transports pass process.env on). */
+async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+  return withFakeEnv(vars, fn)
+}
+
+/** A run request for the real ssh/rtest transports: a tree of one file, staged as sent. */
+function sshRequest(o: { run: string; script?: string; answerMs?: number; transport?: 'ssh' | 'rtest'; rtest?: string; history?: boolean }): TransportRun {
+  const top = tempDir()
+  execFileSync('git', ['init', '-q'], { cwd: top })
+  writeFileSync(join(top, 'notes.txt'), 'work in progress\n')
+  let history: TransportRun['history'] = null
+  if (o.history === true) {
+    execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'h'], { cwd: top })
+    history = { head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: top, encoding: 'utf8' }).trim(), base: null, repo: join(top, '.git') }
+  }
+  return {
+    target: { name: 'box', transport: o.transport ?? 'ssh', host: 'h', ssh: [FAKE_SSH], rtest: o.rtest },
+    run: o.run,
+    top,
+    cwd: top,
+    script: o.script ?? 'true',
+    history,
+    gitDir: '.dvitest/git/k.git',
+    signal: new AbortController().signal,
+    onStderr: () => {},
+    answerMs: o.answerMs ?? 30_000,
+    send: { dir: top, files: ['notes.txt'] },
+  } as TransportRun
+}
+
+describe('round 1, P1-3: every ssh call carries a keepalive bound by answerMs', () => {
+  it('the ssh transport: the probe, the history, the tree and the run', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const log = join(home, 'ssh.log')
+    await withEnv({ FAKE_HOME: home, FAKE_SSH_LOG: log }, async () => {
+      const r = sshRequest({ run: `${Date.now()}-1-ka`, answerMs: 6_000, history: true })
+      await sshTransport().probe(r.target, { answerMs: 6_000, signal: new AbortController().signal })
+      const res = await sshTransport().run(r)
+      expect(res.code).toBe(0)
+    })
+    const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean)
+    expect(calls.length).toBeGreaterThanOrEqual(5)
+    // the history push went through it too
+    expect(calls.some((c) => c.includes('git-receive-pack'))).toBe(true)
+    for (const c of calls) {
+      expect(c).toContain('ServerAliveInterval=2')
+      expect(c).toContain('ServerAliveCountMax=3')
+      // round 2, P1-C: never a connection shared by the user's config, and a bounded connect
+      expect(c).toContain('ControlMaster=no')
+      expect(c).toContain('ControlPath=none')
+      expect(c).toContain('ConnectTimeout=6')
+    }
+  })
+
+  it('the rtest transport hands the same options to rtest (RTEST_SSH), with its connection sharing off', async () => {
+    const { rtestTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const log = join(home, 'rtest.log')
+    await withEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: log }, async () => {
+      await rtestTransport().run(sshRequest({ run: `${Date.now()}-1-kr`, answerMs: 30_000, transport: 'rtest', rtest: fakeRtest() }))
+    })
+    const text = readFileSync(log, 'utf8')
+    expect(text).toMatch(/RTEST_SSH=.*ServerAliveInterval=10/)
+    expect(text).toMatch(/RTEST_SSH=.*ServerAliveCountMax=3/)
+    expect(text).toContain('RTEST_NO_MUX=1')
+    expect(text).toMatch(/RTEST_SSH=.*ControlMaster=no/)
+    expect(text).toMatch(/RTEST_SSH=.*ControlPath=none/)
+    expect(text).toMatch(/RTEST_SSH=.*ConnectTimeout=30/)
+  })
+})
+
+describe('round 1, P2-2: the ssh transport leaves no tree behind', () => {
+  it('a run folder left by a connection lost after the sync is gone after the next start; CONTROL: a live run and a young one are kept', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const runs = join(home, '.dvitest', 'runs')
+    // a live run (its pid file names this process) and a young one (still syncing) of other starts
+    mkdirSync(join(runs, '1500-9-live'), { recursive: true })
+    writeFileSync(join(runs, '1500-9-live.pid'), `${process.pid}\n`)
+    const young = `${Date.now()}-9-young`
+    mkdirSync(join(runs, young))
+    await withEnv({ FAKE_HOME: home }, async () => {
+      // the connection is lost on the run's own call, after the tree arrived
+      const lost = await withEnv({ FAKE_SSH_DROP: '"$D.pid"' }, () => sshTransport().run(sshRequest({ run: '1000-1-aaa' })))
+      expect(lost.code).toBe(255)
+      expect(readdirSync(runs)).toContain('1000-1-aaa')
+      const next = await sshTransport().run(sshRequest({ run: `${Date.now()}-2-bbb` }))
+      expect(next.code).toBe(0)
+    })
+    const left = readdirSync(runs).sort()
+    expect(left).not.toContain('1000-1-aaa')
+    expect(left).toEqual(['1500-9-live', '1500-9-live.pid', young].sort())
+  })
+})
+
+describe('round 1, P3-a: a target script killed by SIGKILL prints no value', () => {
+  it('the ssh transport: no variable value on stderr', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const { targetScript } = await import('../src/remote/script.js')
+    const home = tempDir()
+    const top = tempDir()
+    const script = targetScript({
+      run: '1-2-a',
+      up: '.',
+      history: null,
+      requires: {},
+      install: undefined,
+      env: [['C4_PLAIN', 'CANARY-plain-123']],
+      localTop: top,
+      command: ['bash', '-c', 'kill -KILL $PPID; sleep 1'],
+    })
+    let err = ''
+    await withEnv({ FAKE_HOME: home }, async () => {
+      const r = sshRequest({ run: '1-2-a', script })
+      await sshTransport().run({ ...r, onStderr: (b) => (err += b.toString()) })
+    })
+    expect(err).not.toContain('CANARY-plain-123')
+  })
+})
+
+describe('round 1, P2-4: the result tar never writes outside its folder', () => {
+  /** A ustar header (and body) of one entry. */
+  function entry(name: string, body: string, type: string, link = ''): Buffer {
+    const h = Buffer.alloc(512)
+    h.write(name, 0, 100, 'utf8')
+    h.write('0000644\0', 100)
+    h.write('0000000\0', 108)
+    h.write('0000000\0', 116)
+    h.write(`${Buffer.byteLength(body).toString(8).padStart(11, '0')}\0`, 124)
+    h.write('00000000000\0', 136)
+    h.write('        ', 148)
+    h.write(type, 156)
+    h.write(link, 157, 100, 'utf8')
+    h.write('ustar\0', 257)
+    h.write('00', 263)
+    let sum = 0
+    for (const b of h) sum += b
+    h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148)
+    const pad = Buffer.alloc(Math.ceil(Buffer.byteLength(body) / 512) * 512)
+    pad.write(body)
+    return Buffer.concat([h, pad])
+  }
+  // the link and the hard link carry THIS RUN's report name, after the real report: only the type
+  // filter of the untar keeps them from replacing it (as an empty report, which does not parse)
+  it('`blob/../../escape.json` (a valid report), and a link and a hard link named as this run’s report write nothing outside and replace nothing; CONTROL: this run’s report is written', () => {
+    const parent = tempDir()
+    const into = join(parent, 'into')
+    mkdirSync(into)
+    const tar = Buffer.concat([
+      entry('blob/../../escape.json', goodBlob(), '0'),
+      entry(BLOB, goodBlob(), '0'),
+      entry(BLOB, '', '2', join(parent, 'linked.json')),
+      entry(BLOB, '', '1', '../../hard.json'),
+      entry('rc', '0\n', '0'),
+      entry('top', '/target/top\n', '0'),
+      entry('modules', NO_MODULES, '0'),
+      Buffer.alloc(1024),
+    ])
+    const r = readResult(tar, into, VERSION, '/local/top', RUN)
+    expect(r).toMatchObject({ ok: true })
+    expect(readdirSync(parent).sort()).toEqual(['into'])
+    expect(readdirSync(join(into, 'blob'))).toEqual([`${RUN}.json`])
+    expect(readFileSync(join(into, 'blob', `${RUN}.json`), 'utf8')).toBe(goodBlob())
+  })
+  it('a run id that is not a plain name (`../../esc`): its report is not read, and nothing is written outside', () => {
+    const parent = tempDir()
+    const into = join(parent, 'into')
+    mkdirSync(into)
+    const tar = Buffer.concat([entry('blob/../../esc.json', goodBlob(), '0'), entry('rc', '0\n', '0'), entry('top', '/target/top\n', '0'), entry('modules', NO_MODULES.replace(RUN, '../../esc'), '0'), Buffer.alloc(1024)])
+    expect(readResult(tar, into, VERSION, '/local/top', '../../esc')).toMatchObject({ ok: false, why: 'no test report came back' })
+    expect(readdirSync(parent).sort()).toEqual(['into'])
+  })
+})
+
+describe('round 1, P2-3: a branch name is quoted, never run', () => {
+  it('executing the script built for branch `x;touch CANARY` creates no CANARY', async () => {
+    const { targetScript } = await import('../src/remote/script.js')
+    const work = tempDir()
+    const g = join(work, 'g.git')
+    execFileSync('git', ['init', '-q', '--bare', g])
+    const tree = join(work, 'tree')
+    mkdirSync(tree)
+    const sha = 'a'.repeat(40)
+    let script = ''
+    try {
+      script = targetScript({ run: 'r', up: '.', requires: {}, install: undefined, env: [], localTop: '/t', command: ['true'], history: { gitDir: g, branch: 'x;touch CANARY', head: sha, base: null } })
+    } catch {
+      script = ''
+    }
+    if (script !== '') {
+      try {
+        execFileSync('bash', ['-c', script], { cwd: tree, stdio: 'ignore' })
+      } catch {
+        /* the history cannot be set up: not ready */
+      }
+    }
+    expect(readdirSync(tree).filter((f) => f.includes('CANARY'))).toEqual([])
+    expect(readdirSync(work).filter((f) => f.includes('CANARY'))).toEqual([])
+  })
+})
+
+describe('round 1: the target is asked, and parked, by the run loop', () => {
+  it('P2-1: each target is asked before any call to it; a refused one is skipped; CONTROL: an admitted first target is the only one asked', async () => {
+    const log: string[] = []
+    const asked: string[] = []
+    const ask = (refuse: string[]) => async (t: Target) => {
+      asked.push(t.name)
+      log.push(`ask ${t.name}`)
+      return refuse.includes(t.name) ? { fields: {}, refuse: `no run goes to ${t.name}` } : { fields: {} }
+    }
+    const r = await remoteRun(input([A, B], tempDir()), { ...rdeps(fake({ a: 'ok', b: 'ok' }, log, intact())), ask: ask(['a']) } as RemoteDeps)
+    expect(r).toMatchObject({ kind: 'merged', target: 'b' })
+    expect(log).toEqual(['ask a', 'ask b', 'probe b', 'run b'])
+    const all: string[] = []
+    const refused = await remoteRun(input([A, B], tempDir()), { ...rdeps(fake({ a: 'ok', b: 'ok' }, all, intact())), ask: async () => ({ fields: {}, refuse: 'no' }) } as RemoteDeps)
+    expect(refused).toMatchObject({ kind: 'refused' })
+    expect(all).toEqual([])
+    asked.length = 0
+    const ok = await remoteRun(input([A, B], tempDir()), { ...rdeps(fake({ a: 'ok', b: 'ok' }, [], intact())), ask: ask([]) } as RemoteDeps)
+    expect(ok).toMatchObject({ kind: 'merged', target: 'a' })
+    expect(asked).toEqual(['a'])
+  })
+
+  it('P1-3: a connection lost after the start is RED and parks the target; CONTROL: a whole result parks nothing', async () => {
+    const parkLog: [string, number][] = []
+    const r = await remoteRun(input([A, B], tempDir()), rdeps(fake({ a: 'die-after-start' }, [], intact()), { parkLog }))
+    expect(r).toMatchObject({ kind: 'red', target: 'a' })
+    expect(parkLog).toEqual([['a', 1000 + 60_000]])
+    const none: [string, number][] = []
+    await remoteRun(input([A], tempDir()), rdeps(fake({ a: 'ok' }, [], intact()), { parkLog: none }))
+    expect(none).toEqual([])
+  })
+})
+
+describe('round 1, A-1: variable values go through the content scan', () => {
+  it('a value shaped like a credential is found, naming the variable and the rule, never the value; CONTROL: a plain one is not', async () => {
+    const { scanValues } = await import('../src/remote/sendcheck.js')
+    const found = scanValues([['C4_URL', 'postgres://app:c4-secret-pw@db/x'], ['C4_PLAIN', 'plain']])
+    expect(found).toEqual([{ name: 'C4_URL', rule: 'content: credential in a URL' }])
+    expect(JSON.stringify(found)).not.toContain('c4-secret-pw')
+    expect(scanValues([['C4_PLAIN', 'plain'], ['TZ', 'UTC']])).toEqual([])
+  })
+})

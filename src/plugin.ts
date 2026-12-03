@@ -65,12 +65,24 @@
 //
 // A RUN OF NO TEST FILE (`--changed` with nothing changed, `related` with nothing related) runs
 // nothing: it takes no slot and waits for none. It is journaled (`unqueued: true`, `specs: 0`).
+//
+// A REMOTE RUN (remote/start.ts): when a run goes to a target, configureVitest asks the policy (with
+// the target in its context) before anything is sent, and on a result points vitest at it as a
+// merge. This start then takes NO slot here (the target's own queue admitted the run there), and
+// writes ONE row, `remote: <target>`, when the merge ends; the merge end also checks that vitest
+// did merge (no globalSetup ran, no worker started), and says so when it did not. In the target
+// role (DVITEST_ROLE=target), the run prints `dvitest: started <run>` once it is admitted: the
+// sending side moves a run to another target only before that line.
 import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
 import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
-import { recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields } from './queue/record.js'
+import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields } from './queue/record.js'
+import { checkRemoteOptions } from './remote/config.js'
+import { writeModules } from './remote/modules.js'
+import { routeStart } from './remote/start.js'
+import type { RemoteOptions } from './remote/types.js'
 
 /** A run of at most this many test files is SMALL: it may take the fast lane. */
 export const SMALL_MAX = 10
@@ -95,6 +107,12 @@ export interface SeamContext {
    * nested run in, so a parent's test that starts vitest does not fail.
    */
   inherited: boolean
+  /**
+   * The target the run would go to, when it would leave this machine (remote runs). The policy is
+   * asked BEFORE anything is sent, so a refusal keeps the run from leaving: a refused run does not
+   * run at all.
+   */
+  target?: string
 }
 
 /**
@@ -125,7 +143,7 @@ export interface QueueSeam {
  */
 export const SEAM_MS = 5000
 
-export interface QueuePluginOptions extends QueueSeam {
+export interface QueuePluginOptions extends QueueSeam, RemoteOptions {
   queue?: QueueOptions
 }
 
@@ -249,6 +267,18 @@ interface WatchRun {
   fields: Fields
 }
 
+/** A run that went to a target, as this start merges it. */
+export interface RemoteMark {
+  target: string
+  /** From the route decision to the result here. */
+  resultMs: number
+  /** The exit code of vitest on the target. */
+  rc: number
+  fields: Fields
+  cfg: QueueConfig | null
+  written: boolean
+}
+
 const WATCH_LINE = `dvitest: watch mode is not queued — each run gets at most ${FAST_WORKERS} workers`
 
 /** The admission of one START of a vitest instance: its runs, and its watch runs. */
@@ -272,6 +302,11 @@ export class QueueRun {
   /** Watch runs that started and have not ended, in order (vitest runs them one after another). */
   private watchRuns: WatchRun[] = []
   private lastWatchEnd = 0
+  /** This start's run went to a target (remote.ts): it takes no slot here, and the merge of its
+   *  result is not admitted. Its ONE journal row is written when the merge ends. */
+  private remote: RemoteMark | null = null
+  /** Why this start's run stays here although it was to go to a target (the send check). */
+  private stayedHere: string | null = null
 
   constructor(
     private readonly host: RunHost,
@@ -300,6 +335,9 @@ export class QueueRun {
 
   async onTestRunStart(specs: readonly TestSpecification[]): Promise<void> {
     if (this.closed) return
+    // A REMOTE RUN: this start only merges the target's result. No slot, no policy: the policy was
+    // asked before the run left, and the slot was taken in the target's queue.
+    if (this.remote !== null) return
     if (this.host.config.watch === true) return this.watchRun(specs)
     const files = specs.length
     // the marker is a parent's, unless THIS QueueRun is in the queue (it set the marker for its
@@ -310,6 +348,7 @@ export class QueueRun {
     const inherited = held.inherited && !this.queued
     const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, inherited }
     const fields = await this.annotated(specs, ctx)
+    if (this.stayedHere !== null) fields.stayedHere = this.stayedHere
     // THE POLICY RUNS FIRST: before the queue's settings (which can throw), the queue folder, the
     // queue module and the nested-run check, so no setting gets a run past a refusal
     await this.decide(specs, ctx, fields)
@@ -357,6 +396,59 @@ export class QueueRun {
     }
   }
 
+  /**
+   * A run that would go to `target`: annotate and the policy, with the target in the context, before
+   * anything is sent to it. Returns the row's fields, and the refusal when the policy refuses (the
+   * caller skips that target; `refuseRemote` when every target was refused).
+   */
+  async askForRemote(specs: readonly TestSpecification[], target: string): Promise<{ fields: Fields; refuse?: string }> {
+    const files = specs.length
+    const ctx: SeamContext = { files, small: files >= 1 && files <= SMALL_MAX, inherited: false, target }
+    const fields = await this.annotated(specs, ctx)
+    const refuse = await this.judge(specs, ctx, fields)
+    return refuse === null ? { fields } : { fields, refuse }
+  }
+
+  /** Every target the run could go to was refused: the run is refused, journaled ONCE, and thrown. */
+  refuseRemote(message: string, fields: Fields): never {
+    this.journalRefusal(message, fields, false)
+    throw new Refusal(message)
+  }
+
+  /** The run stays here because of what it would have sent: its row says why (names and rules,
+   *  never a value). */
+  keepHere(why: string): void {
+    this.stayedHere = why
+  }
+
+  /** The run went to a target, and this start merges its result. */
+  markRemote(m: Omit<RemoteMark, 'written'>): void {
+    this.remote = { ...m, written: false }
+  }
+
+  /**
+   * The end of a remote run's merge. THE REDIRECT IS CHECKED: in a merge no globalSetup runs and no
+   * worker starts; if either happened, vitest ran the run here (it ignored the redirect), and the
+   * row and one line say so. A target that exited non-zero with a report that has no failure is RED.
+   */
+  private finishRemote(reason?: string): void {
+    const m = this.remote
+    if (m === null || m.written) return
+    m.written = true
+    const redirectFailed = this.deps.globalSetupRan() || this.deps.tracker.started > this.startedBase
+    if (redirectFailed) {
+      this.deps.out(
+        `dvitest: the remote result was not used — vitest ran this run here as well (no slot was taken here). The result above is this machine's. Please report it with your vitest version.`,
+      )
+    } else if (m.rc !== 0 && reason === 'passed') {
+      process.exitCode = 1
+      this.deps.out(`dvitest: target "${m.target}" exited with code ${m.rc}, but its report has no failure — the run is RED`)
+    }
+    if (m.cfg?.enabled === true) {
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, remote: { target: m.target, resultMs: m.resultMs, redirectFailed }, fields: m.fields })
+    }
+  }
+
   /** A watch run: capped, unqueued, journaled at its end, and never asked to the policy. */
   private async watchRun(specs: readonly TestSpecification[]): Promise<void> {
     // THE CAP ALWAYS APPLIES TO A WATCH RUN, before anything below can return
@@ -394,9 +486,10 @@ export class QueueRun {
   /** Ask the policy (bounded). A refusal is journaled (ONE row, whenever the queue's settings can
    *  be read and its folder is usable) and thrown; anything else, a throw or no answer too, admits
    *  the run. */
-  private async decide(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
+  /** THE ONE POLICY CALL: bounded; an error is named in the row. Returns the refusal, or null. */
+  private async judge(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<string | null> {
     const { policy } = this.opts
-    if (policy === undefined) return
+    if (policy === undefined) return null
     let d: Decision | undefined
     try {
       d = await bounded(() => policy(specs, ctx), this.deps.seamMs)
@@ -404,18 +497,26 @@ export class QueueRun {
       fields.policyError = errorKind(e)
       if (e instanceof SeamTimeout) this.deps.out(`dvitest: the queue policy did not answer in ${this.deps.seamMs} ms — the run is admitted`)
     }
-    if (d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string') {
-      // journaled whenever the settings can be read and the folder is usable: with no settings
-      // there is no folder to write the row to, and the refusal still stands
-      let cfg: QueueConfig | null = null
-      try {
-        cfg = queueConfig(this.opts.queue ?? {}, process.env)
-      } catch {
-        cfg = null
-      }
-      if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', d.refuse, fields, ctx.inherited)
-      throw new Refusal(d.refuse)
+    return d !== undefined && d !== null && typeof d === 'object' && typeof d.refuse === 'string' ? d.refuse : null
+  }
+
+  /** A refusal's ONE row, whenever the settings can be read and the folder is usable: with no
+   *  settings there is no folder to write the row to, and the refusal still stands. */
+  private journalRefusal(message: string, fields: Fields, inherited: boolean): void {
+    let cfg: QueueConfig | null = null
+    try {
+      cfg = queueConfig(this.opts.queue ?? {}, process.env)
+    } catch {
+      cfg = null
     }
+    if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', message, fields, inherited)
+  }
+
+  private async decide(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
+    const refuse = await this.judge(specs, ctx, fields)
+    if (refuse === null) return
+    this.journalRefusal(refuse, fields, ctx.inherited)
+    throw new Refusal(refuse)
   }
 
   /** A watch run goes on unqueued; its row is written at its end, with how long it ran. */
@@ -531,7 +632,8 @@ export class QueueRun {
     this.capped.clear()
   }
 
-  async onTestRunEnd(): Promise<void> {
+  async onTestRunEnd(reason?: string): Promise<void> {
+    if (this.remote !== null) return this.finishRemote(reason)
     // run mode: nothing here; the slot goes back at close, after the teardown and the workers
     const r = this.watchRuns.shift()
     if (r === undefined) return
@@ -544,6 +646,8 @@ export class QueueRun {
 
   /** The end of this start: the wait in flight is aborted, and the slot given back. */
   close(): void {
+    // a merge that never reached its end (it threw) still writes its row
+    this.finishRemote()
     this.closed = true
     this.pending?.ctl.abort()
     this.release()
@@ -572,6 +676,16 @@ interface Hooked {
   run: QueueRun
 }
 
+const STARTED = Symbol.for('dvitest.startedSaid')
+
+/** In the target role, say once that the run started (after its admission). */
+function sayStarted(): void {
+  const g = globalThis as unknown as Globals
+  if (process.env.DVITEST_ROLE !== 'target' || !process.env.DVITEST_RUN || g[STARTED] === true) return
+  g[STARTED] = true
+  process.stderr.write(`dvitest: started ${process.env.DVITEST_RUN}\n`)
+}
+
 /**
  * The queue as a vite plugin. `configureVitest` runs once per project, so the queue is added once
  * per START of a vitest instance: the first dvitest plugin to see it wins.
@@ -583,27 +697,99 @@ interface Hooked {
  * and a new reporter. The onClose and exit hooks are registered once per instance and close the
  * CURRENT run; closing a run twice is harmless.
  */
-export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; configureVitest: (ctx: { vitest: any }) => void } {
+export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; configureVitest: (ctx: { vitest: any }) => void | Promise<void> } {
+  // a remote option that cannot work fails the config load, naming the name, never a value
+  checkRemoteOptions(opts)
   return {
     name: 'dvitest:queue',
-    configureVitest({ vitest }: { vitest: VitestLike }) {
+    async configureVitest({ vitest }: { vitest: VitestLike }) {
       const g = globalThis as unknown as Globals
       g[HOOKED] ??= new WeakMap<object, Hooked>()
       const hooked = g[HOOKED] as WeakMap<object, Hooked>
       const prior = hooked.get(vitest)
-      if (prior?.config === vitest.config) return
+      if (prior?.config === vitest.config) {
+        // TARGETS IN ONLY SOME PROJECT CONFIGS: a dvitest() with no targets took this start first,
+        // so these targets cannot send it; a run that would have gone says so (once per start)
+        if ((opts.targets?.length ?? 0) > 0 && !asked().has(vitest.config)) {
+          asked().add(vitest.config)
+          if (await wouldGo(vitest as never, opts)) {
+            process.stderr.write(
+              "dvitest: this run stays here — the targets are set in only some project configs, and a dvitest() with no targets took the run first. Put the same dvitest({ targets }) in each project's config, or use `extends: true`.\n",
+            )
+          }
+        }
+        return
+      }
       // a restart (a config edit) happens only in watch mode, which admits nothing, so the
       // globalSetup mark of the earlier start is never read again
       if (prior !== undefined) prior.run.close()
       const run = new QueueRun(vitest, opts)
       hooked.set(vitest, { config: vitest.config, run })
       vitest.config.reporters.push({
-        onTestRunStart: (specs: readonly TestSpecification[]) => run.onTestRunStart(specs),
-        onTestRunEnd: () => run.onTestRunEnd(),
+        onTestRunStart: async (specs: readonly TestSpecification[]) => {
+          await run.onTestRunStart(specs)
+          // ON A TARGET: the run was admitted in this machine's queue, so it has STARTED. The
+          // sending side reads this line: before it, a failure may move the run; after it, never.
+          sayStarted()
+        },
+        onTestRunEnd: (_modules: unknown, _errors: unknown, reason?: string) => run.onTestRunEnd(reason),
       })
-      if (prior !== undefined) return
-      vitest.onClose(() => hooked.get(vitest)?.run.close())
-      process.once('exit', () => hooked.get(vitest)?.run.close())
+      if (prior === undefined) {
+        // ON A TARGET: THE MODULE NET (remote/modules.ts), from this main process, when vitest
+        // closes: after the global teardown, which may import a module too (vitest runs the onClose
+        // hooks after it). A list that cannot be written is missing, and a result without it is RED
+        const modules = process.env.DVITEST_ROLE === 'target' ? process.env.DVITEST_MODULES : undefined
+        if (modules) {
+          vitest.onClose(() => {
+            try {
+              writeModules(vitest as never, modules)
+            } catch {
+              // see above
+            }
+          })
+        }
+        vitest.onClose(() => hooked.get(vitest)?.run.close())
+        process.once('exit', () => hooked.get(vitest)?.run.close())
+      }
+      if ((opts.targets?.length ?? 0) > 0) {
+        asked().add(vitest.config)
+        await routeStart(vitest as never, opts, run)
+      }
     },
   }
+}
+
+/** The starts (by `vitest.config`) whose route a dvitest plugin with targets was asked for. */
+const ASKED = Symbol.for('dvitest.routeAsked')
+function asked(): WeakSet<object> {
+  const g = globalThis as unknown as Globals
+  g[ASKED] ??= new WeakSet<object>()
+  return g[ASKED] as WeakSet<object>
+}
+
+/** Would this start have asked for a target with these targets (anything but a quiet local route)?
+ *  A DVITEST_TARGET no target has counts: the run would have failed there. */
+async function wouldGo(vitest: { config: object } & Record<string, any>, opts: RemoteOptions): Promise<boolean> {
+  try {
+    const { chooseRoute } = await import('./remote/route.js')
+    const { runShape } = await import('./remote/start.js')
+    const choice = await chooseRoute(opts, runShape(vitest as never), { env: process.env, localTraits: [process.platform, process.arch], localSlotFree: async () => false, isParked: () => false })
+    return !(choice.kind === 'local' && choice.quiet)
+  } catch {
+    return true
+  }
+}
+
+/** TARGETS NO HOOK READ: a plugin with targets in the ROOT config of a project-based run is asked
+ *  for no route (vitest 5.1 calls `configureVitest` only for each project's plugins, and a project
+ *  that does not extend the root config does not get the root's plugins; a project's own dvitest()
+ *  with no targets wins the start). Called when the run starts (a root reporter's onInit, plugin
+ *  configureServer): too late to send the run, so a run that would have gone says in one line that
+ *  it stays here, and how to fix it. */
+export async function rootTargetsUnread(vitest: { config: object } & Record<string, any>, opts: RemoteOptions): Promise<void> {
+  if (asked().has(vitest.config)) return
+  if (!(await wouldGo(vitest, opts))) return
+  process.stderr.write(
+    "dvitest: this run stays here — the targets are set in the root config, and vitest calls a root plugin for a project only when the project extends the root config. Put dvitest({ targets }) in each project's config, or use `extends: true`.\n",
+  )
 }

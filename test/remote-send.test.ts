@@ -1,0 +1,711 @@
+// Pins WHAT A REMOTE RUN SENDS, and when it sends nothing, in real vitest runs of the basic fixture
+// sent to the fake target (test/support/local-transport.mjs). The fake copies EXACTLY what it is
+// given to send, as the real transports do, so a cell here sees what a target would get. Every
+// cell checks what EXISTS in the target's run folder (kept with DVT_FAKE_KEEP=1), never what a
+// list says. What the real transports add is in remote-e2e (the same classes, on real targets).
+// - A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here (one line
+//   names its path; no transport call), with a `.env` the inner repo ignores and one it does not.
+//   CONTROL: the same repository inside an ignored folder goes, and that folder is not sent; a
+//   plain untracked file goes and arrives.
+// - A file whose content is NOT on the remote branch is scanned: a STAGED, never-committed `.env`;
+//   a MODIFIED tracked file with a token (also one marked skip-worktree); a modified tracked
+//   `.npmrc` with an `_authToken`; a token COMMITTED but not pushed. Each keeps the run here, and the line names the file and the rule,
+//   never the value. CONTROLS: a staged plain file, a modified file without the token, an
+//   unchanged tracked `.npmrc`, and the token already on the remote branch each go, and arrive.
+//   With NO remote branch every listed file is scanned, committed ones too (a committed `.env`
+//   keeps the run here), and one line says so; CONTROL: the same tree with no secret goes.
+// - An ignored file is never sent (also one with a backslash in its name); a tracked link to a
+//   file outside the tree that holds a token keeps the run here, naming the link (round 9), and
+//   nothing is sent.
+// - THE POLICY PER TARGET: each target is asked before its first transport call; a refused target
+//   is skipped and the next is asked; all refused: the run is refused, one row. CONTROL: t1
+//   admits: one call.
+// - A branch named with #, + or @ runs there on the same branch name.
+// - An allowed variable whose VALUE looks like a credential keeps the run here; the line and the
+//   local row name the variable and the rule, never the value. CONTROL: a plain value goes.
+// - No temp folder and no staged tree is left on any path: a whole result, a red result, a throw,
+//   Ctrl-C, and a lost connection (also when this process's event loop runs late, so the run on
+//   the target ended before the fake transport's kill was due). CONTROL: while a run is away, both
+//   exist.
+// - A plugin after dvitest() that sets the include changes what a run with targets, on an auto
+//   route that stays here, runs exactly as it does with no targets (narrowed and widened).
+// - REVIEW ROUND 4: a redacting clean filter whose clean form of the working copy IS the base blob
+//   does not hide a NEW token in that copy (the line names the file and the rule); a git-crypt-like
+//   filter on a file holding a secret no pattern knows keeps the run here (the line names the path
+//   and the attribute, never content); a blobless partial clone keeps the run here, and the line
+//   names it. Nothing reaches the target in each. CONTROLS: an lfs file whose committed blob is a
+//   verified pointer to its working bytes goes, and the bytes arrive; a full clone of the same
+//   history goes.
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { cleanupFixtures, freshQueueFixture, REPO, runFixture, tempDir } from './support/fixture.js'
+import { holder, killChildren, waitFor } from './support/queue.js'
+import { copyHarness, freshRemote, git, runRemote, startRemote } from './support/remote.js'
+
+afterEach(killChildren)
+afterAll(cleanupFixtures)
+
+const GREEN = ['tests/b.test.mjs', 'tests/c.test.mjs']
+const KEEP = { DVT_FAKE_KEEP: '1' }
+const id = () => Math.random().toString(16).slice(2, 10)
+// shaped like real tokens, made at run time so no token-shaped string is in this file
+const GH = () => ['gh', 'p_', `Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0${id().slice(0, 6)}`].join('')
+const NPM = () => ['np', 'm_', `A1b2C3d4E5f6G7h8I9j0K1l2M3n4${id()}`].join('')
+
+/** The tree in the one run folder the fake target kept (under the top's own name). */
+function runDir(dir: string): string {
+  const runs = readdirSync(join(dir, 'target-root')).filter((f) => f.startsWith('run-'))
+  expect(runs).toHaveLength(1)
+  return join(dir, 'target-root', runs[0]!, basename(dir))
+}
+
+/** Every file under `root` holding `needle` (a link's own text counts; a link is never followed). */
+function holding(root: string, needle: string): string[] {
+  const out: string[] = []
+  const walk = (rel: string) => {
+    for (const name of readdirSync(join(root, rel))) {
+      const r = rel === '' ? name : `${rel}/${name}`
+      const st = lstatSync(join(root, r))
+      if (st.isSymbolicLink()) {
+        if (readlinkSync(join(root, r)).includes(needle)) out.push(r)
+      } else if (st.isDirectory()) {
+        if (name !== 'node_modules') walk(r)
+      } else if (readFileSync(join(root, r), 'latin1').includes(needle)) out.push(r)
+    }
+  }
+  if (existsSync(root)) walk('')
+  return out
+}
+
+const gone = (dir: string) => expect(existsSync(join(dir, 'target-root')), 'nothing reached the target').toBe(false)
+const pushed = (dir: string) => git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+const commit = (dir: string, msg: string) => {
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', msg)
+}
+
+function innerRepo(at: string, c: string): void {
+  mkdirSync(at, { recursive: true })
+  git(at, 'init', '-q')
+  writeFileSync(join(at, 'x.js'), 'export const x = 1\n')
+  writeFileSync(join(at, '.gitignore'), '/.env\n')
+  git(at, 'add', '.')
+  git(at, 'commit', '-q', '-m', 'inner')
+  // (a) a .env the inner repo ignores, (b) one it does not
+  writeFileSync(join(at, '.env'), `X=${c}a\n`)
+  mkdirSync(join(at, 'conf'))
+  writeFileSync(join(at, 'conf', '.env'), `X=${c}b\n`)
+}
+
+describe('P1-1: a nested repository or a submodule keeps the run here', () => {
+  it('an untracked nested repository: the run is local, the line names it, nothing reaches the target', async () => {
+    const c = `c4n${id()}`
+    const dir = freshRemote()
+    innerRepo(join(dir, 'vendor', 'lib'), c)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.code, r.output).toBe(0)
+    expect(r.output).toMatch(/dvitest: this run stays here.*vendor\/lib/)
+    expect(r.output).not.toContain(c)
+    gone(dir)
+  })
+
+  it('a submodule: the run is local, the line names it, nothing reaches the target', async () => {
+    const c = `c4s${id()}`
+    const up = tempDir()
+    git(up, 'init', '-q')
+    writeFileSync(join(up, 'x.js'), 'export const x = 1\n')
+    writeFileSync(join(up, '.gitignore'), '/.env\n')
+    git(up, 'add', '.')
+    git(up, 'commit', '-q', '-m', 'up')
+    const dir = freshRemote()
+    git(dir, '-c', 'protocol.file.allow=always', 'submodule', '-q', 'add', up, 'vendor/lib')
+    git(dir, 'commit', '-q', '-m', 'sub')
+    pushed(dir)
+    writeFileSync(join(dir, 'vendor', 'lib', '.env'), `X=${c}a\n`)
+    mkdirSync(join(dir, 'vendor', 'lib', 'conf'))
+    writeFileSync(join(dir, 'vendor', 'lib', 'conf', '.env'), `X=${c}b\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.code, r.output).toBe(0)
+    expect(r.output).toMatch(/dvitest: this run stays here.*vendor\/lib/)
+    expect(r.output).not.toContain(c)
+    gone(dir)
+  })
+
+  it('CONTROL: the same repository inside an ignored folder goes; that folder is not sent; a plain untracked file arrives', async () => {
+    const c = `c4i${id()}`
+    const dir = freshRemote()
+    innerRepo(join(dir, 'ignored', 'wt'), c)
+    mkdirSync(join(dir, 'notes'))
+    writeFileSync(join(dir, 'notes', 'plain.txt'), `p-${c}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+    const sent = runDir(dir)
+    expect(existsSync(join(sent, 'ignored'))).toBe(false)
+    expect(holding(sent, `${c}a`)).toEqual([])
+    expect(holding(sent, `${c}b`)).toEqual([])
+    expect(holding(sent, `p-${c}`)).toEqual(['notes/plain.txt'])
+  })
+})
+
+describe('P1-2, P2-5 and new commits: every file whose content is not on the remote branch is scanned', () => {
+  it('a STAGED, never-committed .env keeps the run here; the line names the file and the rule', async () => {
+    const c = `c4st${id()}`
+    const dir = freshRemote()
+    writeFileSync(join(dir, '.env'), `X=${c}\n`)
+    git(dir, 'add', '.env')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/\.env \(name: \.env\)/)
+    expect(r.output).not.toContain(c)
+    gone(dir)
+  })
+
+  it('CONTROL: a staged plain file goes, and arrives', async () => {
+    const c = `c4sp${id()}`
+    const dir = freshRemote()
+    writeFileSync(join(dir, 'notes.txt'), `${c}\n`)
+    git(dir, 'add', 'notes.txt')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(holding(runDir(dir), c)).toEqual(['notes.txt'])
+  })
+
+  it('a MODIFIED tracked file with a token keeps the run here, and the token is never printed', async () => {
+    const tok = GH()
+    const dir = freshRemote()
+    writeFileSync(join(dir, 'config.ini'), 'name=x\n')
+    commit(dir, 'config')
+    pushed(dir)
+    writeFileSync(join(dir, 'config.ini'), `name=x\nkey=${tok}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/config\.ini \(content: GitHub token\)/)
+    expect(r.output).not.toContain(tok)
+    gone(dir)
+  })
+
+  it('CONTROL: the same file modified without a token goes, and its new content arrives', async () => {
+    const c = `c4mod${id()}`
+    const dir = freshRemote()
+    writeFileSync(join(dir, 'config.ini'), 'name=x\n')
+    commit(dir, 'config')
+    pushed(dir)
+    writeFileSync(join(dir, 'config.ini'), `name=${c}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(holding(runDir(dir), c)).toEqual(['config.ini'])
+  })
+
+  it('a tracked file git is told not to look at (skip-worktree), changed to hold a token, keeps the run here', async () => {
+    const tok = GH()
+    const dir = freshRemote()
+    writeFileSync(join(dir, 'config.ini'), 'name=x\n')
+    commit(dir, 'config')
+    pushed(dir)
+    git(dir, 'update-index', '--skip-worktree', 'config.ini')
+    writeFileSync(join(dir, 'config.ini'), `name=x\nkey=${tok}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/config\.ini \(content: GitHub token\)/)
+    gone(dir)
+  })
+
+  it('a modified tracked .npmrc with an _authToken keeps the run here', async () => {
+    const tok = NPM()
+    const dir = freshRemote()
+    writeFileSync(join(dir, '.npmrc'), 'registry=https://registry.npmjs.org/\n')
+    commit(dir, 'npmrc')
+    pushed(dir)
+    writeFileSync(join(dir, '.npmrc'), `registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=${tok}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/\.npmrc \(name: \.npmrc\)/)
+    expect(r.output).not.toContain(tok)
+    gone(dir)
+  })
+
+  it('CONTROL: an unchanged tracked .npmrc (on the remote branch) does not stop the run, and arrives', async () => {
+    const dir = freshRemote()
+    writeFileSync(join(dir, '.npmrc'), 'registry=https://registry.npmjs.org/\n')
+    commit(dir, 'npmrc')
+    pushed(dir)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(holding(runDir(dir), 'registry.npmjs.org')).toEqual(['.npmrc'])
+  })
+
+  it('a token COMMITTED but not pushed keeps the run here', async () => {
+    const tok = NPM()
+    const dir = freshRemote()
+    writeFileSync(join(dir, '.npmrc'), `//registry.npmjs.org/:_authToken=${tok}\n`)
+    commit(dir, 'oops')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/\.npmrc \(name: \.npmrc\)/)
+    expect(r.output).not.toContain(tok)
+    gone(dir)
+  })
+
+  it('CONTROL: the same token already on the remote branch does not stop the run', async () => {
+    const tok = NPM()
+    const dir = freshRemote()
+    writeFileSync(join(dir, '.npmrc'), `//registry.npmjs.org/:_authToken=${tok}\n`)
+    commit(dir, 'already public')
+    pushed(dir)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+  })
+
+  it('P1-B H3: with no remote branch, a COMMITTED .env with a token keeps the run here; one line says every file was scanned', async () => {
+    const tok = GH()
+    const dir = freshRemote()
+    git(dir, 'update-ref', '-d', 'refs/remotes/origin/main')
+    writeFileSync(join(dir, '.env'), `X=${tok}\n`)
+    commit(dir, 'committed, never pushed')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/\.env \(name: \.env\)/)
+    expect(r.output).toMatch(/dvitest: no remote ref to compare with — every file was scanned/)
+    expect(r.output).not.toContain(tok)
+    gone(dir)
+  })
+
+  it('CONTROL: the same tree, committed with no secret and no remote branch, goes and arrives', async () => {
+    const c = `c4nr${id()}`
+    const dir = freshRemote()
+    git(dir, 'update-ref', '-d', 'refs/remotes/origin/main')
+    writeFileSync(join(dir, 'notes.txt'), `${c}\n`)
+    commit(dir, 'committed, never pushed')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+    expect(r.output).toMatch(/dvitest: no remote ref to compare with — every file was scanned/)
+    expect(holding(runDir(dir), c)).toEqual(['notes.txt'])
+  })
+})
+
+describe('round 3: a known fixture string goes, a new one stays here; the line names file and rule only', () => {
+  const FIX = 'tests/fixtures/auth.mjs'
+  const withFixture = (tok: string) => {
+    const dir = freshRemote()
+    mkdirSync(join(dir, 'tests', 'fixtures'), { recursive: true })
+    writeFileSync(join(dir, FIX), `export const fake = '${tok}'\n`)
+    commit(dir, 'fixture')
+    pushed(dir)
+    return dir
+  }
+
+  it('an edited fixture file whose fake token is unchanged goes, and a new file with a copy of it goes', async () => {
+    const tok = GH()
+    const dir = withFixture(tok)
+    writeFileSync(join(dir, FIX), `export const fake = '${tok}'\nexport const more = 1\n`)
+    writeFileSync(join(dir, 'tests', 'fixtures', 'copy.mjs'), `export const t = '${tok}'\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+  })
+
+  it('CONTROL: a NEW token in the edited fixture keeps the run here; the line names the file and the rule, and holds neither the token nor a prefix of it', async () => {
+    const tok = GH()
+    const fresh = GH()
+    const dir = withFixture(tok)
+    writeFileSync(join(dir, FIX), `export const fake = '${tok}'\nexport const other = '${fresh}'\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/tests\/fixtures\/auth\.mjs \(content: GitHub token\)/)
+    for (const t of [tok, fresh]) {
+      expect(r.output).not.toContain(t)
+      expect(r.output).not.toContain(t.slice(0, 10))
+    }
+    gone(dir)
+  })
+
+  it('NO REMOTE REF: a committed fixture token keeps the run here, and the line says there is no remote ref to compare with', async () => {
+    const tok = GH()
+    const dir = withFixture(tok)
+    git(dir, 'update-ref', '-d', 'refs/remotes/origin/main')
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/auth\.mjs \(content: GitHub token\) \(no remote ref to compare with/)
+    expect(r.output).not.toContain(tok.slice(0, 10))
+    gone(dir)
+  })
+
+  // the listing below races git's own background maintenance (`maintenance run --auto --detach`
+  // after a commit takes `.git/objects/maintenance.lock`): the cells' repositories turn it off
+  it('a commit in a cell repository starts no background maintenance; CONTROL: with it on, the same commit starts one', () => {
+    const dir = freshRemote()
+    const traced = (...a: string[]) => {
+      const f = join(tempDir(), 'trace')
+      const old = process.env.GIT_TRACE
+      process.env.GIT_TRACE = f
+      try {
+        git(dir, ...a)
+      } finally {
+        if (old === undefined) delete process.env.GIT_TRACE
+        else process.env.GIT_TRACE = old
+      }
+      return existsSync(f) ? readFileSync(f, 'utf8') : ''
+    }
+    expect(traced('commit', '-q', '--allow-empty', '-m', 'quiet')).not.toMatch(/maintenance run --auto/)
+    expect(traced('-c', 'maintenance.auto=true', 'commit', '-q', '--allow-empty', '-m', 'loud')).toMatch(/maintenance run --auto/)
+  })
+
+  it("a remote run writes no file and no ref into the user's .git; CONTROL: the run went, with a changed file", async () => {
+    const dir = freshRemote()
+    writeFileSync(join(dir, 'tests', 'notes.txt'), `changed ${id()}\n`)
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-q', '-m', 'unpushed')
+    writeFileSync(join(dir, 'tests', 'notes.txt'), `changed again ${id()}\n`)
+    const state = () => {
+      const files: string[] = []
+      const walk = (d: string) => {
+        for (const n of readdirSync(d)) {
+          const p = join(d, n)
+          if (lstatSync(p).isDirectory()) walk(p)
+          else files.push(p.slice(dir.length))
+        }
+      }
+      walk(join(dir, '.git'))
+      return { files: files.sort(), refs: git(dir, 'for-each-ref') }
+    }
+    const before = state()
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+    expect(state()).toEqual(before)
+  })
+})
+
+describe('round 4: what is sent is what is scanned, and a filter attribute keeps the run here', () => {
+  // no global or system git config: a machine with git-lfs installed has a `filter.lfs.process`
+  // there, which the cells' own git (and the fake target's `git reset`) would run
+  const noGlobal = () => {
+    const f = join(tempDir(), 'gitconfig')
+    writeFileSync(f, '')
+    return { GIT_CONFIG_GLOBAL: f, GIT_CONFIG_NOSYSTEM: '1' }
+  }
+
+  it('a redacting clean filter whose clean form of the working copy IS the base blob: a NEW token in it keeps the run here, named; nothing reaches the target', async () => {
+    const tok = GH()
+    const dir = freshRemote()
+    git(dir, 'config', 'filter.redact.clean', 'sed "s/^TOKEN=.*/TOKEN=REDACTED/"')
+    git(dir, 'config', 'filter.redact.smudge', 'cat')
+    writeFileSync(join(dir, '.gitattributes'), 'app.cfg filter=redact\n')
+    writeFileSync(join(dir, 'app.cfg'), 'TOKEN=REDACTED\n')
+    commit(dir, 'redacted config')
+    pushed(dir)
+    writeFileSync(join(dir, 'app.cfg'), `TOKEN=${tok}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    // round 6: a filter attribute is an item of the supported shape, checked before the scan, so the
+    // line names the attribute; that the scan still finds the new token is pinned in remote-raw
+    // ("a redacting filter: the working copy holds a NEW token ...")
+    expect(r.output).toMatch(/dvitest: this run stays here.*app\.cfg \(filter=redact\)/)
+    expect(r.output).not.toContain(tok.slice(0, 10))
+    gone(dir)
+  })
+
+  it('a git-crypt-like filter on a file holding a secret no pattern knows keeps the run here; the line names the path and the attribute; nothing reaches the target', async () => {
+    const secret = `launch code ${id()}-alpha-zulu`
+    const dir = freshRemote()
+    git(dir, 'config', 'filter.crypt.clean', 'tr A-Za-z N-ZA-Mn-za-m')
+    git(dir, 'config', 'filter.crypt.smudge', 'tr A-Za-z N-ZA-Mn-za-m')
+    writeFileSync(join(dir, '.gitattributes'), 'vault/* filter=crypt\n')
+    mkdirSync(join(dir, 'vault'))
+    writeFileSync(join(dir, 'vault', 'keys.conf'), `${secret}\n`)
+    commit(dir, 'vault')
+    pushed(dir)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/dvitest: this run stays here.*vault\/keys\.conf \(filter=crypt\)/)
+    expect(r.output).not.toContain(secret)
+    gone(dir)
+  })
+
+  it('CONTROL: an lfs-filtered file with a verified pointer goes, and its working bytes arrive', async () => {
+    const env = noGlobal()
+    const big = `big ${id()}\n`.repeat(4096)
+    const dir = freshRemote()
+    // the pointer as git-lfs commits it, then the file as git-lfs checks it out
+    writeFileSync(join(dir, 'big.bin'), `version https://git-lfs.github.com/spec/v1\noid sha256:${createHash('sha256').update(big).digest('hex')}\nsize ${Buffer.byteLength(big)}\n`)
+    writeFileSync(join(dir, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n')
+    const g = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a], { cwd: dir, env: { ...process.env, ...env }, stdio: 'ignore' })
+    g('add', '-A')
+    g('commit', '-q', '-m', 'lfs')
+    pushed(dir)
+    writeFileSync(join(dir, 'big.bin'), big)
+    const r = await runRemote(dir, { args: GREEN, env: { ...KEEP, ...env } })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code, r.output).toBe(0)
+    expect(readFileSync(join(runDir(dir), 'big.bin'), 'utf8')).toBe(big)
+  })
+
+  it('a blobless partial clone keeps the run here, and the line names it; CONTROL: a full clone of the same history goes', async () => {
+    const up = freshRemote()
+    // a blob of an older commit is not in a blobless clone
+    writeFileSync(join(up, 'tests', 'notes.txt'), 'one\n')
+    commit(up, 'second')
+    writeFileSync(join(up, 'tests', 'notes.txt'), 'two\n')
+    commit(up, 'third')
+    git(up, 'config', 'uploadpack.allowFilter', 'true')
+    for (const [how, args] of [
+      ['partial', ['--filter=blob:none']],
+      ['full', []],
+    ] as const) {
+      const dir = join(tempDir(), 'clone')
+      git(up, '-c', 'protocol.file.allow=always', 'clone', '-q', ...args, `file://${up}`, dir)
+      copyHarness(dir)
+      writeFileSync(join(dir, 'tests', 'notes.txt'), `changed ${id()}\n`)
+      const r = await runRemote(dir, { args: GREEN, env: KEEP })
+      if (how === 'partial') {
+        expect(r.calls).toEqual([])
+        expect(r.output).toMatch(/dvitest: this run stays here.*partial clone/)
+        expect(r.output).not.toMatch(/could not list the tree/)
+        gone(dir)
+      } else {
+        expect(r.calls, r.output).toEqual(['probe t1', 'run t1'])
+        expect(r.code, r.output).toBe(0)
+      }
+    }
+  })
+})
+
+describe('what is never sent, and links', () => {
+  it('an ignored file is not sent, also one with a backslash in its name; CONTROL: an untracked file arrives', async () => {
+    const c = `c4ig${id()}`
+    const dir = freshRemote()
+    writeFileSync(join(dir, 'debug.log'), `${c}\n`)
+    writeFileSync(join(dir, 'a\\b.log'), `${c}\n`)
+    writeFileSync(join(dir, 'notes.txt'), `n-${c}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    const sent = runDir(dir)
+    expect(holding(sent, c).filter((f) => f !== 'notes.txt')).toEqual([])
+    expect(existsSync(join(sent, 'a\\b.log'))).toBe(false)
+    expect(holding(sent, `n-${c}`)).toEqual(['notes.txt'])
+  })
+
+  it('a tracked link to a file outside the tree that holds a token keeps the run here, naming the link, and nothing is sent', async () => {
+    const tok = GH()
+    const outside = tempDir()
+    writeFileSync(join(outside, 'far.txt'), `${tok}\n`)
+    const dir = freshRemote()
+    symlinkSync(join(outside, 'far.txt'), join(dir, 'link-out'))
+    // on the remote branch: the link is not scanned, so only how it is copied keeps the token out
+    commit(dir, 'a link')
+    pushed(dir)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls).toEqual([])
+    expect(r.output).toMatch(/this run stays here — a sent link does not keep to the link rule.*: link-out \(absolute\)\./)
+    expect(r.output).not.toContain(tok)
+  })
+})
+
+describe('P2-1: the policy is asked per target, before any call to it', () => {
+  const auto = { route: 'auto', queue: { budget: 1 } }
+  async function held(dir: string): Promise<void> {
+    const hold = await holder('dvitest', join(dir, 'queue'), { budget: 1 })
+    const fast = await holder('dvitest', join(dir, 'queue'), { budget: 1, fast: true })
+    expect(hold.answer.held && fast.answer.held).toBe(true)
+  }
+  const calls = (dir: string) => (existsSync(join(dir, 'out.policy')) ? readFileSync(join(dir, 'out.policy'), 'utf8').split('\n').filter(Boolean) : [])
+
+  it('t1 refuses, t2 admits: two calls, t1 never called, the run goes to t2', async () => {
+    const dir = freshRemote({ targets: 2, seam: true, opts: auto })
+    await held(dir)
+    const r = await runRemote(dir, { args: GREEN, env: { DVITEST_TARGET: '', DVT_POLICY_REFUSE: 't1', DVT_POLICY_LOG: join(dir, 'out.policy') } })
+    expect(r.code, r.output).toBe(0)
+    expect(calls(dir)).toEqual(['call 2 t1', 'call 2 t2'])
+    expect(r.calls).toEqual(['probe t2', 'run t2'])
+    expect(r.admits.filter((a) => a.remote)).toMatchObject([{ remote: 't2' }])
+  })
+
+  it('every target refuses: the run is refused, one refused row, no transport call', async () => {
+    const dir = freshRemote({ targets: 2, seam: true, opts: auto })
+    await held(dir)
+    const r = await runRemote(dir, { args: GREEN, env: { DVITEST_TARGET: '', DVT_POLICY_REFUSE: 't1,t2', DVT_POLICY_LOG: join(dir, 'out.policy') } })
+    expect(r.code).not.toBe(0)
+    expect(calls(dir)).toEqual(['call 2 t1', 'call 2 t2'])
+    expect(r.calls).toEqual([])
+    expect(r.admits.filter((a) => a.refused)).toHaveLength(1)
+    expect(r.globalSetup).toBe(0)
+  })
+
+  it('CONTROL: t1 admits: one call, the run goes to t1', async () => {
+    const dir = freshRemote({ targets: 2, seam: true, opts: auto })
+    await held(dir)
+    const r = await runRemote(dir, { args: GREEN, env: { DVITEST_TARGET: '', DVT_POLICY_LOG: join(dir, 'out.policy') } })
+    expect(r.code, r.output).toBe(0)
+    expect(calls(dir)).toEqual(['call 2 t1'])
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+  })
+})
+
+describe('P2-3: a branch named with #, + or @', () => {
+  for (const branch of ['fix/#12', 'a+b', 'x@y']) {
+    it(`"${branch}" runs there, on the same branch name`, async () => {
+      const dir = freshRemote()
+      git(dir, 'checkout', '-q', '-b', branch)
+      writeFileSync(
+        join(dir, 'tests', 'branch.test.mjs'),
+        `import { execFileSync } from 'node:child_process'
+import { expect, it } from 'vitest'
+it('is on the branch', () => {
+  expect(execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim()).toBe(${JSON.stringify(branch)})
+})
+`,
+      )
+      const r = await runRemote(dir, { args: ['tests/branch.test.mjs'] })
+      expect(r.calls).toEqual(['probe t1', 'run t1'])
+      expect(r.code, r.output).toBe(0)
+      expect(r.globalSetup).toBe(0)
+    })
+  }
+})
+
+describe('A-1: an allowed variable whose value looks like a credential', () => {
+  it('keeps the run here; the line and the local row name the variable and the rule, never the value', async () => {
+    const pw = `c4pw${id()}`
+    const dir = freshRemote({ opts: { env: ['C4_URL'] } })
+    const r = await runRemote(dir, { args: GREEN, env: { C4_URL: `postgres://app:${pw}@db/x` } })
+    expect(r.calls).toEqual([])
+    expect(r.code, r.output).toBe(0)
+    expect(r.output).toMatch(/C4_URL \(content: credential in a URL\)/)
+    expect(r.output).not.toContain(pw)
+    const row = r.admits.find((a) => a.slot === 'normal')
+    expect(row?.stayedHere).toMatch(/C4_URL/)
+    expect(JSON.stringify(r.admits)).not.toContain(pw)
+  })
+
+  it('CONTROL: a plain value goes', async () => {
+    const dir = freshRemote({ opts: { env: ['C4_URL'] } })
+    const r = await runRemote(dir, { args: GREEN, env: { C4_URL: 'http://db/x' } })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+  })
+})
+
+const SLOW_TEST = `import { appendFileSync } from 'node:fs'
+import { it } from 'vitest'
+it('waits', async () => {
+  appendFileSync(process.env.DVT_PIDS, process.pid + '\\n')
+  await new Promise((r) => setTimeout(r, 60_000))
+}, 120_000)
+`
+
+describe('no temp folder and no staged tree is left, on any path (P2-3, review condition 5)', () => {
+  /** What dvitest left: its temp folders, and the files under its staging folder (a lock file is
+   *  not a tree). */
+  const left = (dir: string) => {
+    const tmp = readdirSync(join(dir, 'tmp')).filter((n) => n.startsWith('dvitest-'))
+    const stage = join(dir, 'target-cache', 'stage')
+    const staged = holding(stage, '').filter((f) => !f.endsWith('.lock'))
+    return { tmp, staged }
+  }
+  const setup = () => {
+    const dir = freshRemote()
+    mkdirSync(join(dir, 'tmp'))
+    return dir
+  }
+  const env = (dir: string, part?: string, stall?: number) => ({
+    TMPDIR: join(dir, 'tmp'),
+    ...(part === undefined ? {} : { DVT_FAKE_T1: part }),
+    ...(stall === undefined ? {} : { DVT_FAKE_STALL_MS: String(stall) }),
+  })
+
+  for (const [what, part, code, stall] of [
+    ['a whole result', undefined, 0, undefined],
+    ['a red result', 'garble', 1, undefined],
+    ['a throw (before the start: the run stays here)', 'throw', 0, undefined],
+    ['a lost connection after the start', 'die-after', 1, undefined],
+    // the event loop here runs late (a busy host): the run on the target ends before the fake's kill
+    ['a lost connection after the start, the event loop here running late', 'die-after', 1, 3_000],
+  ] as const) {
+    it(what, async () => {
+      const dir = setup()
+      const r = await runRemote(dir, { args: GREEN, env: env(dir, part, stall) })
+      expect(r.calls).toEqual(['probe t1', 'run t1'])
+      expect(r.timedOut, r.output).toBe(false)
+      expect(r.code === 0 ? 0 : 1, r.output).toBe(code)
+      if (code === 1) expect(r.output).toMatch(/dvitest: target "t1": .*the run is RED/)
+      expect(left(dir)).toEqual({ tmp: [], staged: [] })
+    })
+  }
+
+  it('Ctrl-C; CONTROL: while the run is away, the temp folder and the staged tree exist', async () => {
+    const dir = setup()
+    const pids = join(dir, 'target-pids')
+    writeFileSync(join(dir, 'tests', 'slow.test.mjs'), SLOW_TEST)
+    const f = join(dir, 'vitest.config.mjs')
+    writeFileSync(f, readFileSync(f, 'utf8').replace('"env":{', `"env":{"DVT_PIDS":${JSON.stringify(pids)},`))
+    const s = startRemote(dir, { args: ['tests/slow.test.mjs'], env: env(dir), timeoutMs: 60_000 })
+    await waitFor(() => existsSync(pids) && readFileSync(pids, 'utf8').trim() !== '', 30_000, 'the slow test on the target')
+    const during = left(dir)
+    expect(during.tmp.length).toBeGreaterThan(0)
+    expect(during.staged.length).toBeGreaterThan(0)
+    s.child.kill('SIGINT')
+    const r = await s.done
+    expect(r.code).not.toBe(0)
+    expect(left(dir)).toEqual({ tmp: [], staged: [] })
+  })
+})
+
+describe('A-P1: the spec list read for the route is not kept (a later plugin sets the include)', () => {
+  const url = (f: string) => JSON.stringify(pathToFileURL(join(REPO, 'test', 'support', f)).href)
+  const BOTH = ['many/**/*.test.mjs', 'two/**/*.test.mjs']
+  const TWO = ['two/**/*.test.mjs']
+  const ALL = [...Array.from({ length: 12 }, (_, i) => `many/f${String(i + 1).padStart(2, '0')}.test.mjs`), 'two/g1.test.mjs', 'two/g2.test.mjs']
+
+  function laterFixture(mode: 'narrow' | 'widen', targets: boolean): string {
+    const dir = freshQueueFixture()
+    const [config, final] = mode === 'narrow' ? [BOTH, TWO] : [TWO, BOTH]
+    writeFileSync(join(dir, 'names.mjs'), [
+      `import { appendFileSync } from 'node:fs'`,
+      `import { relative } from 'node:path'`,
+      `export default class Names { onTestModuleEnd(m) { appendFileSync(${JSON.stringify(join(dir, 'names.log'))}, relative(${JSON.stringify(dir)}, m.moduleId) + '\\n') } }`,
+    ].join('\n'))
+    const opts = targets ? `{ route: 'auto', queue: { budget: 4 }, targets: [{ name: 't1', transport: localTransport() }] }` : `{ queue: { budget: 4 } }`
+    writeFileSync(join(dir, 'vitest.config.mjs'), [
+      `import { defineConfig } from 'vitest/config'`,
+      `import { witnessPlugin } from ${url('witness.mjs')}`,
+      `import { localTransport } from ${url('local-transport.mjs')}`,
+      `const later = { name: 'later', configureVitest({ project }) { project.config.include = ${JSON.stringify(final)} } }`,
+      `export default defineConfig({`,
+      `  plugins: [witnessPlugin(${opts}), later],`,
+      `  test: { include: ${JSON.stringify(config)}, globalSetup: ['./global-setup.mjs'] },`,
+      `})`,
+    ].join('\n'))
+    return dir
+  }
+
+  async function names(mode: 'narrow' | 'widen', targets: boolean): Promise<{ files: string[]; output: string }> {
+    const dir = laterFixture(mode, targets)
+    const r = await runFixture(dir, { reporters: ['--reporter=default', `--reporter=${join(dir, 'names.mjs')}`], env: { DVT_TRANSPORT_LOG: join(dir, 'out.transport') } })
+    expect(r.code, r.output).toBe(0)
+    expect(existsSync(join(dir, 'out.transport')), 'no transport call').toBe(false)
+    const log = join(dir, 'names.log')
+    return { files: existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).sort() : [], output: r.output }
+  }
+
+  it('narrowed: the same files as with no targets', async () => {
+    const without = await names('narrow', false)
+    expect(without.files, 'CONTROL: no targets').toEqual(['two/g1.test.mjs', 'two/g2.test.mjs'])
+    const withTargets = await names('narrow', true)
+    expect(withTargets.files).toEqual(without.files)
+  }, 120_000)
+
+  it('widened: the same files as with no targets', async () => {
+    const without = await names('widen', false)
+    expect(without.files, 'CONTROL: no targets').toEqual(ALL)
+    const withTargets = await names('widen', true)
+    expect(withTargets.files).toEqual(without.files)
+  }, 120_000)
+})

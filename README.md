@@ -4,9 +4,9 @@ A drop-in pool for [vitest](https://vitest.dev) 5.
 
 Status: early. It hands every test file to vitest's own `forks` or `threads` worker, so results
 are the same as with vitest's default pool. On top of that it has a machine-wide run queue with
-a fast lane for small runs. Remote runs and split runs are planned. On npm it is
-`@liveapp/dvitest` (npm refuses the name `dvitest` as too close to `vitest`); the command
-is still `dvitest`.
+a fast lane for small runs, and it can send a whole run to another machine (remote runs, below).
+Split runs are planned. On npm it is `@liveapp/dvitest` (npm refuses the name `dvitest` as too
+close to `vitest`); the command is still `dvitest`.
 
 ## Install
 
@@ -184,6 +184,412 @@ watch run.
 
 The queue itself is also exported, for a tool that wants to hold a slot around other work:
 `import { admit, queueConfig } from '@liveapp/dvitest/queue'`.
+
+## Remote runs
+
+A whole run can go to another machine, a TARGET, and its result comes back to your own
+reporters. A target is reached through a transport: `rtest`
+([github.com/tomMoulard/rtest](https://github.com/tomMoulard/rtest)) or plain `ssh` with rsync.
+
+```js
+plugins: [dvitest({
+  targets: [
+    { name: 'box', transport: 'rtest', host: 'rtest', traits: ['linux'] },
+    { name: 'other', transport: 'ssh', host: 'runner@build.example', traits: ['darwin'] },
+  ],
+  install: 'npm ci',          // run on the target before the tests
+  env: ['LOG_LEVEL'],         // more variables a target run gets
+  requires: { node: '24', tools: ['git'] },
+})],
+```
+
+Then send a run:
+
+```sh
+DVITEST_TARGET=box npx vitest run tests/a.test.ts
+```
+
+Targets need the PLUGIN form, `plugins: [dvitest({ targets })]`. As a pool, `test: { pool:
+dvitest({ targets }) }`, vitest calls no plugin hook, so the run fails at its first test file with
+one line that says so. In a config with `test.projects`, put the plugin with its targets in each
+project's config (or use inline projects with `extends: true`): vitest calls the root config's
+plugin for a project only when the project extends the root config. Targets in the root config
+alone keep the run here, and one line says why. So do targets in only some project configs when a
+project whose dvitest() has no targets comes first: give each project the same
+`dvitest({ targets })`.
+
+### Where a run goes
+
+- `route: 'manual'` (the default): a run goes to the target that `DVITEST_TARGET` names. Without
+  it, the run is local and nothing is said.
+- `route: 'auto'`: a run goes to the first healthy target ONLY when every local slot of the queue
+  is held. With a free local slot it stays here, because a small local run with a free slot ends
+  sooner than the fixed cost of a remote run. With no healthy target (each one parked, or none
+  with the traits), it stays here, and one line says so.
+- `requires.traits`: a run goes only to a target that has all of them. Under `auto`, a run that
+  needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
+  its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).
+- ALWAYS LOCAL: watch mode, `--ui`, `-u`, coverage, `--merge-reports`, `--standalone`, browser
+  mode, typecheck mode, a `blob` reporter given here, any command that is not a run (`vitest
+  list`, `vitest bench`), a run that a test starts (a nested run), `DVITEST_LOCAL=1`, and every
+  run when no target is configured or `route: 'local'`.
+
+### The supported shape
+
+A run goes to a target only in ONE shape, checked once before anything is copied, packed or sent.
+Anything else stays here, and one line names the first item that failed:
+
+1. A full clone: not shallow, not partial (`--filter=blob:none`), no grafts file
+   (`.git/info/grafts`), no replace refs. Each of these makes the history here differ from the
+   objects that would be sent.
+2. No file with a `filter` attribute other than `lfs`, and no nested repository or submodule that
+   git does not ignore (more in "What a target gets" and "The send check").
+3. Every test file vitest finds here is in the list that is sent: a test file git ignores, or one
+   outside the git work tree (`--dir`, `--root` above it), would run here and not there. A file is
+   the path vitest found, read part by part: every link on it (the file, or a folder above it) must
+   be sent and keep to the link rule below, and so must the file it reaches. A link git ignores is
+   not sent, even when the file it points to is.
+4. Every sent link, on a test file's path or not, keeps to THE LINK RULE: (1) no backslash in its
+   path or its text; (2) its text is relative; (3) its text, joined to the link's own folder and
+   read as text alone (`..` taken off by name), stays inside the tree; (4) every folder that text
+   walks through holds a sent file, and it ends at a sent file or at such a folder; (5) none of
+   those places, and no folder above the link, is itself a link. With (5), the system's reading of
+   the link and a reading of its text (vitest and node take `..` off by name) are the same path; with
+   (3) and (4), the target has that path. So a chain of links, a link through another link and a
+   detour through a folder that is not sent all keep the run here: a test that imports a helper
+   through such a link could import, on the target, whatever the target has at that place.
+5. Every config file vitest loaded (the root's, each project's, an inline project's `extends`
+   file, and each container config file, one that declares `projects` of its own) is inside the
+   tree and sent: `--config ../shared/vitest.config.mjs`, or a config git ignores, would be the
+   target's own file at that place, or none. A config file is the path vitest resolved, read part
+   by part as in item 3: a link git ignores is not sent, even when the file it points to is (vite's
+   own lookup may find an ignored `vitest.config.js` link before the `vitest.config.mjs` the target
+   has). A relative `--config` value is resolved by vitest to its real path (links followed)
+   before this check sees it, so a link on that path is not seen here; the target does not have
+   it, so the config load fails there and the run fails loud. (vite's native config loader, `--configLoader native`, leaves the config file out of what
+   the module net below can see, so this is checked here, before anything is sent.)
+6. No package comes from a folder outside the tree. (a) No package in a `node_modules` folder of
+   the tree (at the top, or next to a sent file; `node_modules/@scope/<name>` too) is a link to a
+   folder outside the tree that is in no `node_modules` folder. (b) A project with dependencies
+   sends its lockfile: a sent `package.json`, `package.yaml` or `package.json5` that declares a
+   dependency keeps the run here unless a `pnpm-lock.yaml`, `package-lock.json`,
+   `npm-shrinkwrap.json` or `yarn.lock` is sent in its folder or a folder above it (another
+   lockfile, such as `bun.lock`, is not read). A manifest can name a folder in more ways than a
+   check can list, and the lockfile is where the package manager has already written each such
+   package in its own form, which this check reads. A yarn 1 workspace stays here: yarn 1 does not
+   check workspace members against its lockfile, even with `--frozen-lockfile`, so a `yarn.lock`
+   that is not yarn berry's, beside a `package.json` that declares `workspaces` (or does not parse),
+   keeps the run here; run here, or move to yarn 2+, npm or pnpm. (c) No sent lockfile resolves or links a
+   package to a folder outside the tree, at any depth, and no sent `package.json` (its dependency
+   fields, `overrides`, `resolutions`, `pnpm.overrides`, `pnpm.packageExtensions`) or
+   `pnpm-workspace.yaml` (`overrides`, `packageExtensions`) declares one: an install that copies
+   the folder, or links it deep in pnpm's store, leaves no link at the top to see. No workspace
+   member is outside the tree either: a `pnpm-lock.yaml` importer, a `pnpm-workspace.yaml`
+   `packages` entry, or a `package.json` or `package.yaml` `workspaces` entry (a glob by its fixed
+   part; a `!` entry is not read), since the install runs that folder's own scripts. Make your
+   `install` command a frozen install (`npm ci`, `pnpm install --frozen-lockfile`,
+   `yarn install --frozen-lockfile` or `--immutable`): a lockfile that no longer matches its
+   manifests then fails the install on the target, instead of being resolved anew there. (d) No
+   sent file can change what the install resolves by code,
+   which cannot be read for what it adds: a pnpmfile (`.pnpmfile.cjs`, `.pnpmfile.mjs`), a
+   `pnpmfile` or `global-pnpmfile` setting in a `.npmrc` (`pnpmfile` or `globalPnpmfile` in a
+   `pnpm-workspace.yaml`), a pnpm config-dependency plugin, or `packageExtensions` or `plugins` in
+   a `.yarnrc.yml`.
+   vite leaves every package import to node, so the module net never sees such a package, from a
+   config or from a test, and the target would install or load its own copy, or none. Move the
+   package into the repository, or run here. A local spec on a folder inside the tree, a
+   link to a folder inside the tree (a workspace package) and a link into a `node_modules` folder
+   (pnpm's store) go. A package from outside the tree by a form beyond what the lockfile names is an
+   accepted gap (below).
+7. The `ssh` words of each target are only `-p`, `-l`, `-i`, `-F`, and `-o` with `Port`, `User`,
+   `IdentityFile`, `IdentitiesOnly`, `HostKeyAlias`, `StrictHostKeyChecking`,
+   `UserKnownHostsFile` or `LogLevel`. Any other word is refused when the config loads, and the
+   message names it: `-S` and `-M` would share a connection that has no keepalive (a run on a
+   target that freezes would never end), and a jump host (`-J`, `ProxyJump`) gets none of
+   dvitest's options. Put a jump host in your ssh config instead.
+8. No project sets an `allowOnly` of its own that differs from the root's: the root's value goes
+   on the target's command line (see "What a target gets"), and vitest gives it to every project
+   there.
+9. No file selection from this checkout: `--changed` (any form), `--last-failed`, `vitest related`
+   pick files from this checkout's changes and results, which a target does not have (its tree is
+   clean at the snapshot).
+10. No content folder in the queue folder: the cache folder (`DVITEST_CACHE_DIR`) and the temp
+    folder are not the queue folder (`DVITEST_QUEUE_DIR`) or inside it, because the queue folder
+    may be shared. On a target, `dir` and `gitDir` inside its queue folder are refused when the
+    config loads.
+
+THE TREE CHECK, before the install: the target compares its copy of the tree with the list of what
+was sent (the path, mode and blob id of every sent file, sent with them). A sent file that is
+missing (a transport left it out), a sent file
+whose content differs (a mirror that kept an older copy), or a file that was not sent (an ignored or
+generated file a mirror kept from an earlier run) makes the target not ready: the run moves to the
+next target, and after the last one it runs here, and the line names up to three paths. Files
+that were not sent are not looked for in `node_modules` (at any depth: what the install makes),
+nor in the history (`.git`) and the run's own folder (`.dvitest-run/`: a sent file there keeps the
+run here) at the top of the tree. A sent (tracked) file in `node_modules` is still compared, but
+the install, which runs after the check, may change it. The
+time of every sent file is made from its content, so rsync's quick check (same size, same time)
+never keeps an old copy of a changed file.
+
+THE MODULE NET, after the run: the target lists every module vite transformed for the run (from
+vitest's main process, so a worker that crashed cannot hide one), each config file and the config
+file's own imports as vite reports them (the bundle loader lists every file it bundles into the
+config; the native loader, `--configLoader native`, lists only the config's static relative
+imports: a dynamic `import()` or an absolute or URL import in a native config is node's own
+loading, which the net does not see), by its real path there, when vitest closes (after the global
+teardown, which can import too), and sends the list back with the result. A module outside the target's tree that has no `node_modules` part
+of its path, is not vitest's or dvitest's own code, and is not in the run's own temp folder (a module
+a test wrote to `os.tmpdir()` during the run; the target's temp folder as a whole still counts) makes the run RED; the line names up to three
+of them, as paths from the top of the tree. Move the file into the repository, or run here with
+`DVITEST_LOCAL=1`. It does not see a module vite leaves to node (vitest externalizes dependencies in
+`node_modules`), node's own loading of a dependency, or a plain file read.
+
+Gaps this does not close, both directions:
+
+- AN ENVIRONMENT VARIABLE SET ON ONE SIDE ONLY: one set here and not listed in `env`, one the
+  target's own environment sets and this machine does not, or one from an ignored local env file
+  that vite loads (for example `.env.local`, which is not sent), that changes which tests run. The same
+  files run (that is checked), but a test that skips on one side (`it.skipIf(process.env.X)`, a
+  `describe.runIf`) does not run, and the verdict can differ. List the variable in `env`, or run
+  here (`DVITEST_LOCAL=1`).
+- A FILE READ OUTSIDE THE TREE BY A PLAIN PATH: `fs.readFileSync('../../shared/data.json')`, or a
+  module that vitest leaves to node (externalized) required from outside the tree. The target
+  reads its own file at that place, or none, and the module net does not see it. Move the file
+  into the repository, or run here.
+- A PACKAGE FROM OUTSIDE THE TREE, BY A FORM BEYOND WHAT THE LOCKFILE NAMES: an unusual package
+  manager setting, a brace set that spans a `/`, or a rare spec form. Item 6 reads the lockfile and
+  the manifests for the forms the package managers write, not every form they accept.
+- NODE FLAGS GIVEN BEFORE THE VITEST ENTRY (`node --expose-gc node_modules/.bin/vitest`) are not
+  passed: the target runs `node` with the vitest entry and the arguments after it.
+- A FILE GIT IGNORES BECAUSE IT IS GENERATED (built JavaScript, generated code): a test that
+  imports it runs on the target against the target's own build of it, made by your `install`
+  command, which can differ from yours. For a project that generates files, a run here and a run
+  there of the same commit (a parity run) is the proof.
+
+### What a target gets
+
+- The tree as it is now, as ONE list that git makes: the tracked files that are in the tree
+  (uncommitted changes included; a deleted file is not sent) and the untracked files git does not
+  ignore. Never an ignored file, never `.git`. The list is copied into a folder of its own, that
+  copy is what the send check reads, and that copy is what the transport sends: nothing else of
+  the tree. A link is sent as a link, and one that breaks the link rule keeps the run here (item 4
+  of the supported shape): what a link points to outside the tree is never sent. A link that
+  changed between that check and the copy keeps the run here too.
+- A NESTED git repository or a SUBMODULE that git does not ignore keeps the run here (this
+  version sends none; one line names its path). One inside an ignored folder is not sent and does
+  not stop the run.
+- The git history, as far as it is shared already, and ONE snapshot commit: the history that is
+  on the default branch's remote ref, plus one commit made from the scanned copy (its tree is the
+  tree that is sent), on top of the merge base of HEAD and that ref. Both are pushed (`git push`
+  over the same ssh) into a repository dvitest keeps on the target, and `.git` is rebuilt from
+  it. The push goes from a repository dvitest owns in its cache folder (the remote ref's history
+  is packed into it from your repository by your own git, by sha, with no tags; the snapshot is
+  made there, only after the send check passed: a refused run leaves nothing in it), never
+  from your repository. The packing step (`git pack-objects`, run in your repository as your git)
+  reads your repository's config, as every git command there does; it runs no hook. Apart from that step: your hooks, tags, notes, `push.*`, `remote.*` and `url.*` settings and your
+  global git config play no part in what is pushed, and nothing is written into your `.git`.
+  On the target: HEAD is the snapshot, on the same branch name (detached, when HEAD is detached here); the default branch is `origin/<name>` at the
+  real remote sha, so `git diff origin/main...HEAD` names the same files as here. No commit that
+  is not pushed leaves this machine, so a secret in one (committed and then removed) does not
+  either. What tests see differs from here:
+  - commits that are not pushed are ONE commit: a test that reads their messages, or their
+    authors, sees the snapshot's message and its fixed identity, `dvitest <dvitest@localhost>`,
+    as author and committer;
+  - the tree is clean: uncommitted and untracked files are in the snapshot, so `git status`
+    shows nothing;
+  - with no remote ref (or no history in common with it), there is no history at all: the
+    snapshot has no parent;
+  - the time of every file is made up: it is derived from the file's content (its blob id), not
+    the time here, so a test that reads a file's modification time sees another time.
+  The tree is in the run's folder on the target under the same folder name as here (vitest names
+  a project that has no name after its folder), and the run's TMPDIR is a fresh folder beside it
+  (`.dvitest-tmp`), which goes with the run folder.
+  The list of what was sent travels in `.dvitest-run/` at the top of the tree: on an `rtest`
+  target, a repository whose ignore rules match `.dvitest-run/` is not ready (rtest would leave the
+  list out), so the run moves, and runs here.
+  A clean tree that is on the remote branch already is sent as that commit, with no snapshot.
+  The repository on the target belongs to dvitest: one made by an older dvitest (which pushed
+  HEAD with all its history) is removed and made again, and so is one of the other object format
+  (a sha256 checkout gets sha256 repositories there). Set `history: false` on a target to
+  skip the history.
+- An environment made ONLY from an allowlist: `TZ`, `LANG`, `LC_ALL`, `NO_COLOR`, `FORCE_COLOR`,
+  `TERM`, the names in `env`, and a target's own fixed `env` values. A name that looks like a
+  credential (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`, `COOKIE`, `SESSION`) is
+  refused, also when it is listed: the config fails to load and names it, never its value. Each
+  VALUE goes through the same content scan as the files: a value that looks like a credential (a
+  password in a URL, a token) keeps the run here, and the line and the journal row name the
+  variable and the rule, never the value. A transport may add its own (rtest sets its cache
+  folders). `CI` is always this machine's: set to the same value, or unset when it is unset here
+  (also when the target sets it, as rtest's server does), because a config may pick its files from
+  it, and vitest acts on it too. vitest also counts a CI provider's variable as CI (`BUILDKITE`,
+  `JENKINS_URL`, `GITHUB_ACTIONS`, ...): each one that is not set here is unset on the target, and
+  what vitest derives from CI is passed from here: `allowOnly` (a `.only` passes or fails as here)
+  and the snapshot update mode (a new snapshot is written or fails as here).
+- Nothing else of this machine's environment travels: `ssh`, `rsync`, the history push and the
+  rtest client are started with only `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `SSH_AUTH_SOCK`
+  and `XDG_RUNTIME_DIR`, so an ssh config that sends variables (the stock `SendEnv LANG LC_*`)
+  has none to send. An `IdentityAgent` in your ssh config still works.
+- Values can still be seen by other users of either machine: rtest passes the script (and so the
+  values) as a command-line argument, which `ps` shows here and on the target. The ssh transport
+  sends the script over the connection into a file only the user can read, so on the target it is
+  not in an argument list. Never list a variable whose value is a secret.
+- The project's `install` command, run in the folder vitest was started from.
+
+### The send check
+
+Before anything is sent, dvitest scans every file of the copy whose BYTES are NOT on the remote
+branch yet: the bytes of each copy, the bytes that are sent, are compared with the file at the
+same path in the merge base of HEAD and the default branch's remote ref, so a commit that is not
+pushed yet, what is staged or changed, files git is told not to look at (`assume-unchanged`,
+`skip-worktree`) and every untracked file are scanned, as they were copied. A checkout that differs
+from what git stores (CRLF line ends, a clean filter) is scanned too, and the strings it shares with
+the remote ref do not count (below). The one exception: a file whose blob on the remote branch is a
+Git LFS pointer to exactly its bytes (the pointer's sha256 and size are theirs) is the remote's own
+object, and is not scanned. When a filter changes the bytes, the stored form (the snapshot's blob)
+is scanned too. A file that is on the remote branch already is shared already, and is not scanned.
+With no remote ref, or no history in common with it, EVERY file is scanned, committed ones too, and
+one line says so. A file in UTF-16 is read as UTF-16 too.
+
+A file with a `filter` attribute other than `lfs` (git-crypt, a redacting filter) keeps the run
+here, whatever it holds: its plain text is what would be sent, and a secret in a form no pattern
+knows would leave in clear. One line names the file and the attribute.
+
+A PARTIAL clone (`--filter=blob:none` and the like) keeps the run here, and one line says so: the
+check needs every blob of the remote ref's history to know what is shared already. Use a full clone.
+Every git command dvitest runs in your repository ignores grafts and replace refs, and the merge
+base must be an ancestor of the remote sha by its real parents, or the run stays here. It gets no
+`GIT_*` variable of the process that started vitest but your own: `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM` (which files hold your config), and
+`GIT_CEILING_DIRECTORIES` and `GIT_DISCOVERY_ACROSS_FILESYSTEM` (where git looks for a repository).
+Config an outer `git -c` puts in the environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) does
+not apply. It reads attributes from the work
+tree (`GIT_ATTR_SOURCE` and `attr.tree` do not apply), so a run started from a git hook sees your
+repository as git does, and no setting can hide a filter attribute.
+A repository another user owns runs remotely when your git trusts it (`safe.directory`); when it
+does not, the line says that git refuses it.
+
+A scanned file with a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.netrc`, `.pgpass`, `credentials*`,
+`*secret*`, `*token*`) keeps the run here. Its CONTENT is read whole, and every string in it that
+looks like a credential (a private key block, a GitHub, GitLab, Slack, npm, Stripe or Google
+token, an AWS key id, a JSON web token, a password in a URL, an assigned secret) is checked: a
+string that is somewhere in the history of the remote ref already (a fake token in a test
+fixture, also one copied into a new file) is shared already, and does not count; a NEW one keeps
+the run here. With no remote ref, every one counts. One line names the file and the rule, never
+the value. The strings of the remote ref are kept as sha256 hashes, never as values, in a file
+only you can read in dvitest's cache folder; the first run that needs it reads the whole history
+once, later runs read only what the remote ref gained. A cache file that cannot be read or
+written, or that others could change, makes every string count, and the line says why. Ignore
+the file in `.gitignore`, or move it out of the tree. A file over 8 MB is not scanned, and keeps
+the run here too. rtest is given the folder that holds the copy (and nothing else), so it reads no
+`.rtestignore` of the tree. Before rtest is called, dvitest asks git in that folder, the way rtest
+asks it, which files it ignores: an ignore file that git ignores
+itself is not sent, and can un-ignore a file here that the copy then ignores. Anything listed
+keeps the run off an rtest target, and the line names the files; track that ignore file, or run
+here.
+
+EVERYTHING ELSE THAT GOES TO A TARGET is scanned the same way, before any call to a target: the
+whole script it runs (the install command, the command-line arguments, the branch name, the
+`requires` values, the allowed variables), the list of the sent paths, and the target's own
+settings a transport passes on (host, folders, ssh words). And every program a built-in transport
+starts (ssh, rsync, git push, the rtest client) is scanned as it would be started: its whole
+command line (the top's folder name and the folder you start in are in it), what is written to its
+stdin, the folder it starts in, and the variables set for it. The whole run is checked that way
+before its first call, so a match starts nothing. A match keeps the run here, and the line names
+the part and the rule, never the value.
+
+rtest keeps a mirror of what it was sent on its server after the run, so this check is the only
+wall against what is sent; the tree check (above) is the wall against what the mirror keeps.
+
+### The slot and the journal
+
+A remote run takes ONE slot, in the target's own queue (the run on the target is admitted there,
+with its own spec count), and none here: this machine only merges the result into your reporters
+(vitest's `--merge-reports`, started by the plugin), so no globalSetup and no test worker runs
+here. A run on a target never goes on to another target.
+
+Every remote run writes ONE row here, `remote: "<target>"`, with its file count (`specs`), your
+`annotate` fields and `resultS` (from the route decision to the result here), and no hold row.
+Your `policy` is asked for EACH target before anything is sent to it, with `ctx.target` set. A
+target it refuses gets nothing, and the next target is asked; when every target is refused, the run
+is refused (one `refused` row), and nothing leaves. On the target, the policy is asked again, as
+for a local run there (`DVITEST_ROLE=target` is set). The file count the route and the policy see
+is counted before the plugins after dvitest() have run.
+
+A run whose test files differ between here and the target is RED: the files the target ran (its
+report) must be the files vitest resolved here, after the filters and `--shard`, and one line names
+up to three files each way. A config that picks its files from a variable the target does not get
+does this (list the variable in `env`, or run here with `DVITEST_LOCAL=1`), and so does a plugin
+after dvitest() that changes which files run.
+
+If a vitest version ran the run here although the plugin redirected it into the merge, the row
+says `redirectFailed: true` and one line says so.
+
+### Failures
+
+- A target that does not answer within 30 s is parked for 10 minutes (`health: { answerMs,
+  parkMs }`). The park list is a file in `DVITEST_CACHE_DIR`, else `$XDG_CACHE_HOME/dvitest`,
+  else `~/.cache/dvitest`, shared by every project; a target is parked by its destination (its
+  transport, `host` and `ssh` words), so another project's target of the same name on another
+  machine, or one whose host changed, is not parked with it.
+- A run moves to the next target, and then runs here, ONLY BEFORE IT STARTED on a target: not
+  reachable, not ready (a missing tool or Node.js version from `requires`), the history or the
+  install failed. Each move says why in one line. The run has started once the target's queue
+  admitted it.
+- Once it started there is no automatic retry, on any target: a retry hides flaky tests.
+- A target that stops answering after the run started (it froze, the network went) ends the run
+  RED: every ssh connection sends a keepalive every `answerMs / 3` (at least 1 s) and gives up
+  after three missed, so the run ends within `4 × answerMs / 3` of the last answer (40 s with the
+  default 30 s), and the target is parked. Every connection is a new one, with
+  `ControlMaster=no` and `ControlPath=none`: a connection shared by your ssh config
+  (`ControlMaster auto`, `ControlPersist`) keeps the keepalive of the call that made it, or none,
+  and would wait for a frozen target forever. Its connect is bounded by `answerMs` too. These options
+  come first on every ssh line, before your own `ssh` words and before any config file: OpenSSH
+  takes the first value of an option, so your ssh config (`ControlMaster`, `ControlPath`,
+  `ServerAliveInterval 0`) cannot undo them. `-S` and `-M` are the exception (they set their value
+  each time), so they are not allowed in `ssh` (the supported shape, item 7). In the same way,
+  `ForwardAgent=no` and `ClearAllForwardings=yes` come first: your agent and your ports are never
+  forwarded to a target, whatever your ssh config says (a shared target could use your agent
+  while a run is there).
+- A run whose exit code or report does not come back (no report, a report that does not parse,
+  a report of another vitest version, a lost connection) is RED and names the target. A target
+  that exits non-zero with a report that has no failure is RED too.
+- The transport's own status counts, also when a whole report came back: a lost connection (ssh's
+  255; the target is parked) or a timeout is RED, and so is any other non-zero status when the
+  run's own exit code is 0. A transport that fails with an error moves the run before it started,
+  and makes it RED (naming the target) after.
+- The target's run folder is removed when the run ends. At the next start, the ssh transport
+  removes a run folder whose run is gone, and one that never started (the connection was lost
+  after the sync) once it is an hour old; rtest's own janitor does the same for rtest.
+- Here, the staged copy and the temp folders are removed on every path: a result, a red result,
+  an error, Ctrl-C.
+- Every folder dvitest makes is private (mode 0700, whatever the umask), here and on the target:
+  here the staged copy, the history repository and the other files in its cache folder, and its
+  temp folders; on the target the runs folder (ssh), the run folder, its temp folder, the run's `.git` and result folder, and the
+  history repository (made with `--shared=0600`, so the folders a push adds are private too). A
+  copied file keeps its own mode inside them. One made by an older dvitest is closed again, or
+  made again (the history repository on a target). The queue folder is not: it may be shared on
+  purpose (one budget for every run on the machine), and holds no copy of your files.
+- Ctrl-C closes the connection to the target, which then stops the run's processes there; this
+  process waits for its transport to end (not for the target to report back) and exits with 130.
+
+### Transports
+
+- `rtest`: the `rtest` client (or `rtest: '/path/to/rtest'`) syncs the staged copy and runs the
+  run behind the server's own queue. `host` is its `-H` destination; `ssh: ['ssh', '-p', '2222']`
+  becomes its `RTEST_SSH`, with the keepalive options added and rtest's connection sharing off
+  (`RTEST_NO_MUX=1`). rtest splits `RTEST_SSH` on spaces, so no word of `ssh` may hold one (the
+  config check refuses it). The staged copy is at the same path from run to run (one per run at once),
+  so the server keeps one mirror per such path. The history goes to `/work/caches/dvitest/git/`
+  on the server.
+- `ssh`: rsync sends the staged copy into `dir` (default `~/.dvitest/runs`) and the run runs there
+  in a process group of its own. The target needs bash, git, rsync, tar and Node.js.
+- An object with `probe(target, { answerMs, signal })` and `run(request)` is a transport too (see
+  `Transport` in the types).
+
+Not yet: `dvitest targets --check`, a remote run from `dvitest run` without the plugin in the
+config, `vitest related`, `--changed` and `--last-failed` on a target (the selection made here would
+have to go with the run), a shallow or partial clone, and a run split across targets.
 
 ## Known differences from the default pool
 
