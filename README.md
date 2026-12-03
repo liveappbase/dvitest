@@ -628,6 +628,30 @@ dvitest starts never loads dvitest's pool again. In `plugins: [...]` it changes 
 the queue in its nested form: the run takes no slot of its own and is journaled as inherited,
 and a policy still runs for it.
 
+## Releasing (maintainers)
+
+1. Merge the release PR: the new `version` in `package.json` and a `## <version>` heading in
+   `CHANGELOG.md`.
+2. `npm run release`: a dry run. It fetches and releases `origin/main`, never your working tree
+   or branch. It refuses when the registry already has the version, the changelog has no heading
+   for it, the tag `v<version>` is on another commit, a check run on the commit is not green
+   (read with `gh` when it is installed), or `npm whoami` fails. Then it builds in a fresh temp
+   folder from `git archive` and checks the tarball: `dist/` plus README.md, LICENSE and
+   package.json, with `dist/bin/dvitest.js`.
+3. `npm run release -- --publish`: the same, then it asks for a yes, runs `npm publish` in that
+   folder (npm asks for your one-time password there), pushes the tag `v<version>` and waits
+   until the registry lists the version with its `dvitest` bin and the same shasum.
+
+The temp folder is not deleted; its path is printed. To rehearse a release before the PR is
+merged, `RELEASE_REF=<branch> npm run release` builds that branch instead; CI is not enforced
+there, and `--publish` refuses any commit that is not `origin/main`. It also refuses a
+prerelease version.
+
+If a release stopped halfway (the registry has the version, but the tag `v<version>` is not on
+origin), run `npm run release` again. It builds `origin/main` and, only when that packs to the
+bytes the registry holds, prints the `git tag` and `git push` lines for it;
+`npm run release -- --publish` pushes the tag after a yes.
+
 ## Licence
 
 MIT
