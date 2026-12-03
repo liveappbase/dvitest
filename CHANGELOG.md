@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Queue
+
+- A waiting run names a status command that reads the queue folder it waits in. For a folder that is not the default one, the long-wait, overflow and "nothing left" lines now name `DVITEST_QUEUE_DIR=<folder> dvitest status`, not a plain `dvitest status` (which reads the default folder and showed an idle queue). A new option, `queue.statusCommand` (and `statusCommand` in `admit()`), names a command of the caller's own instead. The default folder keeps the text it had.
+- A fast lane that cannot be created or opened for want of permission (a `slots` folder made in advance that the run cannot write, a read-only file system) is skipped: the small run waits for a normal slot like a big run, and takes the overflow slot at the bound. Before, it ran unqueued with no cap. A normal slot that cannot be opened is still a bypass, as before.
+
 ## 0.2.0
 
 Remote runs: a whole run can go to another machine (a target) and its result comes back to your own reporters.
