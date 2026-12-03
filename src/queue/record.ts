@@ -93,16 +93,18 @@ export interface HoldRecord {
 const admitsFile = (dir: string): string => join(dir, 'admits.jsonl')
 const holdsFile = (dir: string): string => join(dir, 'holds.jsonl')
 
-/** The one construction every journal write goes through. */
-function append(file: string, dir: string, r: AdmitRecord | HoldRecord): void {
+/** The one construction every journal write goes through. True when the row landed. */
+function append(file: string, dir: string, r: AdmitRecord | HoldRecord): boolean {
   // NEVER A RELATIVE PATH: a relative queue folder would give every working directory its own
   // private journal, mistaken for the machine-wide one.
-  if (!isAbsolute(dir)) return
+  if (!isAbsolute(dir)) return false
   try {
     mkdirSync(dir, { recursive: true })
     appendFileSync(file, `${JSON.stringify(r)}\n`)
+    return true
   } catch {
     /* never fails the admission, or the release, it describes */
+    return false
   }
 }
 
@@ -156,9 +158,10 @@ export interface AdmitParts {
 
 /**
  * THE one admission row builder: every row of admits.jsonl is written here. Returns the row's
- * `ts` and time, so a hold row can join on it. Never throws.
+ * `ts` and time, so a hold row can join on it, and whether the row landed (`written`: false when
+ * the append failed or `dir` is relative, and then no row carries that `ts`). Never throws.
  */
-export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: number } {
+export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: number; written: boolean } {
   const at = p.at ?? Date.now()
   const ts = new Date(at).toISOString()
   let load1 = p.load1
@@ -200,8 +203,8 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
         }),
     ...extraFields(p.fields),
   }
-  append(admitsFile(dir), dir, r)
-  return { ts, at }
+  const written = append(admitsFile(dir), dir, r)
+  return { ts, at, written }
 }
 
 /** Called by a release, AFTER the slot is given back. Never throws. */

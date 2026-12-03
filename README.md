@@ -185,8 +185,10 @@ watch run.
 The queue itself is also exported, for a tool that wants to hold a slot around other work:
 `import { admit, queueConfig } from '@liveapp/dvitest/queue'`.
 `admit()` resolves an `Admission`: the slot it holds (`slot`, `index`, `fd`), `release()`, and
-`ts`, the `ts` of the row it wrote to `admits.jsonl` (that row's `pid` is `process.pid`; `ts` is
-null when the wait was aborted and no row was written). The entry also exports the slot lock
+`ts`, the `ts` of the row it wrote to `admits.jsonl` (that row's `pid` is `process.pid`). `ts` is
+null when no row was written: the wait was aborted, or the journal could not be written (the
+admission is otherwise the same). `<pid>@<ts>` is not unique: two admissions by one process in the
+same millisecond have the same `ts`. The entry also exports the slot lock
 (`acquireSlot`, `slotHolders`, `FAST_SLOT`), the budget (`slotBudget`, `effectiveCpus`,
 `CEILING`), the journals (`recordAdmit`, `readAdmits`, `readHolds`, `statsReport`), the waiters
 (`listWaiters`) and `statusReport`.

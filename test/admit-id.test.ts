@@ -2,14 +2,19 @@
 // holder (`<pid>@<ts>`) can name an admission without reading the journal back. The cells read
 // admits.jsonl itself: the returned `ts` must be the one in the row admit() appended, and two
 // admissions must carry two values, each matching its own row. A row's `pid` is process.pid.
-import { readFileSync } from 'node:fs'
+// A row that did not land (the append failed) gives `ts: null`, with the admission unchanged.
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { admit } from '../src/queue/index.js'
 import { cleanupFixtures } from './support/fixture.js'
-import { queueDir, sleep } from './support/queue.js'
+import { holder, killChildren, probe, queueDir, sleep, slotFile } from './support/queue.js'
 
+afterEach(killChildren)
 afterAll(cleanupFixtures)
+
+/** root ignores a folder's mode, so a read-only folder cannot be made for it */
+const isRoot = process.getuid?.() === 0
 
 const quiet = { heartbeatMs: 60_000, pollMs: 50, onLine: () => {} }
 
@@ -65,12 +70,14 @@ describe("admit() returns its row's ts", () => {
     second.release()
   })
 
-  it('a bypassed admission returns the ts of its bypass row', async () => {
+  it("a bypassed admission returns the ts of its bypass row, at the caller's clock", async () => {
     const dir = queueDir()
+    const at = Date.parse('2002-03-04T05:06:07.891Z')
     const a = await admit({
       dir,
       budget: 1,
       ...quiet,
+      now: () => at,
       acquire: () => {
         throw new Error('the queue is broken')
       },
@@ -78,7 +85,21 @@ describe("admit() returns its row's ts", () => {
     const written = rows(dir)
     expect(a.bypassed).toBe(true)
     expect(written).toHaveLength(1)
+    expect(written[0]?.ts).toBe('2002-03-04T05:06:07.891Z')
     expect(a.ts).toBe(written[0]?.ts)
+  })
+
+  it("an overflow admission (past the bound) returns the ts of its row, at the caller's clock", async () => {
+    const dir = queueDir()
+    await holder('dvitest', dir, { budget: 1 })
+    const at = Date.parse('2003-04-05T06:07:08.912Z')
+    const a = await admit({ dir, budget: 1, maxWaitMs: 0, ...quiet, now: () => at })
+    const written = rows(dir)
+    expect(a.slot).toBe('overflow')
+    expect(written).toHaveLength(1)
+    expect(written[0]).toMatchObject({ ts: '2003-04-05T06:07:08.912Z', forced: 'wait', slot: 'overflow' })
+    expect(a.ts).toBe(written[0]?.ts)
+    a.release()
   })
 
   it('an aborted admission wrote no row and returns a null ts', async () => {
@@ -89,5 +110,45 @@ describe("admit() returns its row's ts", () => {
     expect(a.aborted).toBe(true)
     expect(rows(dir)).toHaveLength(0)
     expect(a.ts).toBeNull()
+  })
+})
+
+describe('a row that did not land gives a null ts', () => {
+  it('admits.jsonl is a folder: the slot is still held and released, and ts is null', async () => {
+    const dir = queueDir()
+    mkdirSync(join(dir, 'admits.jsonl'), { recursive: true })
+    const a = await admit({ dir, budget: 1, ...quiet })
+    expect(a.bypassed).toBe(false)
+    expect(a.slot).toBe('normal')
+    expect(probe(slotFile(dir, 'slot-0'))).toBe('held')
+    expect(a.ts).toBeNull()
+    a.release()
+    expect(probe(slotFile(dir, 'slot-0'))).toBe('free')
+  })
+
+  it.skipIf(isRoot)('a read-only queue folder: a bypass, no row file, and ts is null', async () => {
+    const dir = queueDir()
+    chmodSync(dir, 0o555)
+    try {
+      // the precondition: this folder really refuses a write, or the cell measures nothing
+      expect(() => accessSync(dir, constants.W_OK)).toThrow()
+      const a = await admit({ dir, budget: 1, ...quiet })
+      expect(a.bypassed).toBe(true)
+      expect(existsSync(join(dir, 'admits.jsonl'))).toBe(false)
+      expect(a.ts).toBeNull()
+    } finally {
+      chmodSync(dir, 0o755)
+    }
+  })
+
+  it('CONTROL: the same folder writable gives the row and its ts', async () => {
+    const dir = queueDir()
+    chmodSync(dir, 0o755)
+    const a = await admit({ dir, budget: 1, ...quiet })
+    const written = rows(dir)
+    expect(a.bypassed).toBe(false)
+    expect(written).toHaveLength(1)
+    expect(a.ts).toBe(written[0]?.ts)
+    a.release()
   })
 })
