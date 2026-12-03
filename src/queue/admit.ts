@@ -72,6 +72,13 @@ export interface Admission {
   /** The locked descriptor; -1 when none is held. */
   fd: number
   /**
+   * The `ts` of the row this admission wrote to admits.jsonl, byte for byte; null when no row
+   * landed (an abort, or a journal that could not be written: the admission itself is unchanged).
+   * That row's `pid` is this process's `process.pid`. Millisecond resolution: two admissions by
+   * one process in the same millisecond share it.
+   */
+  ts: string | null
+  /**
    * Gives the slot back, then writes ONE hold row. The slot goes first: a slow or failing write
    * must never keep a slot that every waiter is behind. A second call writes no second row.
    */
@@ -143,11 +150,11 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
     }
   }
   const say = (line: string): void => guarded(() => opts.onLine(line), undefined)
-  const aborted = (): Admission => ({ bypassed: false, aborted: true, waitedMs: now() - started, slot: null, index: -1, fd: -1, release: () => {} })
+  const aborted = (): Admission => ({ bypassed: false, aborted: true, waitedMs: now() - started, slot: null, index: -1, fd: -1, ts: null, release: () => {} })
 
   // THE LAST WORD ON AN ABORT comes after every callback that can still abort, and before the
   // row. Returns the row's time when it was written; the hold row joins on its `ts`.
-  const journal = (bypassed: boolean, waitedMs: number, slot: SlotKind | null, forced?: 'wait'): { ts: string; at: number } | null => {
+  const journal = (bypassed: boolean, waitedMs: number, slot: SlotKind | null, forced?: 'wait'): { ts: string; at: number; written: boolean } | null => {
     const load1 = guarded(probeLoad, Number.NaN)
     if (cancelled()) return null
     return recordAdmit(opts.dir, {
@@ -166,8 +173,9 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   // ONE LINE PER BYPASSED RUN; when a slot FILE is the cause it names the file and the fix.
   const bypass = (cause: string, waitedMs: number, fix?: string): Admission => {
     say(`dvitest: admission bypassed (${cause}) — running unqueued${fix === undefined ? '' : `. ${fix}`}`)
-    if (journal(true, waitedMs, null) === null) return aborted()
-    return { bypassed: true, aborted: false, waitedMs, slot: null, index: -1, fd: -1, release: () => {} }
+    const row = journal(true, waitedMs, null)
+    if (row === null) return aborted()
+    return { bypassed: true, aborted: false, waitedMs, slot: null, index: -1, fd: -1, ts: row.written ? row.ts : null, release: () => {} }
   }
 
   let announced = false
@@ -240,7 +248,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   const won = slot
   const kindOf: SlotKind = forcedAfter !== null ? 'overflow' : won.name === FAST_SLOT ? 'fast' : 'normal'
   const waitedMs = now() - started
-  let journaled: { ts: string; at: number } | null
+  let journaled: { ts: string; at: number; written: boolean } | null
   try {
     if (forcedAfter !== null) {
       // say what it does NOT mean: the queue did not give up; the machine is still bounded
@@ -270,6 +278,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
     slot: kindOf,
     index: won.index,
     fd: won.fd,
+    ts: admitted.written ? admitted.ts : null,
     release: () => {
       won.release()
       if (heldRowWritten) return
