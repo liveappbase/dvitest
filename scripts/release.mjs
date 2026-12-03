@@ -35,6 +35,7 @@ const POLL_FOR_MS = 180_000
 
 class Refusal extends Error {}
 const say = (line) => console.log(line)
+const lastLine = (text) => text.trim().split('\n').at(-1)
 
 function run(cmd, args, { cwd, input, raw = false } = {}) {
   const r = spawnSync(cmd, args, { cwd, input, maxBuffer: 256 * 1024 * 1024, encoding: raw ? undefined : 'utf8' })
@@ -121,7 +122,7 @@ async function main(argv) {
       const answer = run('gh', ['api', `repos/${where.owner}/${where.repo}/commits/${sha}/check-runs?per_page=100`])
       problems = checkRunsVerdict(JSON.parse(answer))
     } catch (e) {
-      problems = [`could not read the check runs: ${e.message.split('\n')[0]}`]
+      problems = [`could not read the check runs: ${lastLine(e.message)}`]
     }
     if (problems.length === 0) say('CI: every check run on the commit passed.')
     else if (onMain) throw new Refusal(`CI is not green on ${sha.slice(0, 7)}:\n  ${problems.join('\n  ')}`)
@@ -173,7 +174,7 @@ async function main(argv) {
       tagged = true
       say(`Tag ${tag} pushed at ${sha.slice(0, 7)}.`)
     } catch (e) {
-      say(`The tag was not pushed: ${e.message.split('\n')[0]}. Push it by hand: git push origin refs/tags/${tag}`)
+      say(`The tag was not pushed: ${lastLine(e.message)}. Push it by hand: git push origin refs/tags/${tag}`)
     }
   }
 
