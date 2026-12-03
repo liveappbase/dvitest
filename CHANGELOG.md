@@ -4,10 +4,10 @@
 
 Remote runs: a whole run can go to another machine (a target) and its result comes back to your own reporters.
 
-- `plugins: [dvitest({ targets })]` with an `rtest` or `ssh` transport. `DVITEST_TARGET=<name>` sends a run (`route: 'manual'`, the default); `route: 'auto'` sends a run only when every local slot is held. `requires` (traits, Node.js version, tools) picks a target. Watch mode, coverage, `-u`, `--ui`, browser and typecheck modes, nested runs and `DVITEST_LOCAL=1` always stay here.
+- `plugins: [dvitest({ targets })]` with an `rtest` or `ssh` transport. `DVITEST_TARGET=<name>` sends a run (`route: 'manual'`, the default); `route: 'auto'` sends a run when every local slot is held, or whatever the queue when the run needs a trait this machine lacks. `requires` (traits, Node.js version, tools) picks a target. Watch mode, coverage, `-u`, `--ui`, browser and typecheck modes, nested runs and `DVITEST_LOCAL=1` always stay here.
 - Before anything leaves, a send check scans every byte that is not on the remote branch yet (unpushed commits, staged, changed and untracked files) and every argument, script and setting given to the transport. A match keeps the run here, and one line names the part, never the value. A git filter other than LFS, a partial or shallow clone, and other shapes the target could not reproduce keep the run here with one line.
-- The target gets a snapshot of the tree plus the history it needs, a fresh `TMPDIR`, and only the listed environment variables. The run is admitted in the target's own queue; here it writes one journal row (`remote: "<target>"`).
-- A run whose test files differ between here and the target is red. A target that does not answer is parked for 10 minutes and the run stays here.
+- The target gets a snapshot of the tree plus the history it needs, a fresh `TMPDIR`, and from here only the listed environment variables (the target keeps its own environment). The run is admitted in the target's own queue; here it writes one journal row (`remote: "<target>"`).
+- A run whose test files differ between here and the target is red. A target that does not answer is parked for 10 minutes and the run moves to the next target, or stays here when none is left; a target that stops answering after the run has started makes the run red.
 - Not yet: `vitest related`, `--changed` and `--last-failed` on a target, and a run split across targets.
 
 ### Queue
