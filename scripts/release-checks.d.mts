@@ -29,3 +29,29 @@ export function publishedVerdict(
   shasum: string,
 ): 'ok' | 'missing' | 'no-bin' | 'shasum-mismatch'
 export function ownerRepo(url: string): { owner: string; repo: string } | null
+
+export interface Decision {
+  refusal: string | null
+  mode: 'new' | 'tag-missing'
+  onMain: boolean
+  enforceCi: boolean
+  tagAction: 'none' | 'push' | 'create-and-push'
+  notes: string[]
+}
+export function decide(facts: {
+  sha: string
+  mainSha: string
+  publish: boolean
+  version: string
+  registryHas: boolean
+  remoteTag: 'absent' | 'same' | 'other'
+  localTagSha: string | null
+}): Decision
+export function ciOutcome(decision: { enforceCi: boolean }, problems: string[]): 'pass' | 'refuse' | 'warn'
+export function recovery(facts: {
+  packument: Packument | null
+  version: string
+  sha: string
+  packShasum: string
+}): { proven: boolean; text: string }
+export function checkPublishDryRun(answer: Record<string, { shasum?: string }>, name: string, packShasum: string): string[]

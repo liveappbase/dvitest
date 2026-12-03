@@ -77,3 +77,64 @@ export function ownerRepo(url) {
   const m = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim())
   return m ? { owner: m[1], repo: m[2] } : null
 }
+
+/**
+ * What this run may do, from the facts read before anything is built: refuse, release a new
+ * version ('new'), or tag a version the registry already has but origin does not ('tag-missing').
+ */
+export function decide({ sha, mainSha, publish, version, registryHas, remoteTag, localTagSha }) {
+  const onMain = sha === mainSha
+  const prerelease = version.includes('-')
+  const tag = `v${version}`
+  const notes = []
+  const out = (refusal, mode = 'new') => {
+    const tagAction = remoteTag === 'same' ? 'none' : localTagSha === sha ? 'push' : 'create-and-push'
+    return { refusal, mode, onMain, enforceCi: onMain, tagAction, notes }
+  }
+  if (!onMain) notes.push('not origin/main: a rehearsal, so CI is not enforced and --publish is refused')
+  if (prerelease && !publish) notes.push(`${version} is a prerelease: --publish would refuse it`)
+  if (publish && !onMain) return out('--publish releases origin/main only, and this is another commit')
+  if (publish && prerelease) return out(`${version} is a prerelease, and this script publishes releases only`)
+  if (registryHas && remoteTag !== 'absent') {
+    return out(`the registry already has ${version}. Bump the version in package.json and CHANGELOG.md, merge that, then run this again.`)
+  }
+  if (remoteTag === 'other') return out(`tag ${tag} on origin points at another commit than ${sha.slice(0, 7)}`)
+  if (localTagSha !== null && localTagSha !== sha) {
+    return out(`the local tag ${tag} points at ${localTagSha.slice(0, 7)}, not ${sha.slice(0, 7)}`)
+  }
+  return out(null, registryHas ? 'tag-missing' : 'new')
+}
+
+/** What a CI verdict means for this run: problems refuse where CI is enforced, else only warn. */
+export function ciOutcome(decision, problems) {
+  if (problems.length === 0) return 'pass'
+  return decision.enforceCi ? 'refuse' : 'warn'
+}
+
+/**
+ * A version on the registry with no tag on origin: the commit is proven only when it packs to the
+ * bytes the registry holds, and only then are the tag lines given.
+ */
+export function recovery({ packument, version, sha, packShasum }) {
+  const tag = `v${version}`
+  const held = packument?.versions?.[version]?.dist?.shasum
+  const head = `the registry has ${version}, but tag ${tag} is not on origin`
+  if (typeof held === 'string' && held === packShasum) {
+    return {
+      proven: true,
+      text: `${head}. ${sha.slice(0, 7)} packs to the published bytes (shasum ${held}), so it is the released commit. Tag it with\n  git tag ${tag} ${sha}\n  git push origin refs/tags/${tag}\nor run \`npm run release -- --publish\` to have this script do it after a yes.`,
+    }
+  }
+  return {
+    proven: false,
+    text: `${head}, and this script cannot name the commit: ${sha.slice(0, 7)} packs to shasum ${packShasum}, the registry holds ${held ?? 'no bytes'} for ${version}. Find the commit that was published and tag it by hand.`,
+  }
+}
+
+/** Problems with `npm publish --dry-run --json`: it must publish the bytes that were packed and checked. */
+export function checkPublishDryRun(answer, name, packShasum) {
+  const entry = answer?.[name]
+  if (!entry) return [`npm publish --dry-run did not name ${name}`]
+  if (entry.shasum !== packShasum) return [`npm publish would send shasum ${entry.shasum}, not the checked ${packShasum}`]
+  return []
+}

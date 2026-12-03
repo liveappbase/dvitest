@@ -644,7 +644,13 @@ and a policy still runs for it.
 
 The temp folder is not deleted; its path is printed. To rehearse a release before the PR is
 merged, `RELEASE_REF=<branch> npm run release` builds that branch instead; CI is not enforced
-there, and `--publish` refuses any commit that is not `origin/main`.
+there, and `--publish` refuses any commit that is not `origin/main`. It also refuses a
+prerelease version.
+
+If a release stopped halfway (the registry has the version, but the tag `v<version>` is not on
+origin), run `npm run release` again. It builds `origin/main` and, only when that packs to the
+bytes the registry holds, prints the `git tag` and `git push` lines for it;
+`npm run release -- --publish` pushes the tag after a yes.
 
 ## Licence
 
