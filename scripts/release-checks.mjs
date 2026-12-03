@@ -122,12 +122,12 @@ export function recovery({ packument, version, sha, packShasum }) {
   if (typeof held === 'string' && held === packShasum) {
     return {
       proven: true,
-      text: `${head}. ${sha.slice(0, 7)} packs to the published bytes (shasum ${held}), so it is the released commit. Tag it with\n  git tag ${tag} ${sha}\n  git push origin refs/tags/${tag}\nor run \`npm run release -- --publish\` to have this script do it after a yes.`,
+      text: `${head}. ${sha.slice(0, 7)} packs to the published bytes (shasum ${held}), so it builds exactly what was published (a later commit that does not change the package counts too). Tag it with\n  git tag ${tag} ${sha}\n  git push origin refs/tags/${tag}\nor run \`npm run release -- --publish\` to have this script do it after a yes.`,
     }
   }
   return {
     proven: false,
-    text: `${head}, and this script cannot name the commit: ${sha.slice(0, 7)} packs to shasum ${packShasum}, the registry holds ${held ?? 'no bytes'} for ${version}. Find the commit that was published and tag it by hand.`,
+    text: `${head}, and this script cannot name the commit: ${sha.slice(0, 7)} packs to shasum ${packShasum}, the registry holds ${held ?? 'no bytes'} for ${version}. ${held ? 'Find the commit that was published and tag it by hand.' : `The registry lists ${version} but holds no bytes for it (it was unpublished): bump the version instead.`}`,
   }
 }
 

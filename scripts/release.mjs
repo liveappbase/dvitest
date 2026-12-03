@@ -204,7 +204,7 @@ async function main(argv) {
   if (!(await yes(`Publish ${NAME}@${version} from ${sha.slice(0, 7)}?`))) throw new Refusal('not published: the answer was not yes')
   const published = spawnSync('npm', publishArgs, { cwd: dir, stdio: 'inherit' })
   if (published.error || published.status !== 0) {
-    throw new Refusal(`npm publish failed (exit ${published.status}); no tag was made. If npm said E404 or E401, run \`npm whoami\` and \`npm login\`. If the version did reach the registry, run this again: it will tag it.`)
+    throw new Refusal(`npm publish failed (exit ${published.status}); no tag was made. If npm said E404 or E401, run \`npm whoami\` and \`npm login\`. If the version did reach the registry, run this again before main moves: it tags the commit when main still builds the published bytes.`)
   }
 
   let tagged = true
