@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.1
+
+Two queue fixes for a caller that keeps its own queue folder.
+
 ### Queue
 
 - A waiting run names a status command that reads the queue folder it waits in. For a folder that is not the default one, the long-wait, overflow and "nothing left" lines now name `DVITEST_QUEUE_DIR=<folder> dvitest status`, not a plain `dvitest status` (which reads the default folder and showed an idle queue). A new option, `queue.statusCommand` (and `statusCommand` in `admit()`), names a command of the caller's own instead. The default folder keeps the text it had.
