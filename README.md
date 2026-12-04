@@ -79,7 +79,10 @@ number of runs use the machine at full speed and makes the next run wait.
   until you end it. `dvitest status` names it.
 - THE FAST LANE: a small run (1 to 10 test files, counted from the files vitest resolved) takes
   a free slot, or else its own fast-lane slot, so it does not wait behind big runs. A run on the
-  fast lane gets at most 2 workers. A run that is not small never takes the fast lane.
+  fast lane gets at most 2 workers. A run that is not small never takes the fast lane. A fast
+  lane that this run may not create or open (a `slots` folder made in advance that it cannot
+  write, a read-only file system) is skipped: the small run waits for a normal slot, as a big
+  run does, and never runs unqueued.
 - WATCH MODE IS NOT QUEUED. A watch run takes no slot and starts at once. It gets at most 2
   workers on every run, also after a config edit restarts vitest, and it says so in one line.
   Each watch run writes one `admits.jsonl` row when it ends: `watch: true, unqueued: true`, its
@@ -119,12 +122,18 @@ Settings, each as an option or an environment variable (the option wins):
 | `queue.budget` | `DVITEST_QUEUE_SLOTS` | one per 8 effective CPUs, 1 to 4 |
 | `queue.maxWaitMs` | | 2 hours |
 | `queue.heartbeatMs` | | 30 s |
+| `queue.statusCommand` | | `dvitest status`, with `DVITEST_QUEUE_DIR` set when the folder is not the default |
 
 ```js
 plugins: [dvitest({ queue: { budget: 2 } })],
 ```
 
 Every run on the machine that should share one budget must use the same queue folder.
+
+A run that waits long names a command that shows the queue. For the default folder that is
+`dvitest status`; for any other folder it is `DVITEST_QUEUE_DIR=<folder> dvitest status`, so it
+reads the folder the run waits in. A tool that keeps its own queue folder and has its own status
+command can name it with `queue.statusCommand` (or `statusCommand` in `admit()`).
 
 See what the queue holds now, who waits, and the last 24 hours of waits:
 
@@ -191,7 +200,7 @@ admission is otherwise the same). `<pid>@<ts>` is not unique: two admissions by 
 same millisecond have the same `ts`. The entry also exports the slot lock
 (`acquireSlot`, `slotHolders`, `FAST_SLOT`), the budget (`slotBudget`, `effectiveCpus`,
 `CEILING`), the journals (`recordAdmit`, `readAdmits`, `readHolds`, `statsReport`), the waiters
-(`listWaiters`) and `statusReport`.
+(`listWaiters`), `statusReport`, and `defaultQueueDir`, the folder a plain `dvitest status` reads.
 
 ## Remote runs
 

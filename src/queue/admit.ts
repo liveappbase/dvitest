@@ -26,7 +26,8 @@
 // per-run latency, holds are minutes, and the journal records every wait, so starvation would
 // show as a fact.
 import { loadavg } from 'node:os'
-import { DEFAULT_MAX_WAIT_MS } from './config.js'
+import { resolve } from 'node:path'
+import { DEFAULT_MAX_WAIT_MS, DIR_ENV, defaultQueueDir } from './config.js'
 import { acquireSlot, FAST_SLOT, type Slot, type SlotKind } from './lock.js'
 import { extraFields, recordAdmit, recordHold, treeName, type Fields } from './record.js'
 import { enterWaiting, type WaiterTicket } from './waiters.js'
@@ -47,6 +48,11 @@ export interface AdmitOptions {
   label?: string
   /** A small run: it may take the fast lane. */
   small?: boolean
+  /**
+   * The command the waiting lines name to show the queue. Default: `dvitest status` when `dir` is
+   * the default folder, else that command with DVITEST_QUEUE_DIR set to `dir`, quoted for a shell.
+   */
+  statusCommand?: string
   /** Extra fields for both journal rows. They never replace a field of the queue's own. */
   fields?: Fields
   now?: () => number
@@ -117,7 +123,19 @@ const dur = (ms: number): string => {
   return h === 0 ? `${m}m` : m === 0 ? `${h}h` : `${h}h${m}m`
 }
 
-const STATUS = '`dvitest status`'
+/** A word a POSIX shell reads as itself; anything else is single-quoted. */
+const shellWord = (s: string): string => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`)
+
+/**
+ * The command the lines name, in backticks. A plain `dvitest status` reads the DEFAULT folder, so
+ * for a queue kept anywhere else it would show an idle queue while this run waits.
+ */
+function statusCommand(dir: string, given: string | undefined): string {
+  if (typeof given === 'string' && given.trim() !== '') return `\`${given}\``
+  const home = defaultQueueDir(process.env)
+  if (home !== '' && resolve(dir) === resolve(home)) return '`dvitest status`'
+  return `\`${DIR_ENV}=${shellWord(dir)} dvitest status\``
+}
 
 /**
  * Wait until this process may run, then return a handle that gives the slot back.
@@ -138,6 +156,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   const tree = treeName(process.cwd())
   const label = (opts.label ?? kind).slice(0, 120)
   const extra = extraFields(opts.fields)
+  const STATUS = statusCommand(opts.dir, opts.statusCommand)
 
   const cancelled = (): boolean => opts.signal?.aborted === true
   // a caller's callback that aborts and then throws has still said "stop"

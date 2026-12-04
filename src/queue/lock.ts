@@ -27,7 +27,11 @@
 //
 // THE FAST LANE is its own file, `<dir>/slots/fast-0`, beside the normal slots. A small run may
 // take it when every normal slot is busy; nothing else does. Another copy of this queue code that
-// predates the fast lane never sees fast-0, so it cannot take it.
+// predates the fast lane never sees fast-0, so it cannot take it. A fast lane that cannot be made
+// or opened for want of permission (a slots folder made in advance and not writable, a read-only
+// file system) is ABSENT: the small run waits for a normal slot like a big run. It is never a
+// bypass, which would run the small run unqueued and with no cap. A NORMAL slot that cannot be
+// opened is still a bypass: the queue then has no slot at all, and a wait would never end.
 import { fstatSync, ftruncateSync, mkdirSync, readSync, statSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { CEILING } from './budget.js'
@@ -150,9 +154,14 @@ export function unstamp(fd: number, path: string): void {
   }
 }
 
-function take(path: string, name: string, index: number, label: string | undefined, slots: string): Slot | 'contended' {
+/** The errnos that say "this process may not make or open the file": the fast lane is then absent. A full disk
+ * (ENOSPC, EDQUOT) is not in the set on purpose: it is a real fault, so it stays a loud bypass. */
+const NO_ACCESS = new Set(['EACCES', 'EPERM', 'EROFS'])
+
+function take(path: string, name: string, index: number, label: string | undefined, slots: string, absentIfNoAccess = false): Slot | 'contended' | 'absent' {
   const a = tryKernelLock(path, { create: true, mode: SLOT_MODE })
   if (a.kind === 'contended') return 'contended'
+  if (absentIfNoAccess && a.kind === 'damaged' && (a.at === 'mkdir' || a.at === 'open') && NO_ACCESS.has(a.code)) return 'absent'
   if (a.kind !== 'held') return { ...BYPASS, cause: slotRefusal(path, slots, a) }
   stampHolder(a.fd, label)
   let released = false
@@ -172,7 +181,8 @@ function take(path: string, name: string, index: number, label: string | undefin
 
 /**
  * Take a free slot: a normal one from `from` to `budget - 1`, then (with `fast`) the fast lane.
- * `null` when all of them are held, or a BYPASS when the queue itself cannot be used.
+ * `null` when all of them are held (a fast lane this process may not open counts as held), or a
+ * BYPASS when the queue itself cannot be used.
  *
  * It FAILS OPEN, in one place: an error that is not "someone else holds this" gives a bypass,
  * never a refusal or a throw. A queue that answered "busy" for an unwritable folder would make
@@ -190,11 +200,11 @@ export function acquireSlot(dir: string, o: LockOptions): Slot | null {
   const first = Number.isFinite(o.from) ? Math.max(0, Math.floor(o.from as number)) : 0
   for (let i = first; i < Math.floor(o.budget); i++) {
     const got = take(slotPath(dir, i), `slot-${i}`, i, o.label, slots)
-    if (got !== 'contended') return got
+    if (got !== 'contended' && got !== 'absent') return got
   }
   if (o.fast === true) {
-    const got = take(fastPath(dir), FAST_SLOT, -1, o.label, slots)
-    if (got !== 'contended') return got
+    const got = take(fastPath(dir), FAST_SLOT, -1, o.label, slots, true)
+    if (got !== 'contended' && got !== 'absent') return got
   }
   return null
 }
