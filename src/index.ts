@@ -3,9 +3,38 @@ import type { PoolOptions, PoolRunnerInitializer, PoolWorker } from 'vitest/node
 import { fileURLToPath } from 'node:url'
 import { queuePlugin, rootTargetsUnread, tracker, type QueuePluginOptions } from './plugin.js'
 import { CHILD_ENV } from './queue/config.js'
+import { checkRemoteOptions } from './remote/config.js'
+import { mergeMachineTargets } from './remote/machine.js'
 export type { QueuePluginOptions, QueueSeam, Decision, SeamContext } from './plugin.js'
 export type { QueueOptions } from './queue/config.js'
 export type { HealthOptions, RemoteOptions, Requires, Route, Target, Transport, TransportResult, TransportRun } from './remote/types.js'
+import type { Route } from './remote/types.js'
+
+/** The remote options this dvitest has, by name: a config uses one only when its installed dvitest
+ *  names it here. */
+export const REMOTE_FEATURES: readonly string[] = Object.freeze(['machineTargets', 'maxFiles', 'traitsFor', 'localOnly', 'pathPrepend', 'targetEnv'])
+
+/** What a dvitest() resolved: its route, its targets (after the machine file), and which of the
+ *  project's run options are set. */
+export interface DvitestResolved {
+  route: Route
+  /** The machine file read for this project, or null when it did not opt in. */
+  machineFile: string | null
+  targets: { name: string; maxFiles: number | null; paused: boolean; from: 'project' | 'machine' }[]
+  install: boolean
+  traitsFor: boolean
+  localOnly: boolean
+}
+
+/** Where a dvitest() object keeps what it resolved (a global symbol: another copy of dvitest reads it). */
+const RESOLVED = Symbol.for('dvitest.resolved')
+
+/** THE SUPPORTED READ of what a dvitest() resolved, or null for an object dvitest() did not make. */
+export function readResolved(plugin: unknown): DvitestResolved | null {
+  if (plugin === null || typeof plugin !== 'object') return null
+  const r = (plugin as Record<symbol, unknown>)[RESOLVED]
+  return r === undefined ? null : (structuredClone(r) as DvitestResolved)
+}
 
 /** The built-in vitest worker a dvitest worker hands each test file to. */
 export type DvitestWorker = 'forks' | 'threads'
@@ -81,7 +110,22 @@ const isWorker = (v: unknown): v is DvitestWorker => v === 'forks' || v === 'thr
  * `worker` is not given, and refuses any other pool. Every call to `createPoolWorker` makes a new
  * vitest worker of the chosen kind.
  */
-export function dvitest(opts: DvitestOptions = {}): DvitestPlugin | DvitestWorker {
+export function dvitest(given: DvitestOptions = {}): DvitestPlugin | DvitestWorker {
+  // A CONFIG ERROR is said by the config check, as in 0.2.1, before the merge or anything else reads
+  // the project's targets
+  checkRemoteOptions(given)
+  // THE ONE MERGE POINT (remote/machine.ts): a project that says `machineTargets: true` gets this
+  // computer's machine targets here, before the merged list's config check (queuePlugin), the target
+  // count, the pool-form check, the root reporter and the route; every later step sees one list
+  const { opts, machineFile, fromMachine } = mergeMachineTargets(given)
+  const resolved: DvitestResolved = {
+    route: opts.route ?? 'manual',
+    machineFile,
+    targets: (opts.targets ?? []).map((t) => ({ name: t.name, maxFiles: t.maxFiles ?? null, paused: t.paused === true, from: fromMachine.has(t.name) ? 'machine' : 'project' })),
+    install: typeof opts.install === 'string' && opts.install.trim() !== '',
+    traitsFor: typeof opts.traitsFor === 'function',
+    localOnly: typeof opts.localOnly === 'function',
+  }
   const worker: string = opts.worker ?? 'forks'
   if (worker === 'vmForks' || worker === 'vmThreads') {
     throw new Error(
@@ -98,12 +142,14 @@ export function dvitest(opts: DvitestOptions = {}): DvitestPlugin | DvitestWorke
   // takes no slot, and the policy runs).
   if (process.env[CHILD_ENV] === '1') {
     const kind = worker as DvitestWorker
-    return {
+    const child: DvitestPlugin = {
       name: kind,
       config() {},
       configureVitest: queuePlugin(opts).configureVitest,
       createPoolWorker: (options: PoolOptions): PoolWorker => new WORKERS[kind](options),
     }
+    Object.defineProperty(child, RESOLVED, { value: resolved })
+    return child
   }
 
   /** The worker of each project, by project name, as the plugin's config hook found it. */
@@ -153,6 +199,7 @@ export function dvitest(opts: DvitestOptions = {}): DvitestPlugin | DvitestWorke
     },
   }
   Object.defineProperty(self, TARGETS, { value: targets })
+  Object.defineProperty(self, RESOLVED, { value: resolved })
   return self
 }
 

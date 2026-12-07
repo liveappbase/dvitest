@@ -42,6 +42,12 @@ export interface Target {
   history?: boolean
   /** The rtest client (default: `rtest` on the PATH). */
   rtest?: string
+  /** The most test files a run may have to go to this target: a run goes here only when the
+   *  test files vitest globs for it number 1 to maxFiles (an integer >= 1). Default: any. */
+  maxFiles?: number
+  /** A paused target is in no run's pool: an auto run never goes to it, and a DVITEST_TARGET run
+   *  that names it stays here with one line. */
+  paused?: boolean
 }
 
 /** Where a run goes. */
@@ -57,6 +63,10 @@ export interface HealthOptions {
 export interface RemoteOptions {
   /** The machines a run can go to. With none, every run is local. */
   targets?: Target[]
+  /** Add the targets of this computer's machine file (`DVITEST_TARGETS_FILE`, else
+   *  `~/.config/dvitest/targets.json`) after `targets`. Off by default: a project that does not
+   *  say so never reads the file. */
+  machineTargets?: boolean
   /**
    * `manual` (the default): a run goes to the target named by DVITEST_TARGET, and else runs
    * here. `auto`: a run goes to the first healthy target ONLY when every local slot is held (or
@@ -66,10 +76,23 @@ export interface RemoteOptions {
   /** The project's install command, run on the target in the folder vitest was started from. */
   install?: string
   /** The names of more variables a target run gets, on top of the base list. A name that looks
-   *  like a credential is refused, even when it is listed. */
+   *  like a credential is refused, even when it is listed. `HOME` and `PATH` are refused: they
+   *  are the target's own (see `pathPrepend`). */
   env?: string[]
+  /** Fixed variables (a literal value each) for every run on every target. A target's own `env`
+   *  value of the same name wins. A credential-like name, `HOME` and `PATH` are refused. */
+  targetEnv?: Record<string, string>
+  /** Folders put first on the target's PATH, before the preflight and the install: `~/<rel>` is
+   *  under the target's HOME, `<rel>` under the top of the sent tree. */
+  pathPrepend?: string[]
   requires?: Requires
   health?: HealthOptions
+  /** The traits a run needs from its test files (absolute module ids), on top of
+   *  `requires.traits`: a run goes only to a target that has them all. */
+  traitsFor?: (files: readonly string[]) => readonly string[] | Promise<readonly string[]>
+  /** A reason to keep a run here, from its test files (absolute module ids), or nothing: files
+   *  that must not leave this machine yet. */
+  localOnly?: (files: readonly string[]) => string | null | undefined | Promise<string | null | undefined>
 }
 
 /** One run on a target, as a transport gets it. */

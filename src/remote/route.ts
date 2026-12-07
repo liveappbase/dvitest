@@ -9,7 +9,9 @@
 // shape (shape.ts), checked with the others at the start of a remote run.
 //
 // MANUAL (the default): the target DVITEST_TARGET names, if it has the run's traits; with no
-// DVITEST_TARGET the run is local and says nothing. AUTO: only when every local slot is held, the
+// DVITEST_TARGET the run is local and says nothing. A DVITEST_TARGET no target has fails the run,
+// unless the project opted in to a machine file that is broken: then it stays here, quietly (the
+// file's own line says why). AUTO: only when every local slot is held, the
 // healthy targets with the run's traits, in order; a run that needs a trait this machine lacks
 // goes away whatever the queue. Auto is off until a project turns it on.
 import type { RemoteOptions, Target } from './types.js'
@@ -35,7 +37,8 @@ export interface RunShape {
   command: string | null
 }
 
-export type RouteChoice = { kind: 'local'; reason: string; quiet: boolean } | { kind: 'remote'; targets: Target[] }
+/** A local choice's `stay` is the journal's reason (`stayedHere`) for a run that could have gone. */
+export type RouteChoice = { kind: 'local'; reason: string; quiet: boolean; stay?: string } | { kind: 'remote'; targets: Target[] }
 
 export interface RouteDeps {
   env: Record<string, string | undefined>
@@ -44,9 +47,18 @@ export interface RouteDeps {
   /** Is a local slot free right now? Asked only on the auto route. */
   localSlotFree: () => Promise<boolean>
   isParked: (name: string) => boolean
+  /** The run's test files (absolute module ids), one per spec, as vitest globs them from the
+   *  command line's filters. Asked only when a rule reads them (maxFiles, traitsFor, localOnly). */
+  files?: () => Promise<readonly string[]>
 }
 
-const local = (reason: string, quiet = true): RouteChoice => ({ kind: 'local', reason, quiet })
+/** Set by the machine-file merge (machine.ts) on the options of a project that opted in and whose
+ *  machine file is broken: a DVITEST_TARGET no target has may be one of the file's, so the run
+ *  stays here (the file's own line said why) instead of failing. A global symbol: another copy of
+ *  dvitest reads it. */
+export const MACHINE_FILE_BROKEN = Symbol.for('dvitest.machineFileBroken')
+
+const local = (reason: string, quiet = true, stay?: string): RouteChoice => (stay === undefined ? { kind: 'local', reason, quiet } : { kind: 'local', reason, quiet, stay })
 
 export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: RouteDeps): Promise<RouteChoice> {
   const env = deps.env
@@ -58,6 +70,7 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   if (route === 'local' || targets.length === 0) return local('no remote route')
   const named = env.DVITEST_TARGET ?? ''
   if (named !== '' && !targets.some((t) => t.name === named)) {
+    if ((o as Record<symbol, unknown>)[MACHINE_FILE_BROKEN] === true) return local(`DVITEST_TARGET names "${named}", and the machine file is not used`)
     throw new Error(`dvitest: DVITEST_TARGET names "${named}", but the targets are: ${targets.map((t) => t.name).join(', ')}`)
   }
   // a run that cannot work as a merge, or needs this machine
@@ -77,19 +90,78 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   ]
   const stay = why.find(([c]) => c)
   if (stay !== undefined) return local(`${stay[1]} runs here`, named === '')
-  const need = o.requires?.traits ?? []
-  const fits = (t: Target) => need.every((x) => (t.traits ?? []).includes(x))
+  // THE RUN'S OWN FILES (globbed once, only when a rule reads them): its size, its traits, and
+  // whether it may leave at all
+  let globbed: readonly string[] | null = null
+  const runFiles = async () => (globbed ??= deps.files === undefined ? [] : await deps.files())
+  const unique = async () => [...new Set(await runFiles())]
+  const sized = (t: Target, n: number) => t.maxFiles === undefined || (n >= 1 && n <= t.maxFiles)
+  // THE TRAITS THE RUN NEEDS, asked only once paused and size leave a target that may take it: a
+  // run no target takes never runs traitsFor (it stays here quietly, whatever traitsFor would say)
+  let need = [...(o.requires?.traits ?? [])]
+  const needs = async (): Promise<RouteChoice | null> => {
+    if (o.traitsFor === undefined) return null
+    try {
+      const more = await o.traitsFor(await unique())
+      if (!Array.isArray(more) || more.some((x) => typeof x !== 'string')) throw new TypeError('it did not return a list of traits')
+      need = [...new Set([...need, ...more])]
+      return null
+    } catch (e) {
+      const why = `traitsFor failed (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`
+      return local(why, false, `traits: ${why}`)
+    }
+  }
+  const keepHere = async (): Promise<string | null> => {
+    if (o.localOnly === undefined) return null
+    try {
+      const r = await o.localOnly(await unique())
+      if (r === undefined || r === null || r === '') return null
+      return typeof r === 'string' ? r : 'localOnly did not return a reason or nothing'
+    } catch (e) {
+      return `localOnly failed (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`
+    }
+  }
+  const lacks = (t: Target) => need.filter((x) => !(t.traits ?? []).includes(x))
   if (route === 'manual') {
     if (named === '') return local('no DVITEST_TARGET')
     const t = targets.find((x) => x.name === named)!
-    if (!fits(t)) return local(`target "${named}" lacks ${need.filter((x) => !(t.traits ?? []).includes(x)).join(', ')}`, false)
+    if (t.paused === true) return local(`target "${named}" is paused`, false, 'paused')
+    if (t.maxFiles !== undefined) {
+      const n = (await runFiles()).length
+      if (!sized(t, n)) return local(`the run has ${n} test file${n === 1 ? '' : 's'}, and target "${named}" takes 1 to ${t.maxFiles}`, false, 'maxFiles')
+    }
+    const failed = await needs()
+    if (failed !== null) return failed
+    const missing = lacks(t)
+    if (missing.length > 0) return local(`target "${named}" lacks ${missing.join(', ')}`, false, `traits: ${missing.join(', ')}`)
+    const reason = await keepHere()
+    if (reason !== null) return local(reason, false, `localOnly: ${reason}`)
     return { kind: 'remote', targets: [t] }
   }
-  const pool = targets.filter((t) => fits(t) && !deps.isParked(t.name))
+  // THE AUTO ROUTE. First the run is fitted to the targets (paused, size, traits, localOnly): a run
+  // that fits none stays here, quietly unless it needs this machine to lack nothing it lacks
+  let fit = targets.filter((t) => t.paused !== true)
+  if (fit.length === 0) return local('every target is paused', true, 'paused')
+  if (fit.some((t) => t.maxFiles !== undefined)) {
+    const n = (await runFiles()).length
+    fit = fit.filter((t) => sized(t, n))
+    if (fit.length === 0) return local(`no target takes a run of ${n} test file${n === 1 ? '' : 's'}`, true, 'maxFiles')
+  }
+  const failed = await needs()
+  if (failed !== null) return failed
   const localFits = need.every((x) => deps.localTraits.includes(x))
-  // no target to try (every one parked, or none has the traits): a run on the auto route that may
-  // go says why it stays here
-  if (pool.length === 0) return local(need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', false)
-  if (localFits && (await deps.localSlotFree())) return local('a local slot is free')
+  const withTraits = fit.filter((t) => lacks(t).length === 0)
+  if (withTraits.length === 0) {
+    const none = need.filter((x) => !fit.some((t) => (t.traits ?? []).includes(x)))
+    const missing = (none.length > 0 ? none : need).join(', ')
+    return local(`no target has ${missing}`, localFits, `traits: ${missing}`)
+  }
+  const reason = await keepHere()
+  if (reason !== null) return local(reason, false, `localOnly: ${reason}`)
+  // Then the queue: a run that may run here (it needs no trait this machine lacks) and has a free
+  // local slot stays; only a run that fits a target and has no slot here says that no target answers
+  if (localFits && (await deps.localSlotFree())) return local('a local slot is free', true, 'local slot free')
+  const pool = withTraits.filter((t) => !deps.isParked(t.name))
+  if (pool.length === 0) return local(need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', false, 'no healthy target')
   return { kind: 'remote', targets: pool }
 }

@@ -53,10 +53,29 @@ export const CREDENTIAL_NAME = /TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|SE
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const TARGET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const TRANSPORTS = new Set(['rtest', 'ssh'])
+/** Every key a target may have; another one is a typo or an option of a newer dvitest. */
+export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'paused']
+const TARGET_KEY = new Set(TARGET_KEYS)
 
 const fail = (what: string): never => {
   throw new Error(`dvitest: ${what}`)
 }
+
+/** The target's own: never copied from here, never set by the project (a target's own fixed
+ *  `env` may set them; `pathPrepend` adds to its PATH). */
+const TARGET_OWN = new Set(['HOME', 'PATH'])
+
+/** A pathPrepend entry's problem, or null: `~/<rel>` or `<rel>`, relative, no `:` and no control
+ *  character (it is one PATH entry). */
+function prependProblem(e: unknown): string | null {
+  if (typeof e !== 'string' || e === '') return 'is not a folder'
+  if ([...e].some((c) => c === ':' || c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f)) return 'holds a ":" or a control character'
+  const rel = e.startsWith('~/') ? e.slice(2) : e
+  if (rel === '' || rel.startsWith('~') || isAbsolute(rel)) return 'must be ~/<folder> (under the target\'s HOME) or <folder> (under the top of the sent tree)'
+  return null
+}
+
+const isWords = (v: unknown): boolean => Array.isArray(v) && v.every((w) => typeof w === 'string')
 
 function checkName(name: unknown, where: string): void {
   if (typeof name !== 'string' || !NAME.test(name)) fail(`${where}: "${String(name)}" is not a variable name`)
@@ -119,12 +138,55 @@ export function checkRemoteOptions(o: RemoteOptions): void {
   if (o.route !== undefined && o.route !== 'manual' && o.route !== 'auto' && o.route !== 'local') {
     fail(`route "${String(o.route)}" is not one of manual, auto, local`)
   }
-  for (const n of o.env ?? []) checkName(n, 'env')
+  for (const n of o.env ?? []) {
+    checkName(n, 'env')
+    if (TARGET_OWN.has(n)) fail(`env: "${n}" is the target's own, and is never copied from here (pathPrepend adds folders to the target's PATH)`)
+  }
+  if (o.targetEnv !== undefined) {
+    if (o.targetEnv === null || typeof o.targetEnv !== 'object' || Array.isArray(o.targetEnv)) fail('targetEnv must be an object of NAME: "value"')
+    for (const [n, v] of Object.entries(o.targetEnv)) {
+      checkName(n, 'targetEnv')
+      if (TARGET_OWN.has(n)) fail(`targetEnv: "${n}" is the target's own (pathPrepend adds folders to the target's PATH)`)
+      if (typeof v !== 'string') fail(`targetEnv: "${n}" must have a string value`)
+    }
+  }
+  if (o.pathPrepend !== undefined) {
+    if (!Array.isArray(o.pathPrepend)) fail('pathPrepend must be a list of folders')
+    for (const e of o.pathPrepend) {
+      const why = prependProblem(e)
+      if (why !== null) fail(`pathPrepend: ${JSON.stringify(e) ?? String(e)} ${why}`)
+    }
+  }
+  if (o.machineTargets !== undefined && typeof o.machineTargets !== 'boolean') fail('machineTargets must be true or false')
+  // null is not set, as 0.2.1 read it (env, traits, history and requires.traits)
+  if (o.requires?.traits != null && !isWords(o.requires.traits)) fail('requires.traits must be a list of words')
+  for (const k of ['traitsFor', 'localOnly'] as const) {
+    if (o[k] !== undefined && typeof o[k] !== 'function') fail(`${k} must be a function of the run's test files`)
+  }
   const seen = new Set<string>()
   for (const t of o.targets ?? []) {
     if (typeof t?.name !== 'string' || !TARGET_NAME.test(t.name)) fail(`a target needs a name of letters, digits, dot, dash or underscore`)
     if (seen.has(t.name)) fail(`two targets are named "${t.name}"`)
     seen.add(t.name)
+    const unknown = Object.keys(t).find((k) => !TARGET_KEY.has(k))
+    if (unknown !== undefined) fail(`target "${t.name}": unknown key "${unknown}" (a target has: ${TARGET_KEYS.join(', ')})`)
+    const max: unknown = t.maxFiles
+    if (max !== undefined && (typeof max !== 'number' || !Number.isInteger(max) || max < 1)) fail(`target "${t.name}": maxFiles must be an integer of 1 or more, not ${JSON.stringify(max) ?? String(max)}`)
+    if (t.paused !== undefined && typeof t.paused !== 'boolean') fail(`target "${t.name}": paused must be true or false`)
+    // EACH KEY ITS TYPE: a value of another type is read wrong later (a string's includes() matches
+    // a part of a trait) or throws out of the route
+    if (t.traits != null && !isWords(t.traits)) fail(`target "${t.name}": traits must be a list of words`)
+    for (const k of ['dir', 'gitDir'] as const) {
+      if (t[k] !== undefined && typeof t[k] !== 'string') fail(`target "${t.name}": ${k} must be a folder`)
+    }
+    if (t.rtest !== undefined && typeof t.rtest !== 'string') fail(`target "${t.name}": rtest must be a program`)
+    if (t.history != null && typeof t.history !== 'boolean') fail(`target "${t.name}": history must be true or false`)
+    if (t.env != null && (typeof t.env !== 'object' || Array.isArray(t.env))) fail(`target "${t.name}": env must be an object of NAME: "value"`)
+    // the values first: the queue-folder check below reads one as a folder
+    for (const [n, v] of Object.entries(t.env ?? {})) {
+      checkName(n, `target "${t.name}" env`)
+      if (typeof v !== 'string') fail(`target "${t.name}" env: "${n}" must have a string value`)
+    }
     const tr = t.transport
     if (typeof tr === 'string') {
       if (!TRANSPORTS.has(tr)) fail(`target "${t.name}": transport "${tr}" is not rtest or ssh`)
@@ -143,18 +205,23 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     for (const [field, p] of [['dir', t.dir], ['gitDir', t.gitDir]] as const) {
       if (typeof p === 'string' && inside(p, queue)) fail(`target "${t.name}": ${field} is inside the target's queue folder, which may be shared; a copy of the tree is never put there. Use another folder.`)
     }
-    for (const n of Object.keys(t.env ?? {})) checkName(n, `target "${t.name}" env`)
   }
 }
 
 /** The NAME=VALUE pairs a run on target `t` gets: the base list and `env` names that are set
- *  here, then the target's fixed values. A credential-like name never passes. */
+ *  here, then the project's `targetEnv`, then the target's own fixed values (it wins). A
+ *  credential-like name never passes. */
 export function targetEnv(o: RemoteOptions, t: Target, env: Record<string, string | undefined>): [string, string][] {
   const out = new Map<string, string>()
   for (const n of [...BASE_ENV, ...(o.env ?? [])]) {
-    if (!NAME.test(n) || CREDENTIAL_NAME.test(n)) continue
+    if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || TARGET_OWN.has(n)) continue
     const v = env[n]
     if (v !== undefined) out.set(n, v)
+  }
+  // the project's fixed values, then the machine's own: a machine knows itself
+  for (const [n, v] of Object.entries(o.targetEnv ?? {})) {
+    if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || TARGET_OWN.has(n) || typeof v !== 'string') continue
+    out.set(n, v)
   }
   for (const [n, v] of Object.entries(t.env ?? {})) {
     if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || typeof v !== 'string') continue

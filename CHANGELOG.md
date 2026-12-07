@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+For 0.2.2. Which runs go to which machine: a machine file per computer, and rules that read a run's own files.
+
+### Remote
+
+- THE MACHINE FILE: `~/.config/dvitest/targets.json` (`$XDG_CONFIG_HOME/dvitest/targets.json`; `DVITEST_TARGETS_FILE` names another) lists the machines this computer may send runs to. A project uses it only with `machineTargets: true`; a project without it never reads the file and behaves as in 0.2.1. A name in both keeps the project's target. A broken file, one you do not own, or one others may write gives no machine targets and one line; the run never fails for it. `npx dvitest targets` prints the file and its targets. The `./targets` export reads the file with no vitest import.
+- A target's `maxFiles`: it takes a run only when vitest globs 1 to `maxFiles` test files for it (the files, not the filters). A target's `paused: true` puts it in no pool.
+- `traitsFor(files)` adds the traits a run needs from its test files; `localOnly(files)` keeps a run here with a reason. Both, and `maxFiles` and `paused`, apply to a `DVITEST_TARGET` run too: it stays here with one line.
+- The auto route fits the run to the targets first, and says "no healthy target" only for a run that fits a target and has no free local slot (before, a parked target was said for a run that would have stayed here anyway).
+- `targetEnv` gives every target fixed values (a target's own `env` of the same name wins). `pathPrepend` puts folders first on the target's PATH, before the tool check and the install: `~/<folder>` under the target's HOME, `<folder>` under the sent tree. `HOME` and `PATH` are refused in `env` and `targetEnv`.
+- The journal: a run that could have gone and stayed says why (`stayedHere`: `maxFiles`, `traits: <missing>`, `localOnly: <reason>`, `paused`, `local slot free`, `no healthy target`); a remote run's row has `targetWaitS`, from the hand-off to its start on the target.
+- `REMOTE_FEATURES` names these options; `readResolved(plugin)` reads what a `dvitest()` resolved (route, targets, machine file, which hooks are set).
+- The "only some project configs" line counts the run's files: a run no target takes says nothing.
+- BREAKING for a config with a typo: a target key dvitest does not know, a `maxFiles` that is not an integer of 1 or more, and a target key with a value of the wrong type (`traits`, `dir`, `gitDir`, `rtest`, `history`, an `env` value; also `requires.traits`) now fail the config load, naming it; `null` for `env`, `traits`, `history` and `requires.traits` is still read as not set. `HOME` and `PATH` are now refused in `env` (the names list) and in `targetEnv`: they are the target's own (`pathPrepend` adds folders to its PATH).
+
 ## 0.2.1
 
 Two queue fixes for a caller that keeps its own queue folder.
