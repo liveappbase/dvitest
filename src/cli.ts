@@ -1,5 +1,6 @@
 // `dvitest run [vitest options] [filters]`: `vitest run` with the dvitest pool and the queue, for
-// a project whose config does not name them. `dvitest status`: what the queue holds now.
+// a project whose config does not name them. `dvitest status`: what the queue holds now. `dvitest
+// targets`: the machines this computer's machine file names.
 //
 // The arguments are parsed by vitest's own CLI definition (createCLI), so unknown options,
 // `--help` and `--version` behave exactly as in `vitest run`.
@@ -20,19 +21,21 @@
 // The queue goes in as a plugin, in the vite overrides: it needs no config. A config that has
 // the dvitest plugin already keeps its own (the first dvitest plugin to see the run adds the
 // queue, and the config's plugins come first), so a run is admitted once.
+import { existsSync } from 'node:fs'
 import { posix } from 'node:path'
 import { createCLI, resolveConfig, startVitest } from 'vitest/node'
 import type { CliOptions, PoolOptions, PoolRunnerInitializer, PoolWorker } from 'vitest/node'
 import { dvitest, POOL_NAME, type DvitestWorker } from './index.js'
 import { queuePlugin } from './plugin.js'
 import { CHILD_ENV } from './queue/config.js'
+import { readMachineFile } from './remote/machine.js'
 
 export interface CliDeps {
   /** The pool factory. Tests pass a wrapped one to count createPoolWorker calls. */
   pool: typeof dvitest
 }
 
-export const USAGE = 'usage: dvitest run [vitest options] [filters]\n       dvitest status'
+export const USAGE = 'usage: dvitest run [vitest options] [filters]\n       dvitest status\n       dvitest targets'
 
 type LooseOptions = CliOptions & Record<string, any>
 
@@ -171,8 +174,35 @@ async function status(argv: string[]): Promise<void> {
   process.stdout.write(`${q.statusReport(cfg.dir, cfg.budget)}\n`)
 }
 
+/** `dvitest targets`: this computer's machine file (remote/machine.ts) and each target in it. Exit
+ *  1 when the file is there and not used. */
+function targets(argv: string[]): void {
+  if (argv.length > 0) {
+    process.stderr.write(`${USAGE}\n`)
+    process.exitCode = 2
+    return
+  }
+  const f = readMachineFile(process.env)
+  const out = (l: string): void => {
+    process.stdout.write(`${l}\n`)
+  }
+  if (f.path === null) return out('no machine file: no HOME and no XDG_CONFIG_HOME')
+  if (f.problem !== null) {
+    out(`machine file: ${f.path} is not used (${f.problem}) — no machine targets`)
+    process.exitCode = 1
+    return
+  }
+  if (f.targets.length === 0 && !existsSync(f.path)) return out(`machine file: ${f.path} (not there: no machine targets)`)
+  out(`machine file: ${f.path}`)
+  for (const t of f.targets) {
+    const traits = (t.traits ?? []).length > 0 ? `traits ${(t.traits ?? []).join(', ')}` : 'no traits'
+    out(`  ${t.name}: ${String(t.transport)} to ${t.host ?? '?'}, ${traits}, maxFiles ${t.maxFiles ?? 'any'}${t.paused === true ? ', paused' : ''}`)
+  }
+}
+
 export async function runCli(argv: string[], deps: CliDeps = { pool: dvitest }): Promise<void> {
   if (argv[0] === 'status') return status(argv.slice(1))
+  if (argv[0] === 'targets') return targets(argv.slice(1))
   if (argv[0] !== 'run') {
     process.stderr.write(`${USAGE}\n`)
     process.exitCode = 2
