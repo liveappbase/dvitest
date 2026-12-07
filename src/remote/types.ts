@@ -42,6 +42,12 @@ export interface Target {
   history?: boolean
   /** The rtest client (default: `rtest` on the PATH). */
   rtest?: string
+  /** The most test files a run may have to go to this target: a run goes here only when the
+   *  test files vitest globs for it number 1 to maxFiles (an integer >= 1). Default: any. */
+  maxFiles?: number
+  /** A paused target is in no run's pool: an auto run never goes to it, and a DVITEST_TARGET run
+   *  that names it stays here with one line. */
+  paused?: boolean
 }
 
 /** Where a run goes. */
@@ -70,6 +76,12 @@ export interface RemoteOptions {
   env?: string[]
   requires?: Requires
   health?: HealthOptions
+  /** The traits a run needs from its test files (absolute module ids), on top of
+   *  `requires.traits`: a run goes only to a target that has them all. */
+  traitsFor?: (files: readonly string[]) => readonly string[] | Promise<readonly string[]>
+  /** A reason to keep a run here, from its test files (absolute module ids), or nothing: files
+   *  that must not leave this machine yet. */
+  localOnly?: (files: readonly string[]) => string | null | undefined | Promise<string | null | undefined>
 }
 
 /** One run on a target, as a transport gets it. */

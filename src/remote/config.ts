@@ -53,6 +53,9 @@ export const CREDENTIAL_NAME = /TOKEN|KEY|SECRET|PASSW|CREDENTIAL|AUTH|COOKIE|SE
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const TARGET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const TRANSPORTS = new Set(['rtest', 'ssh'])
+/** Every key a target may have; another one is a typo or an option of a newer dvitest. */
+export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'paused']
+const TARGET_KEY = new Set(TARGET_KEYS)
 
 const fail = (what: string): never => {
   throw new Error(`dvitest: ${what}`)
@@ -120,11 +123,19 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     fail(`route "${String(o.route)}" is not one of manual, auto, local`)
   }
   for (const n of o.env ?? []) checkName(n, 'env')
+  for (const k of ['traitsFor', 'localOnly'] as const) {
+    if (o[k] !== undefined && typeof o[k] !== 'function') fail(`${k} must be a function of the run's test files`)
+  }
   const seen = new Set<string>()
   for (const t of o.targets ?? []) {
     if (typeof t?.name !== 'string' || !TARGET_NAME.test(t.name)) fail(`a target needs a name of letters, digits, dot, dash or underscore`)
     if (seen.has(t.name)) fail(`two targets are named "${t.name}"`)
     seen.add(t.name)
+    const unknown = Object.keys(t).find((k) => !TARGET_KEY.has(k))
+    if (unknown !== undefined) fail(`target "${t.name}": unknown key "${unknown}" (a target has: ${TARGET_KEYS.join(', ')})`)
+    const max: unknown = t.maxFiles
+    if (max !== undefined && (typeof max !== 'number' || !Number.isInteger(max) || max < 1)) fail(`target "${t.name}": maxFiles must be an integer of 1 or more, not ${JSON.stringify(max) ?? String(max)}`)
+    if (t.paused !== undefined && typeof t.paused !== 'boolean') fail(`target "${t.name}": paused must be true or false`)
     const tr = t.transport
     if (typeof tr === 'string') {
       if (!TRANSPORTS.has(tr)) fail(`target "${t.name}": transport "${tr}" is not rtest or ssh`)
