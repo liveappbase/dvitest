@@ -416,6 +416,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
           requires: { node: opts.requires?.node, tools: opts.requires?.tools },
           install: opts.install,
           env: envOf.get(t.name) ?? [],
+          ...(opts.pathPrepend === undefined ? {} : { pathPrepend: opts.pathPrepend }),
           localTop: g.top,
           command,
           ci,

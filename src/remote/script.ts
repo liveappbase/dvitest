@@ -51,6 +51,9 @@ export interface ScriptParts {
   localTop: string
   /** The command, from `node` on: each word may hold `localTop`. */
   command: string[]
+  /** Folders put first on the PATH (`~/<rel>`: the target's HOME; `<rel>`: the top of the tree),
+   *  after the env exports and before the preflight and the install. */
+  pathPrepend?: readonly string[]
   /** Check the target's tree against the list of what was sent (`SENT_FILE`) before the install. */
   treeCheck?: boolean
   /** What vitest derives from CI, as resolved here, so the target's environment cannot change it:
@@ -144,6 +147,16 @@ export function targetScript(p: ScriptParts): string {
   ]
   // the environment first: a target's own values (a PATH, a queue folder) apply to every step
   for (const [n, v] of p.env) lines.push(`export ${n}=${q(v)}`)
+  // THE PROJECT'S PATH FOLDERS, after the env (a target's own PATH) and before the preflight and
+  // the install: ONE line, $HOME and $T expanded by the shell, each folder single-quoted (no `~` is
+  // ever written)
+  const prepend = p.pathPrepend ?? []
+  if (prepend.length > 0) {
+    const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+    if (prepend.some((e) => e.startsWith('~/'))) lines.push(`[ -n "\${HOME:-}" ] || notready 'HOME is not set on the target'`)
+    const parts = prepend.map((e) => (e.startsWith('~/') ? `"$HOME"/${sq(e.slice(2))}` : `"$T"/${sq(e)}`))
+    lines.push(`export PATH=${parts.join(':')}:"$PATH"`)
+  }
   // CI is this machine's (config.ts): unset when it is not set here, whatever the target set
   if (!p.env.some(([n]) => n === 'CI')) lines.push('unset CI')
   const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/

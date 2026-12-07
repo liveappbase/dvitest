@@ -72,8 +72,15 @@ export interface RemoteOptions {
   /** The project's install command, run on the target in the folder vitest was started from. */
   install?: string
   /** The names of more variables a target run gets, on top of the base list. A name that looks
-   *  like a credential is refused, even when it is listed. */
+   *  like a credential is refused, even when it is listed. `HOME` and `PATH` are refused: they
+   *  are the target's own (see `pathPrepend`). */
   env?: string[]
+  /** Fixed variables (a literal value each) for every run on every target. A target's own `env`
+   *  value of the same name wins. A credential-like name, `HOME` and `PATH` are refused. */
+  targetEnv?: Record<string, string>
+  /** Folders put first on the target's PATH, before the preflight and the install: `~/<rel>` is
+   *  under the target's HOME, `<rel>` under the top of the sent tree. */
+  pathPrepend?: string[]
   requires?: Requires
   health?: HealthOptions
   /** The traits a run needs from its test files (absolute module ids), on top of

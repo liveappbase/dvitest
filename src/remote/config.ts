@@ -61,6 +61,20 @@ const fail = (what: string): never => {
   throw new Error(`dvitest: ${what}`)
 }
 
+/** The target's own: never copied from here, never set by the project (a target's own fixed
+ *  `env` may set them; `pathPrepend` adds to its PATH). */
+const TARGET_OWN = new Set(['HOME', 'PATH'])
+
+/** A pathPrepend entry's problem, or null: `~/<rel>` or `<rel>`, relative, no `:` and no control
+ *  character (it is one PATH entry). */
+function prependProblem(e: unknown): string | null {
+  if (typeof e !== 'string' || e === '') return 'is not a folder'
+  if ([...e].some((c) => c === ':' || c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f)) return 'holds a ":" or a control character'
+  const rel = e.startsWith('~/') ? e.slice(2) : e
+  if (rel === '' || rel.startsWith('~') || isAbsolute(rel)) return 'must be ~/<folder> (under the target\'s HOME) or <folder> (under the top of the sent tree)'
+  return null
+}
+
 function checkName(name: unknown, where: string): void {
   if (typeof name !== 'string' || !NAME.test(name)) fail(`${where}: "${String(name)}" is not a variable name`)
   if (CREDENTIAL_NAME.test(name as string)) {
@@ -122,7 +136,25 @@ export function checkRemoteOptions(o: RemoteOptions): void {
   if (o.route !== undefined && o.route !== 'manual' && o.route !== 'auto' && o.route !== 'local') {
     fail(`route "${String(o.route)}" is not one of manual, auto, local`)
   }
-  for (const n of o.env ?? []) checkName(n, 'env')
+  for (const n of o.env ?? []) {
+    checkName(n, 'env')
+    if (TARGET_OWN.has(n)) fail(`env: "${n}" is the target's own, and is never copied from here (pathPrepend adds folders to the target's PATH)`)
+  }
+  if (o.targetEnv !== undefined) {
+    if (o.targetEnv === null || typeof o.targetEnv !== 'object' || Array.isArray(o.targetEnv)) fail('targetEnv must be an object of NAME: "value"')
+    for (const [n, v] of Object.entries(o.targetEnv)) {
+      checkName(n, 'targetEnv')
+      if (TARGET_OWN.has(n)) fail(`targetEnv: "${n}" is the target's own (pathPrepend adds folders to the target's PATH)`)
+      if (typeof v !== 'string') fail(`targetEnv: "${n}" must have a string value`)
+    }
+  }
+  if (o.pathPrepend !== undefined) {
+    if (!Array.isArray(o.pathPrepend)) fail('pathPrepend must be a list of folders')
+    for (const e of o.pathPrepend) {
+      const why = prependProblem(e)
+      if (why !== null) fail(`pathPrepend: ${JSON.stringify(e) ?? String(e)} ${why}`)
+    }
+  }
   for (const k of ['traitsFor', 'localOnly'] as const) {
     if (o[k] !== undefined && typeof o[k] !== 'function') fail(`${k} must be a function of the run's test files`)
   }
@@ -159,13 +191,19 @@ export function checkRemoteOptions(o: RemoteOptions): void {
 }
 
 /** The NAME=VALUE pairs a run on target `t` gets: the base list and `env` names that are set
- *  here, then the target's fixed values. A credential-like name never passes. */
+ *  here, then the project's `targetEnv`, then the target's own fixed values (it wins). A
+ *  credential-like name never passes. */
 export function targetEnv(o: RemoteOptions, t: Target, env: Record<string, string | undefined>): [string, string][] {
   const out = new Map<string, string>()
   for (const n of [...BASE_ENV, ...(o.env ?? [])]) {
-    if (!NAME.test(n) || CREDENTIAL_NAME.test(n)) continue
+    if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || TARGET_OWN.has(n)) continue
     const v = env[n]
     if (v !== undefined) out.set(n, v)
+  }
+  // the project's fixed values, then the machine's own: a machine knows itself
+  for (const [n, v] of Object.entries(o.targetEnv ?? {})) {
+    if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || TARGET_OWN.has(n) || typeof v !== 'string') continue
+    out.set(n, v)
   }
   for (const [n, v] of Object.entries(t.env ?? {})) {
     if (!NAME.test(n) || CREDENTIAL_NAME.test(n) || typeof v !== 'string') continue
