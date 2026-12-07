@@ -9,7 +9,8 @@
 //   bad ssh words, a file not owned by the user, a world-writable file, a group-writable file
 //   whose group is not the user's primary group, and each target key with a value of another type
 //   (traits not a list of words; dir, gitDir, rtest not a string; history not a boolean; env not an
-//   object, or a value that is not a string); CONTROL: 0600, and 0664 with the user's own group,
+//   object, or a value that is not a string); CONTROL: 0600, and 0664 with the user's own group
+//   (also in a folder of another group: macOS gives a new file its folder's group),
 //   are read, and so is every key with a value of its type.
 // - THE MERGE (mergeMachineTargets): a project without `machineTargets: true` gets nothing from the
 //   file and no line; with it the file's targets come after the project's; a name in both keeps
@@ -18,7 +19,7 @@
 // - THE `./targets` EXPORT reads the file with NO vitest import: in a child where `vitest` cannot
 //   be resolved it imports; CONTROL: the main entry fails there with module-not-found.
 import { spawnSync } from 'node:child_process'
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -31,12 +32,26 @@ afterAll(cleanupFixtures)
 
 const BOX = { name: 'box', transport: 'ssh', host: 'example-host', traits: ['linux'], maxFiles: 10 }
 
-/** A machine file with this content (an object is written as JSON), mode 0600 unless given. */
-function file(content: unknown, mode = 0o600): string {
-  const f = join(tempDir(), 'targets.json')
+/** A machine file with this content (an object is written as JSON), mode 0600 unless given, in
+ *  `dir` (a new temp folder unless given), with the user's primary group whatever the folder's. */
+function file(content: unknown, mode = 0o600, dir = tempDir()): string {
+  const f = join(dir, 'targets.json')
   writeFileSync(f, typeof content === 'string' ? content : JSON.stringify(content))
+  chownSync(f, -1, userInfo().gid)
   chmodSync(f, mode)
   return f
+}
+
+/** A temp folder whose group is one of the user's groups other than the primary one (setgid, so a
+ *  new file takes it on Linux as macOS does), or null when the user has no other group. A new file
+ *  takes its folder's group on macOS (a temp folder under /tmp is `wheel`), whatever the user's. */
+function foreignGroupDir(): { dir: string; gid: number } | null {
+  const gid = (process.getgroups?.() ?? []).find((g) => g !== userInfo().gid)
+  if (gid === undefined) return null
+  const dir = tempDir()
+  chownSync(dir, -1, gid)
+  chmodSync(dir, 0o2700)
+  return { dir, gid }
 }
 const read = (f: string, owner?: { uid: number; gid: number }) => readMachineFile({ DVITEST_TARGETS_FILE: f }, owner)
 
@@ -125,6 +140,17 @@ describe('a broken file: no targets, one reason', () => {
   it("CONTROL: 0600, and 0664 with the user's own group, are read", () => {
     expect(read(file({ targets: [BOX] }), me).targets).toHaveLength(1)
     expect(read(file({ targets: [BOX] }, 0o664), me).targets).toHaveLength(1)
+  })
+  it("CONTROL: 0664 with the user's own group is read whatever its folder's group", () => {
+    const g = foreignGroupDir()
+    if (g === null) return
+    const f = file({ targets: [BOX] }, 0o664, g.dir)
+    // the folder's group was the file's until file() gave it the user's own
+    expect(statSync(g.dir).gid).toBe(g.gid)
+    expect(statSync(f).gid).toBe(userInfo().gid)
+    const r = read(f, me)
+    expect(r.problem).toBeNull()
+    expect(r.targets).toHaveLength(1)
   })
 })
 
