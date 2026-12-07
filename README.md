@@ -226,6 +226,11 @@ Then send a run:
 DVITEST_TARGET=box npx vitest run tests/a.test.ts
 ```
 
+The machines THIS computer may send runs to can also live outside every project, in its machine
+file (`~/.config/dvitest/targets.json`), for a project that opts in with `machineTargets: true`.
+`npx dvitest targets` shows the file and its targets: the one place to look. See "Where a run
+goes", below.
+
 Targets need the PLUGIN form, `plugins: [dvitest({ targets })]`. As a pool, `test: { pool:
 dvitest({ targets }) }`, vitest calls no plugin hook, so the run fails at its first test file with
 one line that says so. In a config with `test.projects`, put the plugin with its targets in each
@@ -241,11 +246,93 @@ project whose dvitest() has no targets comes first: give each project the same
   it, the run is local and nothing is said.
 - `route: 'auto'`: a run goes to the first healthy target ONLY when every local slot of the queue
   is held. With a free local slot it stays here, because a small local run with a free slot ends
-  sooner than the fixed cost of a remote run. With no healthy target (each one parked, or none
-  with the traits), it stays here, and one line says so.
+  sooner than the fixed cost of a remote run. "A local slot is free" comes from a look at the
+  queue before the run is admitted (a slot taken and given back at once), so a run that starts
+  just after may still wait. A run that fits a target, has no free local slot and finds no
+  healthy target (each one parked) stays here, and one line says so.
 - `requires.traits`: a run goes only to a target that has all of them. Under `auto`, a run that
   needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
   its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).
+- `traitsFor(files)`: the traits a run needs from its own test files (absolute module ids), on top
+  of `requires.traits`. For example, a run that holds a test of this platform's behaviour needs
+  this machine's platform, so it may go to a target of the same platform and never to another one.
+- `localOnly(files)`: a reason (a string) keeps the run here, with one line that gives it; nothing
+  (`undefined`) lets it go. For test files that must not leave this machine yet.
+- A target's `maxFiles` (an integer of 1 or more): the target takes a run only when vitest globs 1
+  to `maxFiles` test files for it. The count is the test files vitest resolves from the command
+  line's filters (one per file and project), not the number of filters: `vitest run tests/` is one
+  filter and may be hundreds of files, and a `-t` pattern alone counts every file. A run of no file
+  goes nowhere. For now `maxFiles` is per machine; what a run costs on a machine depends on the
+  project too.
+- A target with `paused: true` is in no run's pool.
+- THE ORDER, under `auto`: first the run is fitted to the targets (paused, `maxFiles`, the traits,
+  `localOnly`); a run that fits none stays here, quietly (a `localOnly` reason, and a trait this
+  machine lacks, are said). Then the queue: a free local slot keeps it here. Only then does a run
+  with no healthy target say so.
+- Under `manual`, the same rules keep a `DVITEST_TARGET` run here, with one line: a paused target,
+  a run of more files than its `maxFiles`, a trait it lacks, a `localOnly` reason.
+- The journal row of a run that could have gone and stayed says why, in `stayedHere`: `maxFiles`,
+  `traits: <missing>`, `localOnly: <reason>`, `paused`, `local slot free` or `no healthy target`.
+
+#### The machine file
+
+Which machines a computer may send runs to is a fact of the computer, not of a project. It lives
+in ONE file: `$XDG_CONFIG_HOME/dvitest/targets.json`, by default
+`~/.config/dvitest/targets.json`; `DVITEST_TARGETS_FILE` names another. No file: no machine
+targets.
+
+```json
+{
+  "targets": [
+    { "name": "box", "transport": "ssh", "host": "runner@build.example", "traits": ["linux", "x64"], "maxFiles": 10 }
+  ]
+}
+```
+
+A project uses it only when its config says so:
+
+```js
+plugins: [dvitest({
+  machineTargets: true,       // add this computer's machine targets
+  route: 'auto',
+  install: 'npm ci',
+  targetEnv: { MY_TOOL_SLOTS: '1' },
+  pathPrepend: ['~/.local/bin', 'node_modules/.bin'],
+})],
+```
+
+A project without `machineTargets: true` never reads the file: it routes exactly as before, and a
+`DVITEST_TARGET` that names a target of the file runs here, silently. With it, the file's targets
+come after the project's own `targets`; a name in both keeps the project's, and one line says the
+file's was dropped.
+
+Each field has one home:
+
+| field | home | why |
+|---|---|---|
+| `name`, `transport`, `host`, `ssh`, `rtest`, `traits`, `dir`, `gitDir`, `history`, `maxFiles`, `paused` | machine file | facts of the machine, and of this computer's access to it |
+| a target's `env` (fixed values) | machine file | a value that is the machine's own (rare) |
+| `install`, `requires`, `env` (names copied from here), `localOnly`, `traitsFor` | project config | how the project runs anywhere |
+| `targetEnv` (fixed values) | project config | a project value for every target |
+| `pathPrepend` (folders) | project config | `~/<folder>` is under the target's HOME, `<folder>` under the top of the sent tree |
+
+The file holds `targets` and nothing else, and each target only the keys a target has. A broken
+file (not JSON, an unknown key, a bad value, anything the config check refuses), a file you do not
+own, or one others may write (world-writable, or group-writable with a group that is not your own
+primary group) gives no machine targets and ONE line that names the file and why: the run never
+fails for it, it stays here. The owner and the mode are read from the open file.
+
+`npx dvitest targets` prints the file's path and each target with its transport, host, traits,
+`maxFiles` and whether it is paused (exit 1 when the file is there and not used). A tool that is
+not a vitest run reads the file through this package's `./targets` export (`readMachineFile()`),
+which loads no vitest.
+
+`REMOTE_FEATURES` (from the main export) names the remote options this dvitest has
+(`machineTargets`, `maxFiles`, `traitsFor`, `localOnly`, `pathPrepend`, `targetEnv`), so a config
+can use one only when the installed dvitest has it. `readResolved(plugin)` is the supported read of
+what a `dvitest()` resolved: its route, each target's `name`, `maxFiles`, `paused` and `from`
+(`project` or `machine`), the machine file, and whether `install`, `traitsFor` and `localOnly` are
+set; null for an object `dvitest()` did not make.
 - ALWAYS LOCAL: watch mode, `--ui`, `-u`, coverage, `--merge-reports`, `--standalone`, browser
   mode, typecheck mode, a `blob` reporter given here, any command that is not a run (`vitest
   list`, `vitest bench`), a run that a test starts (a nested run), `DVITEST_LOCAL=1`, and every
@@ -430,7 +517,13 @@ Gaps this does not close, both directions:
   (a sha256 checkout gets sha256 repositories there). Set `history: false` on a target to
   skip the history.
 - An environment made ONLY from an allowlist: `TZ`, `LANG`, `LC_ALL`, `NO_COLOR`, `FORCE_COLOR`,
-  `TERM`, the names in `env`, and a target's own fixed `env` values. A name that looks like a
+  `TERM`, the names in `env`, the project's fixed `targetEnv` values, and a target's own fixed
+  `env` values (a target's value wins over `targetEnv` for the same name). A value is written as it
+  is: a `$` in it stays a `$`. `HOME` and `PATH` are the target's own: they are refused in `env`
+  and in `targetEnv` (a target's own `env` may still set them). `pathPrepend` puts folders first
+  on the target's PATH, after these variables and before the tool check and the install:
+  `~/<folder>` is under the target's HOME (a target with no HOME is then not ready), `<folder>`
+  under the top of the sent tree. A name that looks like a
   credential (`TOKEN`, `KEY`, `SECRET`, `PASSW`, `CREDENTIAL`, `AUTH`, `COOKIE`, `SESSION`) is
   refused, also when it is listed: the config fails to load and names it, never its value. Each
   VALUE goes through the same content scan as the files: a value that looks like a credential (a
@@ -526,7 +619,9 @@ with its own spec count), and none here: this machine only merges the result int
 here. A run on a target never goes on to another target.
 
 Every remote run writes ONE row here, `remote: "<target>"`, with its file count (`specs`), your
-`annotate` fields and `resultS` (from the route decision to the result here), and no hold row.
+`annotate` fields, `resultS` (from the route decision to the result here) and `targetWaitS` (from
+the hand-off to the target to the run's start there: the send, the install and the wait in the
+target's queue), and no hold row.
 Your `policy` is asked for EACH target before anything is sent to it, with `ctx.target` set. A
 target it refuses gets nothing, and the next target is asked; when every target is refused, the run
 is refused (one `refused` row), and nothing leaves. On the target, the policy is asked again, as
