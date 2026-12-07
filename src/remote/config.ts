@@ -155,6 +155,7 @@ export function checkRemoteOptions(o: RemoteOptions): void {
       if (why !== null) fail(`pathPrepend: ${JSON.stringify(e) ?? String(e)} ${why}`)
     }
   }
+  if (o.machineTargets !== undefined && typeof o.machineTargets !== 'boolean') fail('machineTargets must be true or false')
   for (const k of ['traitsFor', 'localOnly'] as const) {
     if (o[k] !== undefined && typeof o[k] !== 'function') fail(`${k} must be a function of the run's test files`)
   }

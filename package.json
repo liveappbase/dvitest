@@ -25,6 +25,10 @@
     "./queue": {
       "types": "./dist/src/queue/index.d.ts",
       "default": "./dist/src/queue/index.js"
+    },
+    "./targets": {
+      "types": "./dist/src/targets.d.ts",
+      "default": "./dist/src/targets.js"
     }
   },
   "bin": {

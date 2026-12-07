@@ -63,6 +63,10 @@ export interface HealthOptions {
 export interface RemoteOptions {
   /** The machines a run can go to. With none, every run is local. */
   targets?: Target[]
+  /** Add the targets of this computer's machine file (`DVITEST_TARGETS_FILE`, else
+   *  `~/.config/dvitest/targets.json`) after `targets`. Off by default: a project that does not
+   *  say so never reads the file. */
+  machineTargets?: boolean
   /**
    * `manual` (the default): a run goes to the target named by DVITEST_TARGET, and else runs
    * here. `auto`: a run goes to the first healthy target ONLY when every local slot is held (or
