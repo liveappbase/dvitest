@@ -70,6 +70,9 @@ export interface AdmitRecord {
   redirectFailed?: true
   /** On a remote run's row: why the result was not whole (the run was RED). */
   remoteFailed?: string
+  /** On a remote run's row: from the hand-off to the target to the run's start there (the send,
+   *  the install and the wait in the target's queue), in seconds to one decimal. */
+  targetWaitS?: number
   [extra: string]: unknown
 }
 
@@ -123,7 +126,7 @@ export function treeName(cwd: string): string {
 
 /** The journal's own fields. A caller's extra field of the same name is dropped, never written
  *  over one of these: the readers of the journal key on them. */
-const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS', 'refused', 'refusal', 'watch', 'unqueued', 'durationS', 'remote', 'resultS', 'redirectFailed', 'remoteFailed'])
+const RESERVED = new Set(['ts', 'waitedS', 'budget', 'load1', 'kind', 'bypassed', 'tree', 'pid', 'forced', 'slot', 'admitted', 'heldS', 'refused', 'refusal', 'watch', 'unqueued', 'durationS', 'remote', 'resultS', 'redirectFailed', 'remoteFailed', 'targetWaitS'])
 
 /** A caller's extra fields, without the journal's own. */
 export function extraFields(fields: Fields | undefined): Fields {
@@ -151,7 +154,7 @@ export interface AdmitParts {
   /** The run took no slot because it had nothing to run (no test file): `unqueued: true`. */
   unqueued?: true
   /** The run went to a target: it took no slot here, and its time is submit to result. */
-  remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string }
+  remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string; waitMs?: number }
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
   fields?: Fields
 }
@@ -200,6 +203,7 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
           resultS: Math.round(p.remote.resultMs / 100) / 10,
           ...(p.remote.redirectFailed === true ? { redirectFailed: true as const } : {}),
           ...(p.remote.failed === undefined ? {} : { remoteFailed: p.remote.failed }),
+          ...(p.remote.waitMs === undefined ? {} : { targetWaitS: Math.round(p.remote.waitMs / 100) / 10 }),
         }),
     ...extraFields(p.fields),
   }

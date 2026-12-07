@@ -65,8 +65,8 @@ export interface RemoteDeps {
 export type Outcome =
   | { kind: 'local'; reason: string }
   | { kind: 'refused'; message: string; fields: Fields }
-  | { kind: 'merged'; target: string; blobDir: string; rc: number; ms: number; fields: Fields }
-  | { kind: 'red'; target: string; why: string; ms: number; fields: Fields }
+  | { kind: 'merged'; target: string; blobDir: string; rc: number; ms: number; fields: Fields; waitMs?: number }
+  | { kind: 'red'; target: string; why: string; ms: number; fields: Fields; waitMs?: number }
   | { kind: 'stopped'; target: string; ms: number }
 
 class NoAnswer extends Error {}
@@ -128,6 +128,14 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
       continue
     }
     let seen = false
+    // THE WAIT ON THE TARGET: from the hand-off to the transport to the target's `started` line
+    // (the send, the install and the wait in the target's queue)
+    const handed = d.now()
+    let waitMs: number | undefined
+    const see = () => {
+      if (!seen) waitMs = d.now() - handed
+      seen = true
+    }
     let tail = ''
     let notReady = ''
     let res: TransportResult
@@ -149,11 +157,11 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
           const lines = text.split('\n')
           tail = lines.pop() ?? ''
           for (const l of lines) {
-            if (l.trim() === started) seen = true
+            if (l.trim() === started) see()
             const m = /dvitest: target not ready: (.*)$/.exec(l)
             if (m) notReady = m[1]!
           }
-          if (tail.trim() === started) seen = true
+          if (tail.trim() === started) see()
           d.stderr(chunk)
         },
       })
@@ -166,7 +174,7 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
         d.out(`dvitest: target "${t.name}" could not start the run (the transport failed: ${msg}) — ${next}`)
         continue
       }
-      return { kind: 'red', target: t.name, why: `the transport failed after the run started: ${msg}`, ms: d.now() - t0, fields: asked.fields }
+      return { kind: 'red', target: t.name, why: `the transport failed after the run started: ${msg}`, ms: d.now() - t0, fields: asked.fields, waitMs }
     }
     if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
     if (!seen) {
@@ -186,16 +194,16 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
       d.park(t.name, d.now() + parkMs)
       lost = `the connection to the target was lost — parked for ${mins(parkMs)}`
     } else if (res.code === 124) lost = 'the transport timed out'
-    if (!r.ok) return { kind: 'red', target: t.name, why: `${r.why}${lost === '' ? '' : `; ${lost}`}`, ms, fields: asked.fields }
-    if (lost !== '') return { kind: 'red', target: t.name, why: `${lost} (a report came back, and is not used)`, ms, fields: asked.fields }
+    if (!r.ok) return { kind: 'red', target: t.name, why: `${r.why}${lost === '' ? '' : `; ${lost}`}`, ms, fields: asked.fields, waitMs }
+    if (lost !== '') return { kind: 'red', target: t.name, why: `${lost} (a report came back, and is not used)`, ms, fields: asked.fields, waitMs }
     if (res.code !== 0 && r.rc === 0) {
-      return { kind: 'red', target: t.name, why: `the transport ended with exit code ${res.code}, and the run's own exit code was 0`, ms, fields: asked.fields }
+      return { kind: 'red', target: t.name, why: `the transport ended with exit code ${res.code}, and the run's own exit code was 0`, ms, fields: asked.fields, waitMs }
     }
     const other = fileSetProblem(i.top, i.expected, r.files)
-    if (other !== null) return { kind: 'red', target: t.name, why: other, ms, fields: asked.fields }
+    if (other !== null) return { kind: 'red', target: t.name, why: other, ms, fields: asked.fields, waitMs }
     const loaded = moduleProblem(r.top, r.modules)
-    if (loaded !== null) return { kind: 'red', target: t.name, why: loaded, ms, fields: asked.fields }
-    return { kind: 'merged', target: t.name, blobDir: r.blobDir, rc: r.rc, ms, fields: asked.fields }
+    if (loaded !== null) return { kind: 'red', target: t.name, why: loaded, ms, fields: asked.fields, waitMs }
+    return { kind: 'merged', target: t.name, blobDir: r.blobDir, rc: r.rc, ms, fields: asked.fields, waitMs }
   }
   if (!admitted && refused !== null) return { kind: 'refused', message: refused.refuse!, fields: refused.fields }
   return { kind: 'local', reason: 'no target could start the run' }

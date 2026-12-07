@@ -272,6 +272,8 @@ export interface RemoteMark {
   target: string
   /** From the route decision to the result here. */
   resultMs: number
+  /** From the hand-off to the target to the run's start there. */
+  waitMs?: number
   /** The exit code of vitest on the target. */
   rc: number
   fields: Fields
@@ -445,7 +447,7 @@ export class QueueRun {
       this.deps.out(`dvitest: target "${m.target}" exited with code ${m.rc}, but its report has no failure — the run is RED`)
     }
     if (m.cfg?.enabled === true) {
-      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, remote: { target: m.target, resultMs: m.resultMs, redirectFailed }, fields: m.fields })
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, fields: m.fields })
     }
   }
 
@@ -773,8 +775,21 @@ function asked(): WeakSet<object> {
 async function wouldGo(vitest: { config: object } & Record<string, any>, opts: RemoteOptions): Promise<boolean> {
   try {
     const { chooseRoute } = await import('./remote/route.js')
-    const { runShape } = await import('./remote/start.js')
-    const choice = await chooseRoute(opts, runShape(vitest as never), { env: process.env, localTraits: [process.platform, process.arch], localSlotFree: async () => false, isParked: () => false })
+    const { cliFilters, runShape } = await import('./remote/start.js')
+    // THE RUN'S FILES, as the route counts them: a run no target takes would not have gone
+    const own: unknown = (vitest.config as Record<string, unknown>)._cliFilters
+    const internal = Array.isArray(own) ? (own as string[]) : []
+    const filters = cliFilters(process.argv) ?? internal
+    let ids: string[] | null = null
+    const files = async () => {
+      if (ids === null) {
+        const specs: { moduleId: string }[] = await vitest.globTestSpecifications(filters)
+        vitest.clearSpecificationsCache?.()
+        ids = specs.map((s) => s.moduleId)
+      }
+      return ids
+    }
+    const choice = await chooseRoute(opts, runShape(vitest as never), { env: process.env, localTraits: [process.platform, process.arch], localSlotFree: async () => false, isParked: () => false, files })
     return !(choice.kind === 'local' && choice.quiet)
   } catch {
     return true

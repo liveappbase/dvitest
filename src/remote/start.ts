@@ -236,9 +236,12 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       return localSlotFree(opts, n >= 1 && n <= 10)
     },
     isParked,
+    files: async () => (await glob()).map((s) => s.moduleId),
   })
   if (choice.kind === 'local') {
     if (!choice.quiet) say(`dvitest: this run stays here — ${choice.reason}`)
+    // THE JOURNAL says why a run that could have gone stayed
+    if (choice.stay !== undefined) run.keepHere(choice.stay)
     return
   }
   const t0 = Date.now()
@@ -521,13 +524,13 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
         return
       }
       case 'red':
-        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why }, fields: outcome.fields })
+        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }) }, fields: outcome.fields })
         throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
       case 'merged': {
         keepInto = true
         const cleanup = () => rmSync(into, { recursive: true, force: true })
         vitest.config.mergeReports = outcome.blobDir
-        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, rc: outcome.rc, fields: outcome.fields, cfg })
+        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), rc: outcome.rc, fields: outcome.fields, cfg })
         vitest.onClose(cleanup)
         process.once('exit', cleanup)
       }
