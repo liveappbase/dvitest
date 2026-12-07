@@ -5,7 +5,9 @@
 //   silently, and the machine is never tried. CONTROL: the opted-in project routes to it (the fake
 //   ssh is called), and the opted-in POOL form throws, as a pool with targets does.
 // - A broken file in an opted-in project, with a DVITEST_TARGET that names its target: the run is
-//   here, with ONE line (the file's).
+//   here, with ONE line (the file's), exit 0; also when the project has targets of its own and no
+//   target has that name. CONTROL: the same name with no file, or with no opt-in, fails the run as
+//   in 0.2.1 (DVITEST_TARGET names a target there is not).
 // - A name in both the project and the file: the project's target is used, the file's dropped with
 //   one line.
 // - A paused file target named by DVITEST_TARGET: here, with one line.
@@ -76,6 +78,26 @@ describe('an opted-in project and its machine file', () => {
     expect(said(r.output)).toEqual([`dvitest: the machine file ${m.file} is not used (it is not JSON) — no machine targets`])
     expect(tried(m.log)).toBe(false)
   })
+  it('a project with its own targets, a broken file and a DVITEST_TARGET no target has: here, with ONE line, exit 0', async () => {
+    const m = machine({}, '{ "targets": [ { "name": "box", ')
+    const r = await runRemote(freshRemote({ opts: { machineTargets: true } }), { args: GREEN, env: { DVITEST_TARGETS_FILE: m.file, DVITEST_TARGET: 'box' } })
+    expect(r.code, r.output).toBe(0)
+    expect(said(r.output)).toEqual([`dvitest: the machine file ${m.file} is not used (it is not JSON) — no machine targets`])
+    expect(r.calls).toEqual([])
+    expect(tried(m.log)).toBe(false)
+  })
+  for (const [what, opts, file] of [
+    ['no file', { machineTargets: true }, false],
+    ['no opt-in (a broken file is not read)', {}, true],
+  ] as const) {
+    it(`CONTROL: the same name with ${what} fails the run, as in 0.2.1`, async () => {
+      const env: Record<string, string> = { DVITEST_TARGET: 'box', DVITEST_TARGETS_FILE: file ? machine({}, '{ nope').file : join(tempDir(), 'none.json') }
+      const r = await runRemote(freshRemote({ opts }), { args: GREEN, env })
+      expect(r.code).not.toBe(0)
+      expect(r.output).toMatch(/DVITEST_TARGET names "box", but the targets are: t1/)
+      expect(r.calls).toEqual([])
+    })
+  }
   it("a name in both: the project's target is used, the file's dropped with one line", async () => {
     const m = machine({ name: 't1' })
     const r = await runRemote(freshRemote({ opts: { machineTargets: true } }), { args: GREEN, env: { DVITEST_TARGETS_FILE: m.file } })

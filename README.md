@@ -320,7 +320,8 @@ The file holds `targets` and nothing else, and each target only the keys a targe
 file (not JSON, an unknown key, a bad value, anything the config check refuses), a file you do not
 own, or one others may write (world-writable, or group-writable with a group that is not your own
 primary group) gives no machine targets and ONE line that names the file and why: the run never
-fails for it, it stays here. The owner and the mode are read from the open file.
+fails for it, it stays here (so does a run whose `DVITEST_TARGET` names a target the project does
+not have: it may be one of the file's). The owner and the mode are read from the open file.
 
 `npx dvitest targets` prints the file's path and each target with its transport, host, traits,
 `maxFiles` and whether it is paused (exit 1 when the file is there and not used). A tool that is

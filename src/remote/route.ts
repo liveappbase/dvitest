@@ -9,7 +9,9 @@
 // shape (shape.ts), checked with the others at the start of a remote run.
 //
 // MANUAL (the default): the target DVITEST_TARGET names, if it has the run's traits; with no
-// DVITEST_TARGET the run is local and says nothing. AUTO: only when every local slot is held, the
+// DVITEST_TARGET the run is local and says nothing. A DVITEST_TARGET no target has fails the run,
+// unless the project opted in to a machine file that is broken: then it stays here, quietly (the
+// file's own line says why). AUTO: only when every local slot is held, the
 // healthy targets with the run's traits, in order; a run that needs a trait this machine lacks
 // goes away whatever the queue. Auto is off until a project turns it on.
 import type { RemoteOptions, Target } from './types.js'
@@ -50,6 +52,12 @@ export interface RouteDeps {
   files?: () => Promise<readonly string[]>
 }
 
+/** Set by the machine-file merge (machine.ts) on the options of a project that opted in and whose
+ *  machine file is broken: a DVITEST_TARGET no target has may be one of the file's, so the run
+ *  stays here (the file's own line said why) instead of failing. A global symbol: another copy of
+ *  dvitest reads it. */
+export const MACHINE_FILE_BROKEN = Symbol.for('dvitest.machineFileBroken')
+
 const local = (reason: string, quiet = true, stay?: string): RouteChoice => (stay === undefined ? { kind: 'local', reason, quiet } : { kind: 'local', reason, quiet, stay })
 
 export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: RouteDeps): Promise<RouteChoice> {
@@ -62,6 +70,7 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   if (route === 'local' || targets.length === 0) return local('no remote route')
   const named = env.DVITEST_TARGET ?? ''
   if (named !== '' && !targets.some((t) => t.name === named)) {
+    if ((o as Record<symbol, unknown>)[MACHINE_FILE_BROKEN] === true) return local(`DVITEST_TARGET names "${named}", and the machine file is not used`)
     throw new Error(`dvitest: DVITEST_TARGET names "${named}", but the targets are: ${targets.map((t) => t.name).join(', ')}`)
   }
   // a run that cannot work as a merge, or needs this machine

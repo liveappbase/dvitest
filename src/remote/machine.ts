@@ -14,7 +14,8 @@
 //
 // A BROKEN FILE IS NO FILE, said once: bad JSON, an unknown key, a bad value, anything the config
 // check refuses, a file not owned by the user, or one others may write. The run never fails for it:
-// it gets no machine targets and one line naming the file and why. The owner and the mode come from
+// it gets no machine targets and one line naming the file and why, and a DVITEST_TARGET no target
+// has (it may be one of the file's) runs here. The owner and the mode come from
 // `fstat` on the OPEN descriptor, so a file swapped after the check is not read. A group-writable
 // file is refused unless its group is the user's own primary group (a 0664 file under a umask of
 // 002).
@@ -24,6 +25,7 @@ import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { checkRemoteOptions } from './config.js'
+import { MACHINE_FILE_BROKEN } from './route.js'
 import type { RemoteOptions, Target } from './types.js'
 
 /** The variable that names another machine file. */
@@ -143,7 +145,8 @@ export function mergeMachineTargets<T extends RemoteOptions>(
   const f = readMachineFile(env)
   if (f.problem !== null) {
     sayOnce(out, `dvitest: the machine file ${f.path} is not used (${f.problem}) — no machine targets`)
-    return { opts, machineFile: f.path, fromMachine: new Set() }
+    // a DVITEST_TARGET that names one of its targets runs here, never fails the run (route.ts)
+    return { opts: { ...opts, [MACHINE_FILE_BROKEN]: true }, machineFile: f.path, fromMachine: new Set() }
   }
   const own = new Set((opts.targets ?? []).map((t) => t.name))
   const kept: Target[] = []
