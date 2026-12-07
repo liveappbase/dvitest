@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
-For 0.2.2. Which runs go to which machine: a machine file per computer, and rules that read a run's own files.
+Which runs go to which machine: a machine file per computer, and rules that read a run's own files.
 
 ### Remote
 
