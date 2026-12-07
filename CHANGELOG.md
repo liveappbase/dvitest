@@ -14,7 +14,7 @@ For 0.2.2. Which runs go to which machine: a machine file per computer, and rule
 - The journal: a run that could have gone and stayed says why (`stayedHere`: `maxFiles`, `traits: <missing>`, `localOnly: <reason>`, `paused`, `local slot free`, `no healthy target`); a remote run's row has `targetWaitS`, from the hand-off to its start on the target.
 - `REMOTE_FEATURES` names these options; `readResolved(plugin)` reads what a `dvitest()` resolved (route, targets, machine file, which hooks are set).
 - The "only some project configs" line counts the run's files: a run no target takes says nothing.
-- BREAKING for a config with a typo: a target key dvitest does not know, and a `maxFiles` that is not an integer of 1 or more, now fail the config load, naming it.
+- BREAKING for a config with a typo: a target key dvitest does not know, a `maxFiles` that is not an integer of 1 or more, and a target key with a value of the wrong type (`traits`, `dir`, `gitDir`, `rtest`, `history`, an `env` value; also `requires.traits`) now fail the config load, naming it. `HOME` and `PATH` are now refused in `env` (the names list) and in `targetEnv`: they are the target's own (`pathPrepend` adds folders to its PATH).
 
 ## 0.2.1
 

@@ -160,7 +160,8 @@ describe('the merge: only a project that opts in', () => {
   it('no machineTargets: the file is not read, the options are the same object, no line', () => {
     const lines: string[] = []
     const opts = { targets: [T1] }
-    const m = mergeMachineTargets(opts, env(file({ targets: [BOX] })), (l) => lines.push(l))
+    // a BROKEN file: one that is read says so
+    const m = mergeMachineTargets(opts, env(file('{ nope')), (l) => lines.push(l))
     expect(m.opts).toBe(opts)
     expect(m.machineFile).toBeNull()
     expect(lines).toEqual([])

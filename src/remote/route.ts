@@ -96,12 +96,16 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   const runFiles = async () => (globbed ??= deps.files === undefined ? [] : await deps.files())
   const unique = async () => [...new Set(await runFiles())]
   const sized = (t: Target, n: number) => t.maxFiles === undefined || (n >= 1 && n <= t.maxFiles)
+  // THE TRAITS THE RUN NEEDS, asked only once paused and size leave a target that may take it: a
+  // run no target takes never runs traitsFor (it stays here quietly, whatever traitsFor would say)
   let need = [...(o.requires?.traits ?? [])]
-  if (o.traitsFor !== undefined) {
+  const needs = async (): Promise<RouteChoice | null> => {
+    if (o.traitsFor === undefined) return null
     try {
       const more = await o.traitsFor(await unique())
       if (!Array.isArray(more) || more.some((x) => typeof x !== 'string')) throw new TypeError('it did not return a list of traits')
       need = [...new Set([...need, ...more])]
+      return null
     } catch (e) {
       const why = `traitsFor failed (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`
       return local(why, false, `traits: ${why}`)
@@ -126,6 +130,8 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
       const n = (await runFiles()).length
       if (!sized(t, n)) return local(`the run has ${n} test file${n === 1 ? '' : 's'}, and target "${named}" takes 1 to ${t.maxFiles}`, false, 'maxFiles')
     }
+    const failed = await needs()
+    if (failed !== null) return failed
     const missing = lacks(t)
     if (missing.length > 0) return local(`target "${named}" lacks ${missing.join(', ')}`, false, `traits: ${missing.join(', ')}`)
     const reason = await keepHere()
@@ -141,6 +147,8 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
     fit = fit.filter((t) => sized(t, n))
     if (fit.length === 0) return local(`no target takes a run of ${n} test file${n === 1 ? '' : 's'}`, true, 'maxFiles')
   }
+  const failed = await needs()
+  if (failed !== null) return failed
   const localFits = need.every((x) => deps.localTraits.includes(x))
   const withTraits = fit.filter((t) => lacks(t).length === 0)
   if (withTraits.length === 0) {

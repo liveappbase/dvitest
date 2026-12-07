@@ -11,6 +11,9 @@
 //   parked + fits + no slot -> the line).
 // - Each stay carries the journal's reason (`stay`): maxFiles, traits: <missing>, localOnly:
 //   <reason>, paused, local slot free, no healthy target.
+// - traitsFor is asked only for a run a target may take: with every target paused, or none taking
+//   the run's size, it is never called (a throwing traitsFor gives the quiet paused/maxFiles stay);
+//   on the manual route it is asked after paused and maxFiles. CONTROL: a run a target takes asks it.
 // - THE MANUAL ROUTE: maxFiles, traitsFor, localOnly and paused keep a DVITEST_TARGET run here with
 //   one line; CONTROL: a run that fits goes.
 // - checkRemoteOptions refuses an unknown target key, a maxFiles that is not an integer >= 1, and
@@ -141,6 +144,32 @@ describe('the manual route (DVITEST_TARGET) keeps the same rules, with one line'
   it('CONTROL: a run that fits -> the named target', async () => {
     const o = manual({ traitsFor: () => ['linux'], localOnly: () => null }, { maxFiles: 2, paused: false })
     expect(await chooseRoute(o, shape, deps(2, { env }))).toMatchObject({ kind: 'remote', targets: [{ name: 'lin' }] })
+  })
+})
+
+describe('traitsFor is asked only for a run a target may take', () => {
+  const boom = () => {
+    throw new Error('traitsFor was called')
+  }
+  it('every target paused: the quiet paused stay, traitsFor never called', async () => {
+    const o = auto({ traitsFor: boom, targets: [{ ...LINUX, paused: true }] })
+    expect(await chooseRoute(o, shape, deps(3))).toMatchObject({ kind: 'local', quiet: true, stay: 'paused' })
+  })
+  it('no target takes the size: the quiet maxFiles stay, traitsFor never called', async () => {
+    const o = auto({ traitsFor: boom, targets: [{ ...LINUX, maxFiles: 2 }] })
+    expect(await chooseRoute(o, shape, deps(3))).toMatchObject({ kind: 'local', quiet: true, stay: 'maxFiles' })
+  })
+  it('the manual route: a paused target is said before traitsFor is asked', async () => {
+    const o: RemoteOptions = { traitsFor: boom, targets: [{ ...LINUX, paused: true }] }
+    expect(await chooseRoute(o, shape, deps(3, { env: { DVITEST_TARGET: 'lin' } }))).toMatchObject({ kind: 'local', quiet: false, stay: 'paused' })
+  })
+  it('the manual route: a run of the wrong size is said before traitsFor is asked', async () => {
+    const o: RemoteOptions = { traitsFor: boom, targets: [{ ...LINUX, maxFiles: 2 }] }
+    expect(await chooseRoute(o, shape, deps(3, { env: { DVITEST_TARGET: 'lin' } }))).toMatchObject({ kind: 'local', quiet: false, stay: 'maxFiles' })
+  })
+  it('CONTROL: a run a target takes asks traitsFor (its failure is said)', async () => {
+    const o = auto({ traitsFor: boom, targets: [LINUX] })
+    expect(await chooseRoute(o, shape, deps(3))).toMatchObject({ kind: 'local', quiet: false, stay: 'traits: traitsFor failed (traitsFor was called)' })
   })
 })
 

@@ -5,6 +5,8 @@
 //   target's name, maxFiles, paused and where it came from (project or machine file), the machine
 //   file, and whether install, traitsFor and localOnly are set. CONTROL: an object that is not a
 //   dvitest() gives null; a dvitest() with no options gives the defaults.
+// - A config error is said as in 0.2.1: `targets: [null]` gives "a target needs a name" (with and
+//   without machineTargets), not a TypeError from building what dvitest() resolved.
 import { chmodSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
@@ -56,4 +58,13 @@ describe('readResolved: what a dvitest() resolved', () => {
     expect(readResolved({ name: 'dvitest' })).toBeNull()
     expect(readResolved(null)).toBeNull()
   })
+})
+
+describe('a config error is said as in 0.2.1', () => {
+  for (const machineTargets of [false, true]) {
+    it(`targets: [null] (machineTargets ${machineTargets}): "a target needs a name", not a TypeError`, () => {
+      vi.stubEnv('DVITEST_TARGETS_FILE', join(tempDir(), 'none.json'))
+      expect(() => dvitest({ machineTargets, targets: [null as never] })).toThrow(/^dvitest: a target needs a name/)
+    })
+  }
 })

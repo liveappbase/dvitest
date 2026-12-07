@@ -3,6 +3,7 @@ import type { PoolOptions, PoolRunnerInitializer, PoolWorker } from 'vitest/node
 import { fileURLToPath } from 'node:url'
 import { queuePlugin, rootTargetsUnread, tracker, type QueuePluginOptions } from './plugin.js'
 import { CHILD_ENV } from './queue/config.js'
+import { checkRemoteOptions } from './remote/config.js'
 import { mergeMachineTargets } from './remote/machine.js'
 export type { QueuePluginOptions, QueueSeam, Decision, SeamContext } from './plugin.js'
 export type { QueueOptions } from './queue/config.js'
@@ -110,9 +111,12 @@ const isWorker = (v: unknown): v is DvitestWorker => v === 'forks' || v === 'thr
  * vitest worker of the chosen kind.
  */
 export function dvitest(given: DvitestOptions = {}): DvitestPlugin | DvitestWorker {
+  // A CONFIG ERROR is said by the config check, as in 0.2.1, before the merge or anything else reads
+  // the project's targets
+  checkRemoteOptions(given)
   // THE ONE MERGE POINT (remote/machine.ts): a project that says `machineTargets: true` gets this
-  // computer's machine targets here, before the config check, the target count, the pool-form
-  // check, the root reporter and the route; every later step sees one list
+  // computer's machine targets here, before the merged list's config check (queuePlugin), the target
+  // count, the pool-form check, the root reporter and the route; every later step sees one list
   const { opts, machineFile, fromMachine } = mergeMachineTargets(given)
   const resolved: DvitestResolved = {
     route: opts.route ?? 'manual',
