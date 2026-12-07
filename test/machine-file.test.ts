@@ -7,8 +7,10 @@
 //   (top level, and a project option such as `install` on a target), a bad value, a transport that
 //   is not rtest or ssh, a duplicate name, a credential-like env name, `dir` in the queue folder,
 //   bad ssh words, a file not owned by the user, a world-writable file, a group-writable file
-//   whose group is not the user's primary group; CONTROL: 0600, and 0664 with the user's own group,
-//   are read.
+//   whose group is not the user's primary group, and each target key with a value of another type
+//   (traits not a list of words; dir, gitDir, rtest not a string; history not a boolean; env not an
+//   object, or a value that is not a string); CONTROL: 0600, and 0664 with the user's own group,
+//   are read, and so is every key with a value of its type.
 // - THE MERGE (mergeMachineTargets): a project without `machineTargets: true` gets nothing from the
 //   file and no line; with it the file's targets come after the project's; a name in both keeps
 //   the project's and drops the file's with one line; a broken file gives none and ONE line that
@@ -79,14 +81,31 @@ describe('a broken file: no targets, one reason', () => {
     ['a credential-like env name', { targets: [{ ...BOX, env: { API_TOKEN: 'x' } }] }, /"API_TOKEN" looks like a credential/],
     ['dir in the queue folder', { targets: [{ ...BOX, dir: '~/.dvitest/queue/runs' }] }, /dir is inside the target's queue folder/],
     ['bad ssh words', { targets: [{ ...BOX, ssh: ['ssh', '-J', 'jump'] }] }, /sets -J/],
+    ['traits that is not a list (a number)', { targets: [{ ...BOX, traits: 5 }] }, /target "box": traits must be a list of words/],
+    ['traits that is not a list (a string)', { targets: [{ ...BOX, traits: 'darwin-ish' }] }, /target "box": traits must be a list of words/],
+    ['traits with a word that is not a string', { targets: [{ ...BOX, traits: ['linux', 5] }] }, /target "box": traits must be a list of words/],
+    ['dir that is not a string', { targets: [{ ...BOX, dir: 5 }] }, /target "box": dir must be a folder/],
+    ['gitDir that is not a string', { targets: [{ ...BOX, gitDir: [] }] }, /target "box": gitDir must be a folder/],
+    ['rtest that is not a string', { targets: [{ ...BOX, rtest: 7 }] }, /target "box": rtest must be a program/],
+    ['history that is not true or false', { targets: [{ ...BOX, history: 'yes' }] }, /target "box": history must be true or false/],
+    ['env that is not an object', { targets: [{ ...BOX, env: ['A'] }] }, /target "box": env must be an object/],
+    ['an env value that is not a string', { targets: [{ ...BOX, env: { A: 5 } }] }, /target "box" env: "A" must have a string value/],
   ]
   for (const [what, content, why] of cases) {
     it(what, () => {
       const r = read(file(content))
       expect(r.targets).toEqual([])
       expect(r.problem).toMatch(why)
+      // one line: the reason goes into the one line the run prints
+      expect(r.problem).not.toMatch(/\n/)
     })
   }
+  it('CONTROL: every key with a value of its type is read', () => {
+    const t = { ...BOX, traits: ['linux', 'x64'], dir: '~/runs', gitDir: '~/git', rtest: 'rtest', history: false, env: { A: 'x' } }
+    const r = read(file({ targets: [t] }))
+    expect(r.problem).toBeNull()
+    expect(r.targets).toEqual([t])
+  })
   const me = { uid: process.getuid!(), gid: userInfo().gid }
   it('a file not owned by the user', () => {
     const r = read(file({ targets: [BOX] }), { ...me, uid: me.uid + 1 })

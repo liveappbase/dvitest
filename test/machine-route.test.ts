@@ -13,9 +13,12 @@
 //   <reason>, paused, local slot free, no healthy target.
 // - THE MANUAL ROUTE: maxFiles, traitsFor, localOnly and paused keep a DVITEST_TARGET run here with
 //   one line; CONTROL: a run that fits goes.
-// - checkRemoteOptions refuses an unknown target key and a maxFiles that is not an integer >= 1,
-//   naming the option; CONTROL: 1 and 10 pass.
+// - checkRemoteOptions refuses an unknown target key, a maxFiles that is not an integer >= 1, and
+//   a target key whose value is of another type (traits, dir, gitDir, rtest, history, an env value;
+//   and requires.traits), naming the option; a project config with one fails its load (queuePlugin
+//   throws); CONTROL: 1 and 10, and every key with a value of its type, pass.
 import { describe, expect, it } from 'vitest'
+import { queuePlugin } from '../src/plugin.js'
 import { checkRemoteOptions } from '../src/remote/config.js'
 import { chooseRoute, type RouteDeps, type RunShape } from '../src/remote/route.js'
 import type { RemoteOptions, Target } from '../src/remote/types.js'
@@ -154,7 +157,27 @@ describe('checkRemoteOptions: target keys and maxFiles', () => {
   it('paused that is not true or false is refused', () => {
     expect(() => checkRemoteOptions(t({ paused: 'yes' }))).toThrow(/target "lin": paused/)
   })
-  it('CONTROL: maxFiles 1 and 10, and paused, pass', () => {
+  const types: [string, Record<string, unknown>, RegExp][] = [
+    ['traits a number', { traits: 5 }, /target "lin": traits must be a list of words/],
+    ['traits a string', { traits: 'darwin-ish' }, /target "lin": traits must be a list of words/],
+    ['dir a number', { dir: 5 }, /target "lin": dir must be a folder/],
+    ['gitDir a list', { gitDir: [] }, /target "lin": gitDir must be a folder/],
+    ['rtest a number', { rtest: 7 }, /target "lin": rtest must be a program/],
+    ['history a string', { history: 'yes' }, /target "lin": history must be true or false/],
+    ['an env value a number', { env: { A: 5 } }, /target "lin" env: "A" must have a string value/],
+  ]
+  for (const [what, extra, why] of types) {
+    it(`a project target with ${what} fails the config load, as a config error`, () => {
+      expect(() => checkRemoteOptions(t(extra))).toThrow(why)
+      expect(() => queuePlugin(t(extra))).toThrow(why)
+    })
+  }
+  it('requires.traits that is not a list of words fails the config load', () => {
+    expect(() => checkRemoteOptions({ targets: [LINUX], requires: { traits: 'darwin' as never } })).toThrow(/requires\.traits must be a list of words/)
+  })
+  it('CONTROL: maxFiles 1 and 10, and paused, pass; so does every key with a value of its type', () => {
+    expect(() => checkRemoteOptions(t({ traits: ['linux'], dir: '~/r', gitDir: '~/g', rtest: 'rtest', history: true, env: { A: 'x' } }))).not.toThrow()
+    expect(() => checkRemoteOptions({ targets: [LINUX], requires: { traits: ['linux'] } })).not.toThrow()
     expect(() => checkRemoteOptions(t({ maxFiles: 1 }))).not.toThrow()
     expect(() => checkRemoteOptions(t({ maxFiles: 10, paused: true }))).not.toThrow()
   })

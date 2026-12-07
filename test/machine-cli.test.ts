@@ -1,6 +1,7 @@
 // Pins `dvitest targets`: it prints the machine file's path and each target (transport, host,
 // traits, maxFiles, paused), exit 0; no file -> says none, exit 0; no place for a file -> says so,
-// exit 0; a broken file -> says why, exit 1; extra words -> the usage, exit 2.
+// exit 0; a broken file (bad JSON; traits that is a number or a string) -> says why, exit 1, and
+// never throws; extra words -> the usage, exit 2.
 import { spawnSync } from 'node:child_process'
 import { chmodSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -51,6 +52,15 @@ describe('dvitest targets', () => {
     expect(r.status).toBe(1)
     expect(r.stdout).toBe(`machine file: ${f} is not used (it is not JSON) — no machine targets\n`)
   })
+  for (const traits of [5, 'darwin-ish']) {
+    it(`a target whose traits is ${JSON.stringify(traits)}: says why, exit 1, no throw`, () => {
+      const f = machineFile(JSON.stringify({ targets: [{ name: 'box', transport: 'ssh', host: 'example-host', traits }] }))
+      const r = cli(['targets'], { DVITEST_TARGETS_FILE: f })
+      expect(r.stderr).toBe('')
+      expect(r.status).toBe(1)
+      expect(r.stdout).toBe(`machine file: ${f} is not used (target "box": traits must be a list of words) — no machine targets\n`)
+    })
+  }
   it('extra words: the usage, exit 2', () => {
     const r = cli(['targets', 'x'], {})
     expect(r.status).toBe(2)
