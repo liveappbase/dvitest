@@ -10,8 +10,9 @@
 //   whose group is not the user's primary group, and each target key with a value of another type
 //   (traits not a list of words; dir, gitDir, rtest not a string; history not a boolean; env not an
 //   object, or a value that is not a string); CONTROL: 0600, and 0664 with the user's own group
-//   (also in a folder of another group: macOS gives a new file its folder's group),
-//   are read, and so is every key with a value of its type.
+//   (also in a folder of another group: macOS gives a new file its folder's group; SKIPPED, not
+//   passed, when the user has no other group), are read, and so is every key with a value of its
+//   type.
 // - THE MERGE (mergeMachineTargets): a project without `machineTargets: true` gets nothing from the
 //   file and no line; with it the file's targets come after the project's; a name in both keeps
 //   the project's and drops the file's with one line; a broken file gives none and ONE line that
@@ -42,12 +43,14 @@ function file(content: unknown, mode = 0o600, dir = tempDir()): string {
   return f
 }
 
-/** A temp folder whose group is one of the user's groups other than the primary one (setgid, so a
- *  new file takes it on Linux as macOS does), or null when the user has no other group. A new file
- *  takes its folder's group on macOS (a temp folder under /tmp is `wheel`), whatever the user's. */
-function foreignGroupDir(): { dir: string; gid: number } | null {
-  const gid = (process.getgroups?.() ?? []).find((g) => g !== userInfo().gid)
-  if (gid === undefined) return null
+/** One of the user's groups other than the primary one, or undefined when the user has no other
+ *  group (the cell that needs one is then skipped, never passed). */
+const OTHER_GID = (process.getgroups?.() ?? []).find((g) => g !== userInfo().gid)
+
+/** A temp folder whose group is `gid` (setgid, so a new file takes it on Linux as macOS does). A
+ *  new file takes its folder's group on macOS (a temp folder under /tmp is `wheel`), whatever the
+ *  user's. */
+function foreignGroupDir(gid: number): { dir: string; gid: number } {
   const dir = tempDir()
   chownSync(dir, -1, gid)
   chmodSync(dir, 0o2700)
@@ -141,9 +144,8 @@ describe('a broken file: no targets, one reason', () => {
     expect(read(file({ targets: [BOX] }), me).targets).toHaveLength(1)
     expect(read(file({ targets: [BOX] }, 0o664), me).targets).toHaveLength(1)
   })
-  it("CONTROL: 0664 with the user's own group is read whatever its folder's group", () => {
-    const g = foreignGroupDir()
-    if (g === null) return
+  it.skipIf(OTHER_GID === undefined)("CONTROL: 0664 with the user's own group is read whatever its folder's group", () => {
+    const g = foreignGroupDir(OTHER_GID!)
     const f = file({ targets: [BOX] }, 0o664, g.dir)
     // the folder's group was the file's until file() gave it the user's own
     expect(statSync(g.dir).gid).toBe(g.gid)

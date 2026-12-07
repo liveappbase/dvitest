@@ -621,10 +621,8 @@ here. A run on a target never goes on to another target.
 
 Every remote run writes ONE row here, `remote: "<target>"`, with its file count (`specs`), your
 `annotate` fields, `resultS` (from the route decision to the result here) and `targetWaitS` (from
-the hand-off to the target to the run's start there: the send, the install and the wait in the
-target's queue), and no hold row. `targetWaitS` runs from the hand-off to the transport until the
-target prints its `started` line, so it includes the send and the install, not only the queue wait.
-
+the hand-off to the transport until the target prints its `started` line: the send, the install and
+the wait in the target's queue), and no hold row.
 Your `policy` is asked for EACH target before anything is sent to it, with `ctx.target` set. A
 target it refuses gets nothing, and the next target is asked; when every target is refused, the run
 is refused (one `refused` row), and nothing leaves. On the target, the policy is asked again, as

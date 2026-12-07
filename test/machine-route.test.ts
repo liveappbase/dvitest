@@ -19,7 +19,9 @@
 // - checkRemoteOptions refuses an unknown target key, a maxFiles that is not an integer >= 1, and
 //   a target key whose value is of another type (traits, dir, gitDir, rtest, history, an env value;
 //   and requires.traits), naming the option; a project config with one fails its load (queuePlugin
-//   throws); CONTROL: 1 and 10, and every key with a value of its type, pass.
+//   throws); CONTROL: 1 and 10, and every key with a value of its type, pass. An env
+//   DVITEST_QUEUE_DIR that is not a string is that config error, never a TypeError from the
+//   queue-folder check; CONTROL: a string one that holds `dir` is refused for the queue folder.
 import { describe, expect, it } from 'vitest'
 import { queuePlugin } from '../src/plugin.js'
 import { checkRemoteOptions } from '../src/remote/config.js'
@@ -201,6 +203,14 @@ describe('checkRemoteOptions: target keys and maxFiles', () => {
       expect(() => queuePlugin(t(extra))).toThrow(why)
     })
   }
+  it('an env DVITEST_QUEUE_DIR that is not a string is a config error, not a TypeError (the value check runs first)', () => {
+    const o = { targets: [{ name: 'a', transport: 'ssh', host: 'h', dir: '~/x', env: { DVITEST_QUEUE_DIR: 5 } } as unknown as Target] }
+    expect(() => checkRemoteOptions(o)).toThrow(/^dvitest: target "a" env: "DVITEST_QUEUE_DIR" must have a string value/)
+  })
+  it('CONTROL: a string DVITEST_QUEUE_DIR that holds dir is still refused for the queue folder', () => {
+    const o = { targets: [{ name: 'a', transport: 'ssh', host: 'h', dir: '~/q/runs', env: { DVITEST_QUEUE_DIR: '~/q' } } as Target] }
+    expect(() => checkRemoteOptions(o)).toThrow(/^dvitest: target "a": dir is inside the target's queue folder/)
+  })
   it('requires.traits that is not a list of words fails the config load', () => {
     expect(() => checkRemoteOptions({ targets: [LINUX], requires: { traits: 'darwin' as never } })).toThrow(/requires\.traits must be a list of words/)
   })

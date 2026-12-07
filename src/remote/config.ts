@@ -158,7 +158,8 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     }
   }
   if (o.machineTargets !== undefined && typeof o.machineTargets !== 'boolean') fail('machineTargets must be true or false')
-  if (o.requires?.traits !== undefined && !isWords(o.requires.traits)) fail('requires.traits must be a list of words')
+  // null is not set, as 0.2.1 read it (env, traits, history and requires.traits)
+  if (o.requires?.traits != null && !isWords(o.requires.traits)) fail('requires.traits must be a list of words')
   for (const k of ['traitsFor', 'localOnly'] as const) {
     if (o[k] !== undefined && typeof o[k] !== 'function') fail(`${k} must be a function of the run's test files`)
   }
@@ -174,13 +175,18 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     if (t.paused !== undefined && typeof t.paused !== 'boolean') fail(`target "${t.name}": paused must be true or false`)
     // EACH KEY ITS TYPE: a value of another type is read wrong later (a string's includes() matches
     // a part of a trait) or throws out of the route
-    if (t.traits !== undefined && !isWords(t.traits)) fail(`target "${t.name}": traits must be a list of words`)
+    if (t.traits != null && !isWords(t.traits)) fail(`target "${t.name}": traits must be a list of words`)
     for (const k of ['dir', 'gitDir'] as const) {
       if (t[k] !== undefined && typeof t[k] !== 'string') fail(`target "${t.name}": ${k} must be a folder`)
     }
     if (t.rtest !== undefined && typeof t.rtest !== 'string') fail(`target "${t.name}": rtest must be a program`)
-    if (t.history !== undefined && typeof t.history !== 'boolean') fail(`target "${t.name}": history must be true or false`)
-    if (t.env !== undefined && (t.env === null || typeof t.env !== 'object' || Array.isArray(t.env))) fail(`target "${t.name}": env must be an object of NAME: "value"`)
+    if (t.history != null && typeof t.history !== 'boolean') fail(`target "${t.name}": history must be true or false`)
+    if (t.env != null && (typeof t.env !== 'object' || Array.isArray(t.env))) fail(`target "${t.name}": env must be an object of NAME: "value"`)
+    // the values first: the queue-folder check below reads one as a folder
+    for (const [n, v] of Object.entries(t.env ?? {})) {
+      checkName(n, `target "${t.name}" env`)
+      if (typeof v !== 'string') fail(`target "${t.name}" env: "${n}" must have a string value`)
+    }
     const tr = t.transport
     if (typeof tr === 'string') {
       if (!TRANSPORTS.has(tr)) fail(`target "${t.name}": transport "${tr}" is not rtest or ssh`)
@@ -198,10 +204,6 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     const queue = t.env?.DVITEST_QUEUE_DIR ?? '.dvitest/queue'
     for (const [field, p] of [['dir', t.dir], ['gitDir', t.gitDir]] as const) {
       if (typeof p === 'string' && inside(p, queue)) fail(`target "${t.name}": ${field} is inside the target's queue folder, which may be shared; a copy of the tree is never put there. Use another folder.`)
-    }
-    for (const [n, v] of Object.entries(t.env ?? {})) {
-      checkName(n, `target "${t.name}" env`)
-      if (typeof v !== 'string') fail(`target "${t.name}" env: "${n}" must have a string value`)
     }
   }
 }
