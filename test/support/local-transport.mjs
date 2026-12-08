@@ -30,6 +30,8 @@
 // old copy, a file its transport left out, an ignored file from an earlier run).
 // A `target-beside/` folder next to DVT_FAKE_ROOT: its files are put in the run folder, beside the
 // tree (a target that has its own file at `../x` from its top).
+// DVT_FAKE_INFLIGHT=<JSON {out, dirs: {name: folder}}>: when a run starts, one JSON line in `out`: for
+// each named queue folder, what `listInFlight` lists there (what a status reader sees mid-run).
 // DVT_FAKE_STALL_MS=<ms>: after `die-after` set its kill, this process's event loop is blocked for
 // that long, as on a busy host: the run on the target may end before the kill is due.
 import { spawn, execFileSync } from 'node:child_process'
@@ -116,6 +118,11 @@ export function localTransport() {
     },
     async run(r) {
       log(`run ${r.target.name}`)
+      if (process.env.DVT_FAKE_INFLIGHT) {
+        const { out, dirs } = JSON.parse(process.env.DVT_FAKE_INFLIGHT)
+        const { listInFlight } = await import('../../dist/src/queue/index.js')
+        appendFileSync(out, `${JSON.stringify(Object.fromEntries(Object.entries(dirs).map(([k, d]) => [k, listInFlight(d)])))}\n`)
+      }
       const p = part(r.target.name)
       if (p === 'not-ready') {
         r.onStderr(Buffer.from('dvitest: target not ready: the fake says so\n'))

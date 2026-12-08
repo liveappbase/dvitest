@@ -22,6 +22,7 @@
 import { ANSWER_MS, PARK_MS } from './health.js'
 import { moduleProblem } from './modules.js'
 import { fileSetProblem, readResult, type RanFile } from './result.js'
+import { enterInFlight } from '../queue/inflight.js'
 import type { Fields } from '../queue/record.js'
 import type { RemoteOptions, Target, Transport, TransportResult, TransportRun } from './types.js'
 
@@ -43,6 +44,8 @@ export interface RemoteInput {
   expected: readonly RanFile[]
   /** Where the result is read into. */
   into: string
+  /** The queue folder; null or absent when the queue is off. */
+  queueDir?: string | null
 }
 
 /** The policy's answer for one target: the row's fields, and a refusal when it refuses. */
@@ -139,6 +142,9 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     let tail = ''
     let notReady = ''
     let res: TransportResult
+    // THE ATTEMPT IN FLIGHT, for a status reader (queue/inflight.ts): a file that cannot be made is
+    // no file, never a change to the run
+    const flying = i.queueDir ? enterInFlight(i.queueDir, { runId: i.run, target: t.name, since: d.now(), files: i.expected.length }) : null
     try {
       res = await tr.run({
         target: t,
@@ -175,6 +181,8 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
         continue
       }
       return { kind: 'red', target: t.name, why: `the transport failed after the run started: ${msg}`, ms: d.now() - t0, fields: asked.fields, waitMs }
+    } finally {
+      flying?.leave()
     }
     if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
     if (!seen) {

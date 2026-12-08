@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+dvitest says what it holds, as data, for a tool that shows a machine's test load.
+
+### Queue
+
+- `listInFlight(dir)` (from `@liveapp/dvitest/queue`): the remote runs this machine has in flight now, `{ runs: [{ runId, target, since, files }], unreadable }`. Each attempt on a target holds a kernel lock on its own file, `<queue folder>/remote/<runId>.<target>.json`, for the whole transport run; a move to the next target is a new file. A file whose lock nobody holds is not listed, and the next attempt removes it. A file that cannot be read is counted in `unreadable`. With the queue off, no file is written. A file that cannot be made, locked or written changes nothing: the route, the outcome and the journal row are the same.
+- `dvitest status --json [--queue-dir DIR]`: the slots (`free`, `held` or `not-measured`; a held slot names its holder) and the waiting runs, as one JSON object with `schema: 1`. A slot that could not be looked at is `not-measured`, never `free`; with the queue off, `slots` and `waiting` are null. `--queue-dir` also works without `--json`.
+- `dvitest targets --json [--queue-dir DIR]`: the machine file's targets, each with `inFlight`, what this machine has in flight there (null when the queue is off). The plain output of both commands is unchanged.
+
 ## 0.2.2
 
 Which runs go to which machine: a machine file per computer, and rules that read a run's own files.
