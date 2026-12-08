@@ -377,7 +377,6 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     ;(probed as Slot | null)?.release()
     throw e
   }
-  const since = now()
   const p = probed as Slot | null
   const keep = choice.kind === 'local' && choice.stay === 'local slot free' ? p : null
   if (p !== null && keep === null) p.release()
@@ -486,6 +485,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     run.keepHere(choice.stay)
     const before = await glob()
     if ((await presend(choice.fit, before)) === null) return
+    // the bound counts from here: the send check is not part of the wait
+    const since = now()
     const fast = await small()
     const label = `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120)
     const real: Take = () => trySlot(opts, fast)
@@ -526,7 +527,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       else if (choice.fitsHere === false) say(`dvitest: this run stays here — ${choice.reason}`)
       else say(`dvitest: this run stays here — ${choice.reason}, and no local slot after ${Math.round((now() - since) / 1000)}s: past the queue's bound, it takes the overflow slot`)
       run.keepHere(choice.stay)
-      if (waited.kind === 'slot') run.keepSlot(waited.slot, waited.waitedMs)
+      if (waited.kind === 'slot') run.keepSlot(waited.slot, waited.waitedMs, since)
       else run.waitedSince(since)
       return
     }

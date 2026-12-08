@@ -316,7 +316,7 @@ export class QueueRun {
   private stayedHere: string | null = null
   /** The slot the route took for this run (remote/start.ts), and how long the route waited for it:
    *  the first admission takes it instead of a slot of its own; close() gives it back if none did. */
-  private kept: { slot: Slot; waitedMs: number } | null = null
+  private kept: { slot: Slot; waitedMs: number; since?: number } | null = null
   /** When the route began this run's wait: the first admission counts its wait from there. */
   private since: number | null = null
   private readonly closing = new AbortController()
@@ -365,7 +365,11 @@ export class QueueRun {
     // a fast lane the route kept is no admission for a run that is not small: it goes back as soon
     // as that is known, and the run waits for a normal slot (a kept slot is never a bypass, so
     // index -1 is the fast lane)
-    if (this.kept?.slot.index === -1 && !(files >= 1 && files <= SMALL_MAX)) this.dropKept()
+    if (this.kept?.slot.index === -1 && !(files >= 1 && files <= SMALL_MAX)) {
+      // a fast lane won in the route's wait: the normal admission keeps that wait's bound
+      if (this.kept.since !== undefined) this.since = this.kept.since
+      this.dropKept()
+    }
     // the marker is a parent's, unless THIS QueueRun is in the queue (it set the marker for its
     // own workers, or it waits): another start of the same QueueRun is not nested in itself. A
     // different vitest instance that a holder started (a globalSetup or a test that calls
@@ -448,10 +452,10 @@ export class QueueRun {
   }
 
   /** The route holds a slot for this run: the run's admission. */
-  keepSlot(slot: Slot, waitedMs: number): void {
+  keepSlot(slot: Slot, waitedMs: number, since?: number): void {
     if (this.closed) return slot.release()
     this.dropKept()
-    this.kept = { slot, waitedMs }
+    this.kept = { slot, waitedMs, ...(since !== undefined ? { since } : {}) }
   }
 
   /** The route waited for this run since `since`, and holds no slot for it. */
@@ -634,7 +638,7 @@ export class QueueRun {
     this.kept = null
     this.since = null
     const a = await q.admit({
-      ...(kept === null ? {} : { held: kept }),
+      ...(kept === null ? {} : { held: { slot: kept.slot, waitedMs: kept.waitedMs } }),
       ...(since === null ? {} : { since }),
       now: this.deps.now,
       dir: cfg.dir,

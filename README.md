@@ -287,8 +287,9 @@ project whose dvitest() has no targets comes first: give each project the same
   `queue.heartbeatMs`, and an entry in `dvitest status` (and `status --json`) whose label ends in
   "(waits for a local slot or a target)", gone as soon as the wait ends. Ctrl-C ends the wait
   (exit code 130, no journal row). The queue's bound (`queue.maxWaitMs`) counts from the start of
-  this wait, also when a send after it fails and the run falls back here: past it, the run takes
-  the overflow slot here, as a run that waits in the queue does. The journal row's `waitedS` is
+  this wait (after the send check's first part), also when a send after it fails and the run falls
+  back here, and when the run gives back a fast lane it got in the wait because it is not small:
+  past it, the run takes the overflow slot here, as a run that waits in the queue does. The journal row's `waitedS` is
   the wait up to the moment the run got its slot (0 for a slot the route found free), and on a
   remote run's row, the wait before it was sent (0 when it was sent at once).
 - A run that needs a trait this machine lacks waits for a target only: it takes no local slot
@@ -296,6 +297,7 @@ project whose dvitest() has no targets comes first: give each project the same
 - The send check's first part (the tree, the variables, the supported shape, the run folder) runs
   before the wait: a run it would keep here does not wait. When a target comes back, the test
   files are globbed again; if they changed while the run waited, it stays here, with one line.
+  The whole send check runs again at the send, on the tree as it is then.
   With the queue off, nothing waits.
 - Only this stay waits. A run that stays for any other reason (its size, its traits, `localOnly`,
   a variable, the manual route) goes to the queue at once, and so does a run of no test file and
