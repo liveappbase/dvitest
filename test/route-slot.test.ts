@@ -739,12 +739,14 @@ describe('wait in the route (no healthy target)', () => {
     s.opts.health!.rerouteEveryMs = 15_000
     park(s.cache, parkKey(s.target), c.t + 7_000)
     await fill(s)
-    let probes = 0
-    const take = async (real: () => Promise<unknown>) => ((probes += 1), real())
+    const probes: number[] = []
+    const take = async (real: () => Promise<unknown>) => (probes.push(c.t - start), real())
+    const start = c.t
     const lines = stderrLines()
     await routeStart(s.vitest as never, s.opts, s.run, { sleep, now, take } as never)
     expect(s.sent, 'sent once').toHaveLength(1)
-    expect(probes, 'at 0 and at 15 s').toBe(2)
+    expect(probes, 'at 0 and at 15 s').toEqual([0, 15_000])
+    expect(c.t - start, 'the send decided at the 15 s re-check').toBe(15_000)
     const goes = lines.findIndex((l) => l.line.includes('is no longer parked'))
     const beats = lines.slice(0, goes).filter((l) => l.line.includes('still waiting')).length
     expect(beats, 'every heartbeat up to the 15 s re-check printed, and none checked the target').toBeGreaterThanOrEqual(140)
@@ -803,27 +805,35 @@ describe('wait in the route (no healthy target)', () => {
     s.run.close()
   })
 
-  it('the bound starts once the send check has passed: a send check longer than maxWaitMs still leaves a full wait, with a first re-check', async () => {
-    const BOUND = 60_000
-    const { d, sleep, now } = drivenSleep()
-    const s = setup(1, { queue: { maxWaitMs: BOUND } })
-    park(s.cache, parkKey(s.target), d.t + 10 * BOUND)
+  it('the bound starts once the send check has passed: time spent late in the send check is not part of the wait', async () => {
+    const BOUND = 59_000
+    const LATE = 10_000
+    const { c, now, sleep } = clocked()
+    const s = setup(1, { queue: { maxWaitMs: BOUND, heartbeatMs: 1000 }, now })
+    s.opts.health!.rerouteEveryMs = 15_000
+    park(s.cache, parkKey(s.target), c.t + 10 * BOUND)
     await fill(s)
+    // the send check's last read of the config (--shard) takes LATE
     let once = false
-    s.vitest.onConfigRead = () => {
-      if (once) return
-      once = true
-      d.t += 2 * BOUND
-    }
-    let probes = 0
-    const take = async (real: () => Promise<unknown>) => ((probes += 1), real())
-    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now, take } as never)
-    await Promise.race([started, waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')])
-    expect(once, 'CONTROL: the send check read the config').toBe(true)
-    expect(probes, 'a first re-check').toBe(1)
-    expect(d.calls, 'then a sleep, not the bound').toEqual([INTERVAL])
+    Object.defineProperty(s.vitest.config, 'shard', {
+      get() {
+        if (!once) c.t += LATE
+        once = true
+        return undefined
+      },
+    })
+    const checkEnd = c.t + LATE
+    const probes: number[] = []
+    const take = async (real: () => Promise<unknown>) => (probes.push(c.t - checkEnd), real())
+    const lines = stderrLines()
+    await routeStart(s.vitest as never, s.opts, s.run, { sleep, now, take } as never)
+    expect(once, 'CONTROL: the send check read --shard').toBe(true)
+    expect(probes, 'a re-check every interval from the end of the send check').toEqual([0, 15_000, 30_000, 45_000])
+    const beats = lines.filter((l) => l.line.includes('still waiting'))
+    expect(beats.at(-1)?.line, 'still waiting just before the bound').toContain('waited 58s')
+    expect(c.t - checkEnd, 'the wait ends at the bound, counted from the end of the send check').toBe(BOUND)
+    expect(s.sent).toEqual([])
     s.run.close()
-    await started
   })
 
   it("a fast lane won in the wait and given back by a run that is not small keeps the wait's bound: the overflow slot on the first walk", async () => {
@@ -832,6 +842,7 @@ describe('wait in the route (no healthy target)', () => {
     const s = setup(1, { queue: { maxWaitMs: BOUND }, now })
     park(s.cache, parkKey(s.target), d.t + 10 * BOUND)
     const [, fast] = await fill(s)
+    const waitStart = d.t
     const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now })
     await waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')
     await kill(fast!)
@@ -839,7 +850,11 @@ describe('wait in the route (no healthy target)', () => {
     d.wake()
     await started
     expect(heldSlots(s.queue), 'the fast lane, won in the wait').toEqual(['slot-0', 'fast-0'])
-    d.t += BOUND
+    const laneWon = d.t
+    expect(laneWon, 'CONTROL: the lane is won after the wait began').toBe(waitStart + INTERVAL)
+    // the wait's own bound, while a bound counted from the lane is still ahead
+    d.t = waitStart + BOUND
+    expect(d.t).toBeLessThan(laneWon + BOUND)
     const big = Array.from({ length: 11 }, (_, i) => ({ ...s.vitest.specs[0]!, moduleId: `/x/f${i}.test.mjs` }))
     expect(await firstWalk(s, big), 'the bound counted from the wait').toBe('admitted')
     expect(admits(s.rows())).toEqual([expect.objectContaining({ forced: 'wait', slot: 'overflow' })])
