@@ -144,6 +144,30 @@ npx dvitest status
 A holder's pid is shown as `alive` when a process with that pid exists. Status does not check
 that it is the same process: a pid can be reused.
 
+For a tool, `--json` prints the same state as one JSON object, and `--queue-dir DIR` reads
+another folder:
+
+```sh
+npx dvitest status --json --queue-dir /path/to/queue
+npx dvitest targets --json --queue-dir /path/to/queue
+```
+
+`status --json` gives `{ schema: 1, enabled, offReason?, dir, slots, waiting }`. Each slot is
+`{ name, kind, state, what, holder? }`: `state` is `free`, `held` or `not-measured` (the slot
+could not be looked at, for example a FIFO at its path; never read as free), and a held slot
+has `holder: { pid, alive, since, label }` (`pid` 0 when its stamp cannot be read). `waiting` is
+`{ runs, unreadable }`. With the queue off, `slots` and `waiting` are null and `offReason` says
+why. `--queue-dir` also works without `--json`.
+
+`targets --json` gives `{ schema: 1, file, problem, queue: { enabled, offReason?, dir },
+unreadable, targets }`. Each target is `{ name, transport, host, traits, maxFiles, paused,
+inFlight }`, and `inFlight` lists the runs this machine has in flight on it. With the queue off,
+`inFlight` and `unreadable` are null and the reason is in `queue.offReason`. It covers only the
+machine file's targets: a run on a target that only a project config names is in `listInFlight`,
+not in this output.
+
+`schema` goes up on a breaking change: refuse a schema you do not know.
+
 The queue folder keeps two journals, one JSON line per row: `admits.jsonl` (when each run got
 its slot, how long it waited, which slot) and `holds.jsonl` (how long it held it). A run that
 was killed writes no `holds.jsonl` row. A run that a policy refused writes one `admits.jsonl` row
@@ -200,7 +224,14 @@ admission is otherwise the same). `<pid>@<ts>` is not unique: two admissions by 
 same millisecond have the same `ts`. The entry also exports the slot lock
 (`acquireSlot`, `slotHolders`, `FAST_SLOT`), the budget (`slotBudget`, `effectiveCpus`,
 `CEILING`), the journals (`recordAdmit`, `readAdmits`, `readHolds`, `statsReport`), the waiters
-(`listWaiters`), `statusReport`, and `defaultQueueDir`, the folder a plain `dvitest status` reads.
+(`listWaiters`), the remote runs in flight (`listInFlight`), `statusReport`, `queueState` (what
+`status --json` prints), and `defaultQueueDir`, the folder a plain `dvitest status` reads.
+
+`listInFlight(dir)` returns `{ runs: [{ runId, target, since, files }], unreadable }`. Each remote
+attempt holds a kernel lock on its own file in `<queue folder>/remote/` while the transport runs
+(send, install, run), so a run that dies is not listed; the next attempt removes its file. A file
+that cannot be read is counted in `unreadable`, never dropped. With the queue off no file is
+written. A file that cannot be written never changes the run.
 
 ## Remote runs
 

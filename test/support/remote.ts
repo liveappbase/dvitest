@@ -23,7 +23,8 @@ export function copyHarness(dir: string): void {
   mkdirSync(into, { recursive: true })
   writeFileSync(join(into, 'package.json'), JSON.stringify({ name: 'dvt-harness', type: 'module' }))
   const dist = JSON.stringify(pathToFileURL(join(REPO, 'dist', 'src', 'index.js')).href)
-  for (const f of HARNESS) writeFileSync(join(into, f), readFileSync(join(SUPPORT, f), 'utf8').replace(`'../../dist/src/index.js'`, dist))
+  const queue = JSON.stringify(pathToFileURL(join(REPO, 'dist', 'src', 'queue', 'index.js')).href)
+  for (const f of HARNESS) writeFileSync(join(into, f), readFileSync(join(SUPPORT, f), 'utf8').replace(`'../../dist/src/index.js'`, dist).replace(`'../../dist/src/queue/index.js'`, queue))
 }
 
 export interface RemoteSpec {

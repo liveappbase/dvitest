@@ -1,6 +1,7 @@
 // `dvitest run [vitest options] [filters]`: `vitest run` with the dvitest pool and the queue, for
 // a project whose config does not name them. `dvitest status`: what the queue holds now. `dvitest
-// targets`: the machines this computer's machine file names.
+// targets`: the machines this computer's machine file names. With `--json`, each prints its state
+// as one JSON object (`schema: 1`) for a tool, read from `--queue-dir DIR` when given.
 //
 // The arguments are parsed by vitest's own CLI definition (createCLI), so unknown options,
 // `--help` and `--version` behave exactly as in `vitest run`.
@@ -35,7 +36,7 @@ export interface CliDeps {
   pool: typeof dvitest
 }
 
-export const USAGE = 'usage: dvitest run [vitest options] [filters]\n       dvitest status\n       dvitest targets'
+export const USAGE = 'usage: dvitest run [vitest options] [filters]\n       dvitest status [--json] [--queue-dir DIR]\n       dvitest targets [--json [--queue-dir DIR]]'
 
 type LooseOptions = CliOptions & Record<string, any>
 
@@ -157,16 +158,40 @@ async function start(filters: string[], options: LooseOptions, deps: CliDeps): P
   }
 }
 
+/** A folder given to --queue-dir: not empty, and never a flag (`--queue-dir --json`). */
+const folder = (v: string): boolean => v !== '' && !v.startsWith('--')
+
+/** `--json` and `--queue-dir DIR` (or `--queue-dir=DIR`); null on anything else. */
+function stateFlags(argv: string[]): { json: boolean; queueDir?: string } | null {
+  let json = false
+  let queueDir: string | undefined
+  for (let k = 0; k < argv.length; k++) {
+    const a = argv[k]!
+    if (a === '--json') json = true
+    else if (a === '--queue-dir' && k + 1 < argv.length && folder(argv[k + 1]!)) queueDir = argv[++k]
+    else if (a.startsWith('--queue-dir=') && folder(a.slice('--queue-dir='.length))) queueDir = a.slice('--queue-dir='.length)
+    else return null
+  }
+  return queueDir === undefined ? { json } : { json, queueDir }
+}
+
+const usage = (): void => {
+  process.stderr.write(`${USAGE}\n`)
+  process.exitCode = 2
+}
+
 /** `dvitest status`: the held slots, the waiting runs and 24 h of waits, from the queue folder
- *  the run would use (DVITEST_QUEUE_DIR, else ~/.dvitest/queue). */
+ *  the run would use (--queue-dir, else DVITEST_QUEUE_DIR, else ~/.dvitest/queue). `--json`: the
+ *  slots and the waiting runs as data (queue/status.ts). */
 async function status(argv: string[]): Promise<void> {
-  if (argv.length > 0) {
-    process.stderr.write(`${USAGE}\n`)
-    process.exitCode = 2
+  const f = stateFlags(argv)
+  if (f === null) return usage()
+  const q = await import('./queue/index.js')
+  const cfg = q.queueConfig(f.queueDir === undefined ? {} : { dir: f.queueDir }, process.env)
+  if (f.json) {
+    process.stdout.write(`${JSON.stringify(q.queueState(cfg))}\n`)
     return
   }
-  const q = await import('./queue/index.js')
-  const cfg = q.queueConfig({}, process.env)
   if (!cfg.enabled) {
     process.stdout.write(`the queue is off: ${cfg.offReason}\n`)
     return
@@ -175,14 +200,36 @@ async function status(argv: string[]): Promise<void> {
 }
 
 /** `dvitest targets`: this computer's machine file (remote/machine.ts) and each target in it. Exit
- *  1 when the file is there and not used. */
-function targets(argv: string[]): void {
-  if (argv.length > 0) {
-    process.stderr.write(`${USAGE}\n`)
-    process.exitCode = 2
+ *  1 when the file is there and not used. `--json`: the same, with what this machine has in
+ *  flight on each target (queue/inflight.ts); `inFlight` is null when the queue is off. */
+async function targets(argv: string[]): Promise<void> {
+  const flags = stateFlags(argv)
+  if (flags === null || (!flags.json && flags.queueDir !== undefined)) return usage()
+  const f = readMachineFile(process.env)
+  if (flags.json) {
+    const q = await import('./queue/index.js')
+    const cfg = q.queueConfig(flags.queueDir === undefined ? {} : { dir: flags.queueDir }, process.env)
+    const flying = cfg.enabled ? q.listInFlight(cfg.dir) : null
+    const body = {
+      schema: q.STATE_SCHEMA,
+      file: f.path,
+      problem: f.problem,
+      queue: cfg.enabled ? { enabled: true, dir: cfg.dir } : { enabled: false, offReason: cfg.offReason, dir: cfg.dir },
+      unreadable: flying === null ? null : flying.unreadable,
+      targets: f.targets.map((t) => ({
+        name: t.name,
+        transport: String(t.transport),
+        host: t.host ?? null,
+        traits: t.traits ?? [],
+        maxFiles: t.maxFiles ?? null,
+        paused: t.paused === true,
+        inFlight: flying === null ? null : flying.runs.filter((r) => r.target === t.name),
+      })),
+    }
+    process.stdout.write(`${JSON.stringify(body)}\n`)
+    if (f.problem !== null) process.exitCode = 1
     return
   }
-  const f = readMachineFile(process.env)
   const out = (l: string): void => {
     process.stdout.write(`${l}\n`)
   }
@@ -203,11 +250,7 @@ function targets(argv: string[]): void {
 export async function runCli(argv: string[], deps: CliDeps = { pool: dvitest }): Promise<void> {
   if (argv[0] === 'status') return status(argv.slice(1))
   if (argv[0] === 'targets') return targets(argv.slice(1))
-  if (argv[0] !== 'run') {
-    process.stderr.write(`${USAGE}\n`)
-    process.exitCode = 2
-    return
-  }
+  if (argv[0] !== 'run') return usage()
   let started: Promise<void> | undefined
   try {
     const cli = createCLI()

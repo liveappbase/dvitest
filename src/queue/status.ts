@@ -1,8 +1,10 @@
 // What `dvitest status` prints: the held slots (with their kind), the runs waiting, and the last
-// 24 hours of waits. Read-only: it creates no file and takes no slot for longer than an instant.
-import { slotHolders } from './lock.js'
+// 24 hours of waits; and with `--json`, the slots and the waiting runs as data. Read-only: it
+// creates no file and takes no slot for longer than an instant.
+import type { QueueConfig } from './config.js'
+import { FAST_SLOT, slotHolders, type SlotKind } from './lock.js'
 import { statsReport } from './record.js'
-import { listWaiters } from './waiters.js'
+import { listWaiters, type Waiter } from './waiters.js'
 
 const ago = (nowMs: number, sinceMs: number): string => {
   if (sinceMs <= 0) return 'since an unknown time'
@@ -37,4 +39,46 @@ export function statusReport(dir: string, budget: number, nowMs: number = Date.n
 
   out.push(statsReport(dir, nowMs))
   return out.join('\n')
+}
+
+/** The version of the `--json` shapes. A breaking change raises it; a reader refuses one it does not know. */
+export const STATE_SCHEMA = 1
+
+export interface SlotView {
+  name: string
+  kind: SlotKind
+  /** `not-measured`: the kernel could not be asked (a FIFO at the path, a damaged folder). Never free. */
+  state: 'free' | 'held' | 'not-measured'
+  what: string
+  /** Only on a held slot; pid 0 when its stamp is missing or unreadable. */
+  holder?: { pid: number; alive: boolean; since: number; label: string }
+}
+
+export interface QueueState {
+  schema: typeof STATE_SCHEMA
+  enabled: boolean
+  offReason?: string
+  dir: string
+  /** Null when the queue is off: nothing was measured. */
+  slots: SlotView[] | null
+  waiting: { runs: Waiter[]; unreadable: number } | null
+}
+
+/** What `dvitest status --json` prints. Read-only, as statusReport. */
+export function queueState(cfg: Pick<QueueConfig, 'enabled' | 'offReason' | 'dir' | 'budget'>): QueueState {
+  if (!cfg.enabled) return { schema: STATE_SCHEMA, enabled: false, offReason: cfg.offReason ?? 'the queue is off', dir: cfg.dir, slots: null, waiting: null }
+  const held = slotHolders(cfg.dir, { budget: cfg.budget })
+  const byName = new Map(held.map((h) => [h.name, h]))
+  const names: { name: string; kind: SlotKind }[] = []
+  for (let i = 0; i <= cfg.budget; i++) names.push({ name: `slot-${i}`, kind: i < cfg.budget ? 'normal' : 'overflow' })
+  for (const h of held) if (h.kind !== 'fast' && h.index > cfg.budget) names.push({ name: h.name, kind: h.kind })
+  names.push({ name: FAST_SLOT, kind: 'fast' })
+  const slots = names.map(({ name, kind }): SlotView => {
+    const h = byName.get(name)
+    if (h === undefined) return { name, kind, state: 'free', what: 'free' }
+    if (!h.measured) return { name, kind, state: 'not-measured', what: h.what }
+    return { name, kind, state: 'held', what: h.what, holder: { pid: h.pid, alive: h.alive, since: h.since, label: h.what } }
+  })
+  const { waiters, unreadable } = listWaiters(cfg.dir)
+  return { schema: STATE_SCHEMA, enabled: true, dir: cfg.dir, slots, waiting: { runs: waiters, unreadable } }
 }

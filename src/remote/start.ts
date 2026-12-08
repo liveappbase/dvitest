@@ -492,6 +492,7 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
           expected,
           into,
           script: (t: Target) => scripts.get(t.name)!,
+          queueDir: cfg?.enabled === true ? cfg.dir : null,
         },
         {
           out: say,
