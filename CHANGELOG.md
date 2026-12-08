@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
 dvitest says what it holds, as data, for a tool that shows a machine's test load.
 
