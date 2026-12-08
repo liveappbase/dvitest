@@ -407,7 +407,7 @@ describe('round 21, G: the auto route with every target parked', () => {
   const opts = { route: 'auto' as const, targets: [{ name: 'a', transport: 'ssh' as const, host: 'h' }] }
   it('every target parked: the run stays here, with a line', async () => {
     const c = await chooseRoute(opts, shape, { env: {}, localTraits: [], localSlotFree: async () => false, isParked: () => true })
-    expect(c).toEqual({ kind: 'local', reason: 'no healthy target', quiet: false, stay: 'no healthy target', fit: opts.targets })
+    expect(c).toEqual({ kind: 'local', reason: 'no healthy target', quiet: false, stay: 'no healthy target', fit: opts.targets, fitsHere: true })
   })
   it('CONTROL: a target that answers and a free local slot: here, quietly', async () => {
     const c = await chooseRoute(opts, shape, { env: {}, localTraits: [], localSlotFree: async () => true, isParked: () => false })

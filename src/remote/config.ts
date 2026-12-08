@@ -158,6 +158,10 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     }
   }
   if (o.machineTargets !== undefined && typeof o.machineTargets !== 'boolean') fail('machineTargets must be true or false')
+  for (const k of ['rerouteEveryMs', 'parkMs'] as const) {
+    const v: unknown = o.health?.[k]
+    if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v < 100)) fail(`health.${k} must be a number of 100 (ms) or more, not ${JSON.stringify(v) ?? String(v)}`)
+  }
   // null is not set, as 0.2.1 read it (env, traits, history and requires.traits)
   if (o.requires?.traits != null && !isWords(o.requires.traits)) fail('requires.traits must be a list of words')
   for (const k of ['traitsFor', 'localOnly'] as const) {

@@ -275,6 +275,8 @@ export interface RemoteMark {
   resultMs: number
   /** From the hand-off to the target to the run's start there. */
   waitMs?: number
+  /** The route's wait before it sent the run (no healthy target, then one came back). */
+  routeWaitMs?: number
   /** The exit code of vitest on the target. */
   rc: number
   fields: Fields
@@ -310,9 +312,9 @@ export class QueueRun {
   private remote: RemoteMark | null = null
   /** Why this start's run stays here although it was to go to a target (the send check). */
   private stayedHere: string | null = null
-  /** The slot the route took for this run (remote/start.ts): the first admission takes it instead
-   *  of a slot of its own; close() gives it back if none did. */
-  private kept: Slot | null = null
+  /** The slot the route took for this run (remote/start.ts), and how long the route waited for it:
+   *  the first admission takes it instead of a slot of its own; close() gives it back if none did. */
+  private kept: { slot: Slot; waitedMs: number } | null = null
   /** When the route began this run's wait: the first admission counts its wait from there. */
   private since: number | null = null
   private readonly closing = new AbortController()
@@ -439,11 +441,10 @@ export class QueueRun {
   }
 
   /** The route holds a slot for this run: the run's admission. */
-  keepSlot(slot: Slot, since: number): void {
+  keepSlot(slot: Slot, waitedMs: number): void {
     if (this.closed) return slot.release()
     this.dropKept()
-    this.kept = slot
-    this.since = since
+    this.kept = { slot, waitedMs }
   }
 
   /** The route waited for this run since `since`, and holds no slot for it. */
@@ -459,7 +460,7 @@ export class QueueRun {
   private dropKept(): void {
     const k = this.kept
     this.kept = null
-    k?.release()
+    k?.slot.release()
   }
 
   /** The run went to a target, and this start merges its result. */
@@ -486,7 +487,7 @@ export class QueueRun {
       this.deps.out(`dvitest: target "${m.target}" exited with code ${m.rc}, but its report has no failure — the run is RED`)
     }
     if (m.cfg?.enabled === true) {
-      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, fields: m.fields })
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, fields: m.fields })
     }
   }
 
@@ -569,6 +570,9 @@ export class QueueRun {
   /** Hold this start's one slot for this run: share a held normal slot, join the wait in flight,
    *  or start the wait. Returns when a slot is held, or when none will be (bypassed, closed). */
   private async admitOnce(q: QueueModule, cfg: QueueConfig, specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
+    // a fast lane the route kept is no admission for a run that is not small: it goes back, and
+    // the run waits for a normal slot
+    if (this.kept?.slot.name === q.FAST_SLOT && !ctx.small) this.dropKept()
     let waited = false
     for (;;) {
       if (this.closed) return
@@ -580,7 +584,6 @@ export class QueueRun {
       }
       // nothing held, or only the fast lane and this run is not small: it waits for a normal slot
       let w = this.pending
-      let handOver = false
       if (w === null) {
         if (waited) {
           // the wait ended with no slot (bypassed, the queue failed): the run goes on unqueued,
@@ -588,7 +591,6 @@ export class QueueRun {
           if (held !== null) this.uncap()
           return
         }
-        handOver = this.kept !== null
         w = this.startWait(null, q, cfg, ctx, fields)
       } else if (w.small && !ctx.small) {
         // the wait becomes a wait for a normal slot, and the runs already in it wait on with it
@@ -596,8 +598,7 @@ export class QueueRun {
         w = this.startWait(w, q, cfg, ctx, fields)
       }
       await w.done
-      // a slot the route kept is not a wait: a fast lane under a run that is not small waits on
-      waited = !handOver
+      waited = true
     }
   }
 

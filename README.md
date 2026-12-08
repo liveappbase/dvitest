@@ -285,11 +285,19 @@ project whose dvitest() has no targets comes first: give each project the same
   parked takes it (one line says so). When both happen at once, the local slot wins. The run holds
   no local slot while it is sent. The wait shows as the queue's does: a "still waiting" line every
   `queue.heartbeatMs`, and an entry in `dvitest status` (and `status --json`) whose label ends in
-  "(waits for a local slot or a target)", gone as soon as the wait ends. Ctrl-C ends the wait (exit code 130, no journal row). The queue's
-  bound (`queue.maxWaitMs`) counts from the start of this wait: past it, the run takes the
-  overflow slot here, as a run that waits in the queue does. Only this stay waits: a run that stays
-  for any other reason (its size, its traits, `localOnly`, a variable, the manual route) goes to the
-  queue at once.
+  "(waits for a local slot or a target)", gone as soon as the wait ends. Ctrl-C ends the wait
+  (exit code 130, no journal row). The queue's bound (`queue.maxWaitMs`) counts from the start of
+  this wait, also when a send after it fails and the run falls back here: past it, the run takes
+  the overflow slot here, as a run that waits in the queue does. The journal row's `waitedS` is
+  the wait up to the moment the run got its slot (0 for a slot the route found free), and on a
+  remote run's row, the wait before it was sent (0 when it was sent at once).
+- A run that needs a trait this machine lacks waits for a target only: it takes no local slot
+  while it waits. Past the queue's bound it runs here, as before.
+- Only this stay waits. A run that stays for any other reason (its size, its traits, `localOnly`,
+  a variable, the manual route) goes to the queue at once, and so does a run of no test file and
+  a run the send check would keep here anyway (`--changed`, `--last-failed`, `vitest related`).
+- `health.rerouteEveryMs` and `health.parkMs` must be numbers of 100 (ms) or more; anything else
+  fails the config load.
 - `requires.traits`: a run goes only to a target that has all of them. Under `auto`, a run that
   needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
   its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).

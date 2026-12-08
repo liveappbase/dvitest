@@ -139,27 +139,42 @@ const waitSettings = (opts: Record<string, any>): { boundMs: number; heartbeatMs
 }
 
 /** The wait's sleep: ends early on an abort, never rejects. */
-const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> =>
+export const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> =>
   new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true })
+    const onAbort = () => (clearTimeout(timer), resolve())
+    const timer = setTimeout(() => (signal.removeEventListener('abort', onAbort), resolve()), ms)
+    signal.addEventListener('abort', onAbort, { once: true })
   })
+
+type Take = () => Promise<Slot | 'busy' | 'free'>
 
 /** Test seams of routeStart. */
 export interface RouteSeams {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+  /** Around each try for a local slot in the wait. */
+  take?: (real: Take) => ReturnType<Take>
 }
+
+type Waited =
+  | { kind: 'slot'; slot: Slot; waitedMs: number }
+  | { kind: 'remote'; targets: Target[] }
+  | { kind: 'bound' }
+  | { kind: 'unusable' }
+  | { kind: 'stopped' }
+  | { kind: 'closed' }
 
 /** THE WAIT OF A RUN THAT FITS A TARGET THAT IS PARKED, in the route (a route takes effect only
  *  before vitest starts the run): a local slot, held for the run; else a fitted target that is no
  *  longer parked; else a sleep. Past `boundMs` it ends with no slot, and the queue's own bound
  *  (admit.ts, counted from `since`) takes the overflow slot. Ctrl-C and the start's close end it,
  *  holding nothing. THE WAIT IS VISIBLE as the queue's is: an entry `dvitest status` lists while it
- *  waits, and a line every `heartbeatMs`. */
+ *  waits, and a line every `heartbeatMs`. A run that needs what this machine lacks (`local` false)
+ *  never takes a local slot here: only a target, or the bound. */
 async function waitForSlotOrTarget(o: {
   fit: Target[]
+  local: boolean
   isParked: (name: string) => boolean
-  take: () => Promise<Slot | 'busy' | 'free'>
+  take: Take
   everyMs: number
   since: number
   boundMs: number
@@ -168,11 +183,15 @@ async function waitForSlotOrTarget(o: {
   sleep: (ms: number, signal: AbortSignal) => Promise<void>
   enter: () => Promise<{ leave: () => void } | null>
   say: (line: string) => void
-}): Promise<{ kind: 'slot'; slot: Slot | null } | { kind: 'remote'; targets: Target[] } | { kind: 'stopped' } | { kind: 'closed' }> {
+  /** The line that says the wait began. */
+  first: string
+}): Promise<Waited> {
   const ctl = new AbortController()
   const onSignal = () => ctl.abort()
   const onClose = () => ctl.abort()
   o.closed.addEventListener('abort', onClose, { once: true })
+  // a start closed before this listener was added
+  if (o.closed.aborted) ctl.abort()
   const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
   process.removeAllListeners('SIGINT')
   process.removeAllListeners('SIGTERM')
@@ -182,22 +201,26 @@ async function waitForSlotOrTarget(o: {
   let ticket: { leave: () => void } | null = null
   let lastBeat = o.since
   try {
+    if (ctl.signal.aborted) return ended()
+    o.say(o.first)
     ticket = await o.enter()
     for (;;) {
       if (ctl.signal.aborted) return ended()
-      const got = await o.take()
+      const got = o.local ? await o.take() : 'busy'
       if (got !== 'busy') {
-        if (!ctl.signal.aborted) return { kind: 'slot', slot: got === 'free' ? null : got }
-        if (got !== 'free') got.release()
-        return ended()
+        if (ctl.signal.aborted) {
+          if (got !== 'free') got.release()
+          return ended()
+        }
+        return got === 'free' ? { kind: 'unusable' } : { kind: 'slot', slot: got, waitedMs: Date.now() - o.since }
       }
       const pool = o.fit.filter((t) => !o.isParked(t.name))
       if (pool.length > 0) return { kind: 'remote', targets: pool }
       const now = Date.now()
       const left = o.since + o.boundMs - now
-      if (left <= 0) return { kind: 'slot', slot: null }
+      if (left <= 0) return { kind: 'bound' }
       if (now - lastBeat >= o.heartbeatMs) {
-        o.say(`dvitest: still waiting — for a local slot or a target, waited ${Math.round((now - o.since) / 1000)}s`)
+        o.say(`dvitest: still waiting — for ${o.local ? 'a local slot or a target' : 'a target'}, waited ${Math.round((now - o.since) / 1000)}s`)
         lastBeat = now
       }
       await o.sleep(Math.max(1, Math.min(o.everyMs, left, lastBeat + o.heartbeatMs - now)), ctl.signal)
@@ -346,15 +369,20 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
   const p = probed as Slot | null
   const keep = choice.kind === 'local' && choice.stay === 'local slot free' ? p : null
   if (p !== null && keep === null) p.release()
-  if (choice.kind === 'local' && choice.stay === 'no healthy target' && choice.fit !== undefined) {
-    say(`dvitest: ${choice.reason} — this run waits for a local slot or a target`)
+  // A RUN THAT CANNOT LEAVE does not wait for a target: no file, or a selection the send check refuses
+  const mayLeave = async () => (await glob()).length > 0 && shape.selection == null && shape.command !== 'related'
+  let routeWaitMs = 0
+  if (choice.kind === 'local' && choice.stay === 'no healthy target' && choice.fit !== undefined && (await mayLeave())) {
     const fast = await small()
     const w = waitSettings(opts)
     const label = `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120)
+    const real: Take = () => trySlot(opts, fast)
+    const forWhat = choice.fitsHere === false ? 'a target' : 'a local slot or a target'
     const waited = await waitForSlotOrTarget({
       fit: choice.fit,
+      local: choice.fitsHere !== false,
       isParked,
-      take: () => trySlot(opts, fast),
+      take: seams.take === undefined ? real : () => seams.take!(real),
       everyMs: opts.health?.rerouteEveryMs ?? REROUTE_EVERY_MS,
       since,
       boundMs: w.boundMs,
@@ -365,12 +393,13 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
         if (w.dir === null) return null
         try {
           const q = await import('../queue/index.js')
-          return q.enterWaiting(w.dir, { since, what: `${label} (waits for a local slot or a target)`, kind: 'vitest', tree: q.treeName(process.cwd()) })
+          return q.enterWaiting(w.dir, { since, what: `${label} (waits for ${forWhat})`, kind: 'vitest', tree: q.treeName(process.cwd()) })
         } catch {
           return null
         }
       },
       say,
+      first: `dvitest: ${choice.reason} — this run waits for ${forWhat}`,
     })
     if (waited.kind === 'closed') return
     if (waited.kind === 'stopped') {
@@ -378,18 +407,24 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
       process.exit(130)
       return
     }
-    if (waited.kind === 'slot') {
-      say('dvitest: this run stays here — a local slot is free')
+    if (waited.kind !== 'remote') {
+      if (waited.kind === 'slot') say('dvitest: this run stays here — a local slot is free')
+      else if (waited.kind === 'unusable') say('dvitest: this run stays here — the queue could not be used while it waited')
+      else if (choice.fitsHere === false) say(`dvitest: this run stays here — ${choice.reason}`)
+      else say(`dvitest: this run stays here — ${choice.reason}, and no local slot after ${Math.round((Date.now() - since) / 1000)}s: past the queue's bound, it takes the overflow slot`)
       run.keepHere(choice.stay)
-      if (waited.slot !== null) run.keepSlot(waited.slot, since)
+      if (waited.kind === 'slot') run.keepSlot(waited.slot, waited.waitedMs)
       else run.waitedSince(since)
       return
     }
     say(`dvitest: target "${waited.targets[0]!.name}" is no longer parked — this run goes there`)
+    // a send that falls back here keeps the wait's bound
+    run.waitedSince(since)
+    routeWaitMs = Date.now() - since
     choice = { kind: 'remote' as const, targets: waited.targets }
   }
   if (choice.kind === 'local') {
-    if (keep !== null) run.keepSlot(keep, since)
+    if (keep !== null) run.keepSlot(keep, 0)
     if (!choice.quiet) say(`dvitest: this run stays here — ${choice.reason}`)
     // THE JOURNAL says why a run that could have gone stayed
     if (choice.stay !== undefined) run.keepHere(choice.stay)
@@ -677,13 +712,13 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
         return
       }
       case 'red':
-        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }) }, fields: outcome.fields })
+        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, waitedMs: routeWaitMs, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }) }, fields: outcome.fields })
         throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
       case 'merged': {
         keepInto = true
         const cleanup = () => rmSync(into, { recursive: true, force: true })
         vitest.config.mergeReports = outcome.blobDir
-        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), rc: outcome.rc, fields: outcome.fields, cfg })
+        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, routeWaitMs, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), rc: outcome.rc, fields: outcome.fields, cfg })
         vitest.onClose(cleanup)
         process.once('exit', cleanup)
       }

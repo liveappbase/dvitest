@@ -39,8 +39,9 @@ export interface RunShape {
 }
 
 /** A local choice's `stay` is the journal's reason (`stayedHere`) for a run that could have gone;
- *  `fit`, on a stay for no healthy target, the targets that take the run once one is unparked. */
-export type RouteChoice = { kind: 'local'; reason: string; quiet: boolean; stay?: string; fit?: Target[] } | { kind: 'remote'; targets: Target[] }
+ *  on a stay for no healthy target, `fit` is the targets that take the run once one is unparked,
+ *  and `fitsHere` whether this machine has every trait it needs. */
+export type RouteChoice = { kind: 'local'; reason: string; quiet: boolean; stay?: string; fit?: Target[]; fitsHere?: boolean } | { kind: 'remote'; targets: Target[] }
 
 export interface RouteDeps {
   env: Record<string, string | undefined>
@@ -164,6 +165,6 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   // local slot stays; only a run that fits a target and has no slot here says that no target answers
   if (localFits && (await deps.localSlotFree())) return local('a local slot is free', true, 'local slot free')
   const pool = withTraits.filter((t) => !deps.isParked(t.name))
-  if (pool.length === 0) return { kind: 'local', reason: need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', quiet: false, stay: 'no healthy target', fit: withTraits }
+  if (pool.length === 0) return { kind: 'local', reason: need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', quiet: false, stay: 'no healthy target', fit: withTraits, fitsHere: localFits }
   return { kind: 'remote', targets: pool }
 }
