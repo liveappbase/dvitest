@@ -277,10 +277,17 @@ project whose dvitest() has no targets comes first: give each project the same
   it, the run is local and nothing is said.
 - `route: 'auto'`: a run goes to the first healthy target ONLY when every local slot of the queue
   is held. With a free local slot it stays here, because a small local run with a free slot ends
-  sooner than the fixed cost of a remote run. "A local slot is free" comes from a look at the
-  queue before the run is admitted (a slot taken and given back at once), so a run that starts
-  just after may still wait. A run that fits a target, has no free local slot and finds no
-  healthy target (each one parked) stays here, and one line says so.
+  sooner than the fixed cost of a remote run. The slot the route finds free is the slot the run
+  keeps: no other run can take it before this run starts, and its journal row says it waited 0 s.
+- A run that fits a target, has no free local slot and finds no healthy target (each one parked)
+  waits, and one line says so. While it waits it looks again every 15 s (`health: {
+  rerouteEveryMs }`): a local slot that frees is kept for the run, and a target that is no longer
+  parked takes it (one line says so). When both happen at once, the local slot wins. The run holds
+  no local slot while it is sent. Ctrl-C ends the wait (exit code 130, no journal row). The queue's
+  bound (`queue.maxWaitMs`) counts from the start of this wait: past it, the run takes the
+  overflow slot here, as a run that waits in the queue does. Only this stay waits: a run that stays
+  for any other reason (its size, its traits, `localOnly`, a variable, the manual route) goes to the
+  queue at once.
 - `requires.traits`: a run goes only to a target that has all of them. Under `auto`, a run that
   needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
   its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).

@@ -27,7 +27,8 @@ import { basename, dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
-import { queueConfig, type QueueConfig } from '../queue/config.js'
+import type { Slot } from '../queue/lock.js'
+import { DEFAULT_MAX_WAIT_MS, queueConfig, type QueueConfig } from '../queue/config.js'
 import { recordAdmit } from '../queue/record.js'
 import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
@@ -101,24 +102,87 @@ export function runShape(vitest: VitestLike, argv: readonly string[] = process.a
   }
 }
 
-/** Is a local slot free right now? A non-blocking try on the queue (a held slot is given back at
- *  once). A queue that is off or cannot be used counts as free: the run stays here. */
-async function localSlotFree(opts: { queue?: RemoteOptions & { dir?: string } } & Record<string, any>, small: boolean): Promise<boolean> {
+/** A non-blocking try for a local slot, held under the run's own label: the slot, `busy`, or
+ *  `free` when the queue is off or cannot be used (the run stays here, and admits as it would). */
+async function trySlot(opts: { queue?: RemoteOptions & { dir?: string } } & Record<string, any>, small: boolean): Promise<Slot | 'busy' | 'free'> {
   let cfg: QueueConfig
   try {
     cfg = queueConfig(opts.queue ?? {}, process.env)
   } catch {
-    return true
+    return 'free'
   }
-  if (!cfg.enabled) return true
+  if (!cfg.enabled) return 'free'
   try {
     const q = await import('../queue/index.js')
-    const slot = q.acquireSlot(cfg.dir, { budget: cfg.budget, label: 'dvitest: is a slot free?', fast: small })
-    if (slot === null) return false
-    slot.release()
-    return true
+    const slot = q.acquireSlot(cfg.dir, { budget: cfg.budget, label: `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120), fast: small })
+    if (slot === null) return 'busy'
+    if (slot.bypassed === true) {
+      slot.release()
+      return 'free'
+    }
+    return slot
   } catch {
-    return true
+    return 'free'
+  }
+}
+
+const REROUTE_EVERY_MS = 15_000
+
+const queueBound = (opts: Record<string, any>): number => {
+  try {
+    return queueConfig(opts.queue ?? {}, process.env).maxWaitMs
+  } catch {
+    return DEFAULT_MAX_WAIT_MS
+  }
+}
+
+/** THE WAIT OF A RUN THAT FITS A TARGET THAT IS PARKED, in the route (a route takes effect only
+ *  before vitest starts the run): a local slot, held for the run; else a fitted target that is no
+ *  longer parked; else a sleep. Past `boundMs` it ends with no slot, and the queue's own bound
+ *  (admit.ts, counted from `since`) takes the overflow slot. Ctrl-C and the start's close end it,
+ *  holding nothing. */
+async function waitForSlotOrTarget(o: {
+  fit: Target[]
+  isParked: (name: string) => boolean
+  take: () => Promise<Slot | 'busy' | 'free'>
+  everyMs: number
+  since: number
+  boundMs: number
+  closed: AbortSignal
+}): Promise<{ kind: 'slot'; slot: Slot | null } | { kind: 'remote'; targets: Target[] } | { kind: 'stopped' } | { kind: 'closed' }> {
+  const ctl = new AbortController()
+  const onSignal = () => ctl.abort()
+  const onClose = () => ctl.abort()
+  o.closed.addEventListener('abort', onClose, { once: true })
+  const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
+  process.removeAllListeners('SIGINT')
+  process.removeAllListeners('SIGTERM')
+  process.on('SIGINT', onSignal)
+  process.on('SIGTERM', onSignal)
+  const ended = () => (o.closed.aborted ? { kind: 'closed' as const } : { kind: 'stopped' as const })
+  try {
+    for (;;) {
+      if (ctl.signal.aborted) return ended()
+      const got = await o.take()
+      if (got !== 'busy') {
+        if (!ctl.signal.aborted) return { kind: 'slot', slot: got === 'free' ? null : got }
+        if (got !== 'free') got.release()
+        return ended()
+      }
+      const pool = o.fit.filter((t) => !o.isParked(t.name))
+      if (pool.length > 0) return { kind: 'remote', targets: pool }
+      const left = o.since + o.boundMs - Date.now()
+      if (left <= 0) return { kind: 'slot', slot: null }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(o.everyMs, left))
+        ctl.signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true })
+      })
+    }
+  } finally {
+    o.closed.removeEventListener('abort', onClose)
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+    for (const [sig, fns] of Object.entries(saved)) for (const fn of fns) process.on(sig, fn as () => void)
   }
 }
 
@@ -228,17 +292,65 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     return specs
   }
   const shape = runShape(vitest)
-  const choice = await chooseRoute(opts, shape, {
-    env,
-    localTraits: [process.platform, process.arch],
-    localSlotFree: async () => {
-      const n = (await glob()).length
-      return localSlotFree(opts, n >= 1 && n <= 10)
-    },
-    isParked,
-    files: async () => (await glob()).map((s) => s.moduleId),
-  })
+  const small = async () => {
+    const n = (await glob()).length
+    return n >= 1 && n <= 10
+  }
+  // THE PROBED SLOT IS KEPT for a run that stays because it is free: given back, it could be gone
+  // by the time the run asks the queue for one
+  let probed: Slot | null = null
+  let choice
+  try {
+    choice = await chooseRoute(opts, shape, {
+      env,
+      localTraits: [process.platform, process.arch],
+      localSlotFree: async () => {
+        const got = await trySlot(opts, await small())
+        if (got === 'busy') return false
+        if (got !== 'free') probed = got
+        return true
+      },
+      isParked,
+      files: async () => (await glob()).map((s) => s.moduleId),
+    })
+  } catch (e) {
+    ;(probed as Slot | null)?.release()
+    throw e
+  }
+  const since = Date.now()
+  const p = probed as Slot | null
+  const keep = choice.kind === 'local' && choice.stay === 'local slot free' ? p : null
+  if (p !== null && keep === null) p.release()
+  if (choice.kind === 'local' && choice.stay === 'no healthy target' && choice.fit !== undefined) {
+    say(`dvitest: ${choice.reason} — this run waits for a local slot or a target`)
+    const fast = await small()
+    const waited = await waitForSlotOrTarget({
+      fit: choice.fit,
+      isParked,
+      take: () => trySlot(opts, fast),
+      everyMs: opts.health?.rerouteEveryMs ?? REROUTE_EVERY_MS,
+      since,
+      boundMs: queueBound(opts),
+      closed: run.closedSignal,
+    })
+    if (waited.kind === 'closed') return
+    if (waited.kind === 'stopped') {
+      say('dvitest: stopped — while it waited for a local slot or a target')
+      process.exit(130)
+      return
+    }
+    if (waited.kind === 'slot') {
+      say('dvitest: this run stays here — a local slot is free')
+      run.keepHere(choice.stay)
+      if (waited.slot !== null) run.keepSlot(waited.slot, since)
+      else run.waitedSince(since)
+      return
+    }
+    say(`dvitest: target "${waited.targets[0]!.name}" is no longer parked — this run goes there`)
+    choice = { kind: 'remote' as const, targets: waited.targets }
+  }
   if (choice.kind === 'local') {
+    if (keep !== null) run.keepSlot(keep, since)
     if (!choice.quiet) say(`dvitest: this run stays here — ${choice.reason}`)
     // THE JOURNAL says why a run that could have gone stayed
     if (choice.stay !== undefined) run.keepHere(choice.stay)

@@ -400,14 +400,14 @@ describe('round 21, F: what rtest is given', () => {
   })
 })
 
-// - G, THE AUTO ROUTE WITH EVERY TARGET PARKED: the run stays here, and says so in one line.
-//   CONTROL: a free local slot keeps it here quietly.
+// - G, THE AUTO ROUTE WITH EVERY TARGET PARKED: the run stays here, and says so in one line; the
+//   answer names the targets it fits (start.ts waits on them). CONTROL: a free local slot keeps it here quietly.
 describe('round 21, G: the auto route with every target parked', () => {
   const shape = { watch: false, ui: false, update: false, coverage: false, mergeReports: false, standalone: false, browser: false, blobReporter: false, command: 'run' }
   const opts = { route: 'auto' as const, targets: [{ name: 'a', transport: 'ssh' as const, host: 'h' }] }
   it('every target parked: the run stays here, with a line', async () => {
     const c = await chooseRoute(opts, shape, { env: {}, localTraits: [], localSlotFree: async () => false, isParked: () => true })
-    expect(c).toEqual({ kind: 'local', reason: 'no healthy target', quiet: false, stay: 'no healthy target' })
+    expect(c).toEqual({ kind: 'local', reason: 'no healthy target', quiet: false, stay: 'no healthy target', fit: opts.targets })
   })
   it('CONTROL: a target that answers and a free local slot: here, quietly', async () => {
     const c = await chooseRoute(opts, shape, { env: {}, localTraits: [], localSlotFree: async () => true, isParked: () => false })

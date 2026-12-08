@@ -60,6 +60,10 @@ export interface AdmitOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
   /** Stops the wait: admit() then RESOLVES `{ aborted: true }`, holds nothing and journals nothing. */
   signal?: AbortSignal
+  /** A slot the caller already holds (the route's probe or its wait): admitted at once. */
+  held?: Slot
+  /** When this run's wait began, if before this call (the route's wait). Default: now. */
+  since?: number
   /** How a slot is taken; injected only so a test can see the forced call's options. */
   acquire?: typeof acquireSlot
   probeLoad?: () => number
@@ -147,11 +151,17 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   const now = opts.now ?? Date.now
   const sleep = opts.sleep ?? realSleep
   const probeLoad = opts.probeLoad ?? (() => loadavg()[0] ?? Number.NaN)
-  const started = now()
+  const started = opts.since ?? now()
   const kind = opts.kind ?? 'vitest'
   const maxWaitMs = opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS
   const pollMs = opts.pollMs ?? POLL_MS
-  const take = opts.acquire ?? acquireSlot
+  const acquire = opts.acquire ?? acquireSlot
+  let kept = opts.held ?? null
+  const take: typeof acquireSlot = (dir, o) => {
+    const k = kept
+    kept = null
+    return k ?? acquire(dir, o)
+  }
   const small = opts.small === true
   const tree = treeName(process.cwd())
   const label = (opts.label ?? kind).slice(0, 120)

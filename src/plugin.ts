@@ -75,6 +75,7 @@
 // sending side moves a run to another target only before that line.
 import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
+import type { Slot } from './queue/lock.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
 import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
@@ -309,6 +310,12 @@ export class QueueRun {
   private remote: RemoteMark | null = null
   /** Why this start's run stays here although it was to go to a target (the send check). */
   private stayedHere: string | null = null
+  /** The slot the route took for this run (remote/start.ts): the first admission takes it instead
+   *  of a slot of its own; close() gives it back if none did. */
+  private kept: Slot | null = null
+  /** When the route began this run's wait: the first admission counts its wait from there. */
+  private since: number | null = null
+  private readonly closing = new AbortController()
 
   constructor(
     private readonly host: RunHost,
@@ -336,6 +343,14 @@ export class QueueRun {
   }
 
   async onTestRunStart(specs: readonly TestSpecification[]): Promise<void> {
+    try {
+      await this.startRun(specs)
+    } finally {
+      this.dropKept()
+    }
+  }
+
+  private async startRun(specs: readonly TestSpecification[]): Promise<void> {
     if (this.closed) return
     // A REMOTE RUN: this start only merges the target's result. No slot, no policy: the policy was
     // asked before the run left, and the slot was taken in the target's queue.
@@ -421,6 +436,30 @@ export class QueueRun {
    *  never a value). */
   keepHere(why: string): void {
     this.stayedHere = why
+  }
+
+  /** The route holds a slot for this run: the run's admission. */
+  keepSlot(slot: Slot, since: number): void {
+    if (this.closed) return slot.release()
+    this.dropKept()
+    this.kept = slot
+    this.since = since
+  }
+
+  /** The route waited for this run since `since`, and holds no slot for it. */
+  waitedSince(since: number): void {
+    this.since = since
+  }
+
+  /** Aborted when this start closes. */
+  get closedSignal(): AbortSignal {
+    return this.closing.signal
+  }
+
+  private dropKept(): void {
+    const k = this.kept
+    this.kept = null
+    k?.release()
   }
 
   /** The run went to a target, and this start merges its result. */
@@ -541,6 +580,7 @@ export class QueueRun {
       }
       // nothing held, or only the fast lane and this run is not small: it waits for a normal slot
       let w = this.pending
+      let handOver = false
       if (w === null) {
         if (waited) {
           // the wait ended with no slot (bypassed, the queue failed): the run goes on unqueued,
@@ -548,6 +588,7 @@ export class QueueRun {
           if (held !== null) this.uncap()
           return
         }
+        handOver = this.kept !== null
         w = this.startWait(null, q, cfg, ctx, fields)
       } else if (w.small && !ctx.small) {
         // the wait becomes a wait for a normal slot, and the runs already in it wait on with it
@@ -555,7 +596,8 @@ export class QueueRun {
         w = this.startWait(w, q, cfg, ctx, fields)
       }
       await w.done
-      waited = true
+      // a slot the route kept is not a wait: a fast lane under a run that is not small waits on
+      waited = !handOver
     }
   }
 
@@ -583,7 +625,12 @@ export class QueueRun {
         )
       }
     }
+    const { kept, since } = this
+    this.kept = null
+    this.since = null
     const a = await q.admit({
+      ...(kept === null ? {} : { held: kept }),
+      ...(since === null ? {} : { since }),
       dir: cfg.dir,
       budget: cfg.budget,
       heartbeatMs: cfg.heartbeatMs,
@@ -652,7 +699,9 @@ export class QueueRun {
     // a merge that never reached its end (it threw) still writes its row
     this.finishRemote()
     this.closed = true
+    this.closing.abort()
     this.pending?.ctl.abort()
+    this.dropKept()
     this.release()
   }
 
