@@ -29,7 +29,15 @@
 //   the wait's probe waits for nothing and holds nothing. The bound and an unusable queue each say
 //   their own line. The wait's sleep leaves no abort listener behind. health.rerouteEveryMs and
 //   health.parkMs below 100 (or not finite) fail the config load.
-import { existsSync, readFileSync } from 'node:fs'
+// - Review round 2: a selection that changed during the wait is not sent (the run stays here, with
+//   a line); CONTROL: an unchanged one is sent. A close while a probe answers "busy" sends nothing.
+//   With an injected clock: the bound is checked before the targets on every round, so a target
+//   that comes back only after the bound does not take the run, and the admission takes the
+//   overflow slot on its first walk; heartbeat wakes print and do not probe (probes only at the
+//   re-check ticks); the admission journals the captured wait, not a second clock read. A queue
+//   that is off does not wait. A kept fast lane under a run found not small goes back before the
+//   policy runs. A run the send check would keep here does not wait.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getEventListeners } from 'node:events'
@@ -55,13 +63,16 @@ interface Sent {
   held: string[]
 }
 
-function transport(sent: Sent[], queue: string, fail = false): Transport {
+function transport(sent: Sent[], queue: string, fail?: { at: () => number }): Transport {
   return {
     name: 'fake',
     async probe() {},
     async run(r: TransportRun) {
       sent.push({ at: Date.now(), held: heldSlots(queue) })
-      if (fail) throw new Error('the target could not start the run')
+      if (fail !== undefined) {
+        while (Date.now() <= fail.at()) await sleep(20)
+        throw new Error('the target could not start the run')
+      }
       r.onStderr(Buffer.from(`dvitest: started ${r.run}\n`))
       return { code: 0, stdout: tarOf({ [`blob/${r.run}.json`]: goodBlob(), rc: '0\n', top: '/target/top', modules: JSON.stringify({ run: r.run, modules: [], own: [] }) }) }
     },
@@ -77,7 +88,7 @@ function fakeVitest(root: string, n: number) {
     version: VERSION,
     config: { watch: false, reporters: [] as unknown[], root } as Record<string, any> & { watch: boolean; reporters: unknown[]; root: string },
     projects: [],
-    globTestSpecifications: async () => specs as never[],
+    globTestSpecifications: async () => [...specs] as never[],
     clearSpecificationsCache: () => {},
     onClose: () => {},
     specs,
@@ -113,6 +124,8 @@ interface Setup {
   target: Target
   rows: () => any[]
   calls: { traitsFor: number; localOnly: number }
+  /** What the QueueRun printed. */
+  out: string[]
 }
 
 /** This process's entries in the queue's waiting list. */
@@ -126,7 +139,7 @@ function stderrLines(): { at: number; line: string }[] {
   return lines
 }
 
-function setup(n: number, o: { target?: Partial<Target>; extra?: Record<string, any>; queue?: Record<string, number>; failSend?: boolean } = {}): Setup {
+function setup(n: number, o: { target?: Partial<Target>; extra?: Record<string, any>; queue?: Record<string, number | string>; failAt?: () => number; now?: () => number } = {}): Setup {
   const dir = freshRemote()
   const queue = join(tempDir(), 'queue')
   const cache = join(tempDir(), 'cache')
@@ -135,7 +148,7 @@ function setup(n: number, o: { target?: Partial<Target>; extra?: Record<string, 
   for (const k of ['DVITEST_ROLE', 'DVITEST_CHILD', 'DVITEST_QUEUE_HELD', 'DVITEST_LOCAL', 'DVITEST_TARGET', 'DVITEST_QUEUE_DIR', 'DVITEST_QUEUE_SLOTS']) delete process.env[k]
   process.env.DVITEST_CACHE_DIR = cache
   const sent: Sent[] = []
-  const target: Target = { name: 'box', transport: transport(sent, queue, o.failSend), ...o.target }
+  const target: Target = { name: 'box', transport: transport(sent, queue, o.failAt === undefined ? undefined : { at: o.failAt }), ...o.target }
   const calls = { traitsFor: 0, localOnly: 0 }
   const opts = {
     route: 'auto' as const,
@@ -147,10 +160,11 @@ function setup(n: number, o: { target?: Partial<Target>; extra?: Record<string, 
     ...o.extra,
   }
   const vitest = fakeVitest(dir, n)
-  const run = new QueueRun(vitest as never, opts, { out: () => {} })
+  const out: string[] = []
+  const run = new QueueRun(vitest as never, opts, { out: (l: string) => out.push(l), ...(o.now === undefined ? {} : { now: o.now }) } as never)
   const journal = join(queue, 'admits.jsonl')
   const rows = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
-  return { queue, cache, vitest, opts, run, sent, target, rows, calls }
+  return { queue, cache, vitest, opts, run, sent, target, rows, calls, out }
 }
 
 const hold = async (queue: string, o: { budget: number; fast?: boolean }) => {
@@ -173,6 +187,24 @@ describe('keep the probed slot (a local slot is free)', () => {
     expect(admits(s.rows())).toEqual([expect.objectContaining({ waitedS: 0, slot: 'normal', stayedHere: 'local slot free' })])
     s.run.close()
     expect(heldSlots(s.queue)).toEqual([])
+  })
+
+  it('a kept fast lane under a run found not small goes back before annotate and the policy: another run can take it', async () => {
+    let open = () => {}
+    const gate = new Promise<void>((r) => (open = r))
+    const s = setup(3, { extra: { annotate: async () => (await gate, {}) } })
+    const other = await hold(s.queue, { budget: 1 })
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(heldSlots(s.queue), 'CONTROL: the fast lane is kept').toEqual(['slot-0', 'fast-0'])
+    const big = Array.from({ length: 11 }, (_, i) => ({ ...s.vitest.specs[0]!, moduleId: `/x/f${i}.test.mjs` }))
+    const started = s.run.onTestRunStart(big as never)
+    const second = await hold(s.queue, { budget: 0, fast: true })
+    open()
+    expect(second.answer.held, 'another run took the fast lane while this one was in annotate').toBe(true)
+    await kill(other)
+    await started
+    expect(admits(s.rows())).toEqual([expect.objectContaining({ slot: 'normal' })])
+    s.run.close()
   })
 
   it('a kept slot journals waitedS 0, whatever time vitest takes before onTestRunStart', async () => {
@@ -233,18 +265,21 @@ describe('wait in the route (no healthy target)', () => {
   const unpark = (s: Setup) => park(s.cache, parkKey(s.target), 0)
   const fill = async (s: Setup) => [await hold(s.queue, { budget: 1 }), await hold(s.queue, { budget: 0, fast: true })]
 
-  /** The wait's sleep, driven by the cell: each call is counted, and waits until `wake()` (or not
-   *  at all once `free` is set: a second sleep is then counted, never a hang). */
+  /** The wait's sleep and clock, driven by the cell: each sleep moves the clock by what it asked,
+   *  is counted, and waits until `wake()` (or not at all once `free` is set: a second sleep is
+   *  then counted, never a hang). */
   function drivenSleep() {
-    const d = { calls: [] as number[], wake: () => {}, free: false }
+    const d = { calls: [] as number[], wake: () => {}, free: false, t: Date.now() }
+    const now = () => d.t
     const sleep = (ms: number, signal: AbortSignal) =>
       new Promise<void>((resolve) => {
         d.calls.push(ms)
+        d.t += ms
         if (d.free) return resolve()
         d.wake = resolve
         signal.addEventListener('abort', () => resolve(), { once: true })
       })
-    return { d, sleep }
+    return { d, sleep, now }
   }
 
   it('a target unparked during the wait takes the run at the next re-check, with no local slot held at the send; traitsFor and localOnly asked once', async () => {
@@ -252,9 +287,9 @@ describe('wait in the route (no healthy target)', () => {
     expect(cacheDir(process.env)).toBe(s.cache)
     parkNow(s)
     await fill(s)
-    const { d, sleep } = drivenSleep()
+    const { d, sleep, now } = drivenSleep()
     const lines = stderrLines()
-    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep })
+    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now })
     await waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')
     expect(d.calls, 'the sleep is the re-check interval').toEqual([INTERVAL])
     expect(waitingHere(s.queue), 'listed while it waits').toHaveLength(1)
@@ -275,8 +310,8 @@ describe('wait in the route (no healthy target)', () => {
     const s = setup(1)
     parkNow(s)
     await fill(s)
-    const { d, sleep } = drivenSleep()
-    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep })
+    const { d, sleep, now } = drivenSleep()
+    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now })
     await waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')
     d.wake()
     await waitFor(() => d.calls.length === 2, 30_000, 'the second sleep of the wait')
@@ -344,8 +379,8 @@ describe('wait in the route (no healthy target)', () => {
     const s = setup(1)
     parkNow(s)
     const [normal] = await fill(s)
-    const { d, sleep } = drivenSleep()
-    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep })
+    const { d, sleep, now } = drivenSleep()
+    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now })
     await waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')
     await kill(normal!)
     unpark(s)
@@ -403,16 +438,13 @@ describe('wait in the route (no healthy target)', () => {
     const s = setup(1, { queue: { maxWaitMs: BOUND } })
     parkNow(s)
     await fill(s)
-    const t0 = Date.now()
     const lines = stderrLines()
     await routeStart(s.vitest as never, s.opts, s.run)
     const said = lines.map((l) => l.line).join('')
     expect(said).toMatch(/dvitest: this run stays here — no healthy target, and no local slot after \d+s: past the queue's bound/)
     expect(said).not.toContain('a local slot is free')
     await s.run.onTestRunStart(s.vitest.specs as never)
-    const took = Date.now() - t0
-    expect(took).toBeGreaterThanOrEqual(BOUND)
-    expect(took, 'the bound is counted once, from the route\'s wait').toBeLessThan(2 * BOUND)
+    expect(s.out.filter((l) => l.includes('waiting for a slot')), 'the overflow slot on the first walk: the bound counted from the wait').toEqual([])
     expect(admits(s.rows())).toEqual([expect.objectContaining({ forced: 'wait', slot: 'overflow', stayedHere: 'no healthy target' })])
     expect(heldSlots(s.queue)).toEqual(['slot-0', 'slot-1', 'fast-0'])
     expect(s.sent).toEqual([])
@@ -423,8 +455,8 @@ describe('wait in the route (no healthy target)', () => {
     const s = setup(1, { target: { traits: ['elsewhere'] }, extra: { requires: { traits: ['elsewhere'] } } })
     parkNow(s)
     const [normal] = await fill(s)
-    const { d, sleep } = drivenSleep()
-    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep })
+    const { d, sleep, now } = drivenSleep()
+    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now })
     await waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')
     await kill(normal!)
     unpark(s)
@@ -474,19 +506,19 @@ describe('wait in the route (no healthy target)', () => {
   })
 
   it('a send that falls back here after a wait keeps the wait\'s bound: the overflow slot within what is left', async () => {
-    const BOUND = 4000
-    const s = setup(1, { queue: { maxWaitMs: BOUND }, failSend: true })
+    const BOUND = 2000
+    let since = Number.POSITIVE_INFINITY
+    const s = setup(1, { queue: { maxWaitMs: BOUND }, failAt: () => since + BOUND })
     parkNow(s)
     await fill(s)
-    const t0 = Date.now()
     const started = routeStart(s.vitest as never, s.opts, s.run)
     await waitFor(() => waitingHere(s.queue).length === 1, 30_000, 'the waiting entry')
-    await sleep(2500)
+    since = waitingHere(s.queue)[0]!.since
     unpark(s)
     await started
-    expect(s.sent).toHaveLength(1)
+    expect(s.sent, 'the send failed after the bound').toHaveLength(1)
     await s.run.onTestRunStart(s.vitest.specs as never)
-    expect(Date.now() - t0, 'one bound, from the start of the wait').toBeLessThan(BOUND + 1500)
+    expect(s.out.filter((l) => l.includes('waiting for a slot')), 'the overflow slot on the first walk: the bound counted from the wait').toEqual([])
     expect(admits(s.rows())).toEqual([expect.objectContaining({ forced: 'wait', slot: 'overflow' })])
     s.run.close()
   })
@@ -494,7 +526,17 @@ describe('wait in the route (no healthy target)', () => {
   const returnsWithoutWaiting = async (s: Setup) => {
     const lines = stderrLines()
     const started = routeStart(s.vitest as never, s.opts, s.run)
-    const how = await Promise.race([started.then(() => 'returned'), waitFor(() => waitingHere(s.queue).length > 0, 30_000, 'a waiting entry').then(() => 'waited')])
+    let settled = false
+    const waits = async () => {
+      while (!settled) {
+        if (waitingHere(s.queue).length > 0 || lines.some((l) => l.line.includes('this run waits for'))) return 'waited'
+        await sleep(20)
+      }
+      return 'settled'
+    }
+    const how = await Promise.race([started.then(() => 'returned'), waits()])
+    settled = true
+    if (how !== 'returned') s.run.close()
     expect(how).toBe('returned')
     expect(lines.filter((l) => l.line.includes('waits for a local slot or a target'))).toEqual([])
     return started
@@ -540,14 +582,14 @@ describe('wait in the route (no healthy target)', () => {
     const s = setup(1)
     parkNow(s)
     const [normal] = await fill(s)
-    const { d, sleep } = drivenSleep()
+    const { d, sleep, now } = drivenSleep()
     let takes = 0
     const take = async (real: () => Promise<unknown>) => {
       // the second try, after the slot freed: the start closes while the probe takes it
       if (++takes === 2) s.run.close()
       return real()
     }
-    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, take: take as never })
+    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now, take: take as never })
     await waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')
     await kill(normal!)
     d.wake()
@@ -568,6 +610,139 @@ describe('wait in the route (no healthy target)', () => {
     const said = lines.map((l) => l.line).join('')
     expect(said).toContain('dvitest: this run stays here — the queue could not be used while it waited')
     expect(said).not.toContain('a local slot is free')
+    s.run.close()
+  })
+
+  it('a selection that changed during the wait is not sent: the run stays here, with a line', async () => {
+    const s = setup(1)
+    parkNow(s)
+    await fill(s)
+    const { d, sleep, now } = drivenSleep()
+    const lines = stderrLines()
+    const started = routeStart(s.vitest as never, s.opts, s.run, { sleep, now })
+    await waitFor(() => d.calls.length === 1, 30_000, 'the first sleep of the wait')
+    s.vitest.specs.push({ ...s.vitest.specs[0]!, moduleId: s.vitest.specs[0]!.moduleId.replace('b.test', 'added.test') })
+    unpark(s)
+    d.free = true
+    d.wake()
+    await started
+    expect(s.sent, 'an out-of-date selection is not sent').toEqual([])
+    expect(lines.some((l) => l.line.includes('dvitest: this run stays here — its test files changed while it waited'))).toBe(true)
+    s.run.close()
+  })
+
+  it('a close while a probe answers "busy" sends nothing, even with a target back', async () => {
+    const s = setup(1)
+    parkNow(s)
+    await fill(s)
+    const take = async (real: () => Promise<unknown>) => {
+      s.run.close()
+      unpark(s)
+      return real()
+    }
+    await routeStart(s.vitest as never, s.opts, s.run, { take: take as never })
+    expect(s.sent).toEqual([])
+    expect(waitingHere(s.queue)).toEqual([])
+    expect(heldSlots(s.queue)).toEqual(['slot-0', 'fast-0'])
+    expect(s.rows()).toEqual([])
+  })
+
+  /** A clock the cell moves: each sleep of the wait moves it by what was asked, plus `late`. */
+  function clocked(late = 0) {
+    const c = { t: Date.now(), sleeps: 0, onSleep: (_t: number) => {} }
+    const now = () => c.t
+    const sleep = async (ms: number) => {
+      if (++c.sleeps > 5000) throw new Error('a runaway wait')
+      c.t += ms + late
+      c.onSleep(c.t)
+    }
+    return { c, now, sleep }
+  }
+
+  it('with a late wake, the bound is checked before the targets: a target back only after the bound does not take the run; the admission takes the overflow slot on its first walk', async () => {
+    const BOUND = 60_000
+    const { c, now, sleep } = clocked(45_000)
+    const s = setup(1, { queue: { maxWaitMs: BOUND }, now })
+    park(s.cache, parkKey(s.target), c.t + BOUND + 1)
+    await fill(s)
+    await routeStart(s.vitest as never, s.opts, s.run, { sleep, now } as never)
+    expect(s.sent, 'the target came back only after the bound').toEqual([])
+    const admitted = s.run.onTestRunStart(s.vitest.specs as never)
+    const how = await Promise.race([admitted.then(() => 'admitted'), waitFor(() => s.out.some((l) => l.includes('waiting for a slot')), 30_000).then(() => 'waited')])
+    if (how !== 'admitted') s.run.close()
+    expect(how, 'the bound counted from the wait').toBe('admitted')
+    expect(admits(s.rows())).toEqual([expect.objectContaining({ forced: 'wait', slot: 'overflow' })])
+    s.run.close()
+  })
+
+  it('heartbeat wakes print and do not probe: probes only at the re-check ticks', async () => {
+    const { c, now, sleep } = clocked()
+    const s = setup(1, { queue: { heartbeatMs: 100 } })
+    s.opts.health!.rerouteEveryMs = 15_000
+    parkNow(s)
+    park(s.cache, parkKey(s.target), c.t + 3_600_000)
+    await fill(s)
+    const start = c.t
+    c.onSleep = (t) => {
+      if (t >= start + 31_000) s.run.close()
+    }
+    let probes = 0
+    const take = async (real: () => Promise<unknown>) => ((probes += 1), real())
+    const lines = stderrLines()
+    await routeStart(s.vitest as never, s.opts, s.run, { sleep, now, take } as never)
+    expect(probes, 'at 0, 15 s and 30 s').toBe(3)
+    expect(lines.filter((l) => l.line.includes('still waiting')).length, 'CONTROL: a line every 100 ms').toBeGreaterThan(250)
+  })
+
+  it('the admission journals the wait the route captured, not a second clock read', async () => {
+    let a = Date.now()
+    const admissionClock = () => (a += 700)
+    const kept = setup(3, { now: admissionClock })
+    await routeStart(kept.vitest as never, kept.opts, kept.run)
+    await kept.run.onTestRunStart(kept.vitest.specs as never)
+    expect(admits(kept.rows())).toEqual([expect.objectContaining({ waitedS: 0 })])
+    kept.run.close()
+
+    const { c, now } = clocked()
+    const s = setup(1, { now: admissionClock })
+    s.opts.health!.rerouteEveryMs = 1000
+    parkNow(s)
+    const [normal] = await fill(s)
+    let sleeps = 0
+    const sleep = async (ms: number) => {
+      c.t += ms
+      if (++sleeps === 2) await kill(normal!)
+    }
+    await routeStart(s.vitest as never, s.opts, s.run, { sleep, now } as never)
+    expect(heldSlots(s.queue), 'the slot, taken on the third probe').toEqual(['slot-0', 'fast-0'])
+    await s.run.onTestRunStart(s.vitest.specs as never)
+    expect(admits(s.rows())).toEqual([expect.objectContaining({ waitedS: 2 })])
+    s.run.close()
+  })
+
+  it('a queue that is off does not wait: the run stays here at once', async () => {
+    const s = setup(1, { target: { traits: ['elsewhere'] }, extra: { requires: { traits: ['elsewhere'] } }, queue: { dir: 'relative/queue' } })
+    parkNow(s)
+    await returnsWithoutWaiting(s)
+    expect(s.sent).toEqual([])
+    s.run.close()
+  })
+
+  it('CONTROL: a queue that is off, and a healthy target: the target takes the run', async () => {
+    const s = setup(1, { target: { traits: ['elsewhere'] }, extra: { requires: { traits: ['elsewhere'] } }, queue: { dir: 'relative/queue' } })
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(s.sent).toHaveLength(1)
+    s.run.close()
+  })
+
+  it('a run the send check would keep here does not wait (a sent file in the run folder)', async () => {
+    const s = setup(1)
+    mkdirSync(join(process.cwd(), '.dvitest-run'), { recursive: true })
+    writeFileSync(join(process.cwd(), '.dvitest-run', 'notes.txt'), 'x\n')
+    parkNow(s)
+    await fill(s)
+    await returnsWithoutWaiting(s)
+    expect(s.sent).toEqual([])
     s.run.close()
   })
 

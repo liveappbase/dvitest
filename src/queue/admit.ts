@@ -152,7 +152,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   const now = opts.now ?? Date.now
   const sleep = opts.sleep ?? realSleep
   const probeLoad = opts.probeLoad ?? (() => loadavg()[0] ?? Number.NaN)
-  const started = opts.held !== undefined ? now() - opts.held.waitedMs : (opts.since ?? now())
+  const started = opts.since ?? now()
   const kind = opts.kind ?? 'vitest'
   const maxWaitMs = opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS
   const pollMs = opts.pollMs ?? POLL_MS
@@ -277,7 +277,8 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
 
   const won = slot
   const kindOf: SlotKind = forcedAfter !== null ? 'overflow' : won.name === FAST_SLOT ? 'fast' : 'normal'
-  const waitedMs = now() - started
+  // a slot the caller held comes with the wait it measured: no second reading of a clock
+  const waitedMs = opts.held !== undefined ? opts.held.waitedMs : now() - started
   let journaled: { ts: string; at: number; written: boolean } | null
   try {
     if (forcedAfter !== null) {

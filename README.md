@@ -293,6 +293,10 @@ project whose dvitest() has no targets comes first: give each project the same
   remote run's row, the wait before it was sent (0 when it was sent at once).
 - A run that needs a trait this machine lacks waits for a target only: it takes no local slot
   while it waits. Past the queue's bound it runs here, as before.
+- The send check's first part (the tree, the variables, the supported shape, the run folder) runs
+  before the wait: a run it would keep here does not wait. When a target comes back, the test
+  files are globbed again; if they changed while the run waited, it stays here, with one line.
+  With the queue off, nothing waits.
 - Only this stay waits. A run that stays for any other reason (its size, its traits, `localOnly`,
   a variable, the manual route) goes to the queue at once, and so does a run of no test file and
   a run the send check would keep here anyway (`--changed`, `--last-failed`, `vitest related`).

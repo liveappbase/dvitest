@@ -168,6 +168,8 @@ export interface RunDeps {
   loadQueue: () => Promise<QueueModule>
   /** How long to wait for a seam function (SEAM_MS). */
   seamMs: number
+  /** The admission's clock. */
+  now: () => number
 }
 
 const TRACKER = Symbol.for('dvitest.workers')
@@ -330,6 +332,7 @@ export class QueueRun {
       out: deps.out ?? ((line) => process.stderr.write(`${line}\n`)),
       loadQueue: deps.loadQueue ?? (() => import('./queue/index.js')),
       seamMs: deps.seamMs ?? SEAM_MS,
+      now: deps.now ?? Date.now,
     }
     this.startedBase = this.deps.tracker.started
   }
@@ -359,6 +362,10 @@ export class QueueRun {
     if (this.remote !== null) return
     if (this.host.config.watch === true) return this.watchRun(specs)
     const files = specs.length
+    // a fast lane the route kept is no admission for a run that is not small: it goes back as soon
+    // as that is known, and the run waits for a normal slot (a kept slot is never a bypass, so
+    // index -1 is the fast lane)
+    if (this.kept?.slot.index === -1 && !(files >= 1 && files <= SMALL_MAX)) this.dropKept()
     // the marker is a parent's, unless THIS QueueRun is in the queue (it set the marker for its
     // own workers, or it waits): another start of the same QueueRun is not nested in itself. A
     // different vitest instance that a holder started (a globalSetup or a test that calls
@@ -570,9 +577,6 @@ export class QueueRun {
   /** Hold this start's one slot for this run: share a held normal slot, join the wait in flight,
    *  or start the wait. Returns when a slot is held, or when none will be (bypassed, closed). */
   private async admitOnce(q: QueueModule, cfg: QueueConfig, specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
-    // a fast lane the route kept is no admission for a run that is not small: it goes back, and
-    // the run waits for a normal slot
-    if (this.kept?.slot.name === q.FAST_SLOT && !ctx.small) this.dropKept()
     let waited = false
     for (;;) {
       if (this.closed) return
@@ -632,6 +636,7 @@ export class QueueRun {
     const a = await q.admit({
       ...(kept === null ? {} : { held: kept }),
       ...(since === null ? {} : { since }),
+      now: this.deps.now,
       dir: cfg.dir,
       budget: cfg.budget,
       heartbeatMs: cfg.heartbeatMs,
