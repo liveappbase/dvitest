@@ -36,7 +36,7 @@ export interface CliDeps {
   pool: typeof dvitest
 }
 
-export const USAGE = 'usage: dvitest run [vitest options] [filters]\n       dvitest status [--json] [--queue-dir DIR]\n       dvitest targets [--json --queue-dir DIR]'
+export const USAGE = 'usage: dvitest run [vitest options] [filters]\n       dvitest status [--json] [--queue-dir DIR]\n       dvitest targets [--json [--queue-dir DIR]]'
 
 type LooseOptions = CliOptions & Record<string, any>
 
@@ -158,6 +158,9 @@ async function start(filters: string[], options: LooseOptions, deps: CliDeps): P
   }
 }
 
+/** A folder given to --queue-dir: not empty, and never a flag (`--queue-dir --json`). */
+const folder = (v: string): boolean => v !== '' && !v.startsWith('--')
+
 /** `--json` and `--queue-dir DIR` (or `--queue-dir=DIR`); null on anything else. */
 function stateFlags(argv: string[]): { json: boolean; queueDir?: string } | null {
   let json = false
@@ -165,8 +168,8 @@ function stateFlags(argv: string[]): { json: boolean; queueDir?: string } | null
   for (let k = 0; k < argv.length; k++) {
     const a = argv[k]!
     if (a === '--json') json = true
-    else if (a === '--queue-dir' && k + 1 < argv.length && argv[k + 1] !== '') queueDir = argv[++k]
-    else if (a.startsWith('--queue-dir=') && a.length > '--queue-dir='.length) queueDir = a.slice('--queue-dir='.length)
+    else if (a === '--queue-dir' && k + 1 < argv.length && folder(argv[k + 1]!)) queueDir = argv[++k]
+    else if (a.startsWith('--queue-dir=') && folder(a.slice('--queue-dir='.length))) queueDir = a.slice('--queue-dir='.length)
     else return null
   }
   return queueDir === undefined ? { json } : { json, queueDir }

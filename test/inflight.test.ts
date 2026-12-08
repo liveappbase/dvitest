@@ -5,7 +5,6 @@
 // - a dead attempt (its file's lock free) is not listed, and the next attempt sweeps its file; a
 //   live one is never swept;
 // - a file whose lock is held and whose text cannot be read is counted as unreadable, never absent;
-// - the queue off (no folder): no file is written;
 // - THE FILE NEVER CHANGES A RUN: `remote/` a regular file, the outcome is the same as with no
 //   file; CONTROL: the normal path lists the attempt.
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -162,17 +161,6 @@ describe('an unreadable file', () => {
 
   it('CONTROL: no `remote` folder at all is nobody in flight', () => {
     expect(listInFlight(queue())).toEqual({ runs: [], unreadable: 0 })
-  })
-})
-
-describe('the queue off', () => {
-  it('no queue folder: the run writes no file anywhere and is merged', async () => {
-    const q = queue()
-    const seen: Seen[] = []
-    const r = await remoteRun(input([A], null), rdeps(fake({ a: 'ok' }, [q], seen, intact())))
-    expect(r.kind).toBe('merged')
-    expect(seen).toEqual([{ target: 'a', list: { runs: [], unreadable: 0 } }])
-    expect(remoteFiles(q)).toEqual([])
   })
 })
 

@@ -156,10 +156,17 @@ npx dvitest targets --json --queue-dir /path/to/queue
 `{ name, kind, state, what, holder? }`: `state` is `free`, `held` or `not-measured` (the slot
 could not be looked at, for example a FIFO at its path; never read as free), and a held slot
 has `holder: { pid, alive, since, label }` (`pid` 0 when its stamp cannot be read). `waiting` is
-`{ runs, unreadable }`. `targets --json` gives `{ schema: 1, file, problem, queue, unreadable,
-targets }`, each target with `inFlight`, the runs this machine has in flight there. With the
-queue off, `slots`, `waiting` and `inFlight` are null and `offReason` says why. `schema` goes up
-on a breaking change: refuse a schema you do not know.
+`{ runs, unreadable }`. With the queue off, `slots` and `waiting` are null and `offReason` says
+why. `--queue-dir` also works without `--json`.
+
+`targets --json` gives `{ schema: 1, file, problem, queue: { enabled, offReason?, dir },
+unreadable, targets }`. Each target is `{ name, transport, host, traits, maxFiles, paused,
+inFlight }`, and `inFlight` lists the runs this machine has in flight on it. With the queue off,
+`inFlight` and `unreadable` are null and the reason is in `queue.offReason`. It covers only the
+machine file's targets: a run on a target that only a project config names is in `listInFlight`,
+not in this output.
+
+`schema` goes up on a breaking change: refuse a schema you do not know.
 
 The queue folder keeps two journals, one JSON line per row: `admits.jsonl` (when each run got
 its slot, how long it waited, which slot) and `holds.jsonl` (how long it held it). A run that

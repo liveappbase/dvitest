@@ -116,12 +116,26 @@ describe('dvitest status --json', () => {
     expect(r.stdout.split('\n')[0]).toBe(`queue: ${q}`)
   })
 
-  it('a flag it does not know, or --queue-dir with no folder: the usage, exit 2', () => {
-    for (const args of [['status', '--jsn'], ['status', '--json', '--queue-dir'], ['targets', '--queue-dir', '/x']]) {
+  it('a flag it does not know, --queue-dir with no folder, or a folder that is a flag: the usage, exit 2', () => {
+    const cases = [
+      ['status', '--jsn'],
+      ['status', '--json', '--queue-dir'],
+      ['targets', '--queue-dir', '/x'],
+      ['status', '--queue-dir', '--json'],
+      ['targets', '--queue-dir', '--json'],
+      ['status', '--json', '--queue-dir=--json'],
+    ]
+    for (const args of cases) {
       const r = cli(args)
       expect(r.status, args.join(' ')).toBe(2)
       expect(r.stderr).toContain('usage: dvitest run')
     }
+  })
+
+  it('the usage names each flag where it applies', () => {
+    const r = cli(['status', '--jsn'])
+    expect(r.stderr).toContain('dvitest status [--json] [--queue-dir DIR]')
+    expect(r.stderr).toContain('dvitest targets [--json [--queue-dir DIR]]')
   })
 })
 

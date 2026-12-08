@@ -3,11 +3,13 @@
 // lists in the named queue folders when its run starts):
 // - a run whose plugin option names queue folder X is listed under its target when X is asked, and
 //   NOT when the folder the run would use without the option is asked;
+// - the queue off (a relative `queue.dir`): no `remote/` folder anywhere, neither in DVITEST_QUEUE_DIR
+//   nor in HOME's default queue folder; CONTROL: the same run with the queue on lists the attempt;
 // - THE FILE NEVER CHANGES A RUN: `remote/` a regular file in the queue folder, the run is still
 //   merged from the target, with the same exit code, transport calls, report and journal row as
 //   the normal path; CONTROL: the normal path lists the attempt.
 // Needs a build (`npm run build`): the fixture runs dist/.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { tempDir } from './support/fixture.js'
@@ -16,7 +18,7 @@ import { tidyQueueDir } from './support/tidy.js'
 
 const made: string[] = []
 afterAll(() => {
-  for (const d of made.splice(0)) tidyQueueDir(d, ['remote'])
+  for (const d of made.splice(0).toReversed()) tidyQueueDir(d, ['remote'])
 })
 
 const GREEN = ['tests/b.test.mjs', 'tests/c.test.mjs']
@@ -41,6 +43,31 @@ describe('the queue folder the run uses is the one that lists it', () => {
         dflt: { runs: [], unreadable: 0 },
       },
     ])
+  })
+})
+
+describe('the queue off', () => {
+  it('a relative queue.dir: no remote/ folder in DVITEST_QUEUE_DIR or in HOME; CONTROL: the queue on lists the attempt', async () => {
+    const x = queue()
+    const home = queue()
+    const homeQueue = join(home, '.dvitest', 'queue')
+    mkdirSync(homeQueue, { recursive: true })
+    made.push(join(home, '.dvitest'), homeQueue)
+    const runWith = async (queueOpt: string) => {
+      const dir = freshRemote({ opts: { queue: { dir: queueOpt } } })
+      const out = join(dir, 'out.inflight')
+      const r = await runRemote(dir, { args: GREEN, env: { HOME: home, DVITEST_QUEUE_DIR: x, DVT_FAKE_INFLIGHT: JSON.stringify({ out, dirs: { x, home: homeQueue } }) } })
+      return { r, seen: seenIn(out) }
+    }
+    const off = await runWith('relative/q')
+    expect(off.r.code, off.r.output).toBe(0)
+    expect(off.r.calls, 'the run still went to the target').toEqual(['probe t1', 'run t1'])
+    expect(off.seen).toEqual([{ x: { runs: [], unreadable: 0 }, home: { runs: [], unreadable: 0 } }])
+    expect(existsSync(join(x, 'remote')), 'no remote/ in DVITEST_QUEUE_DIR').toBe(false)
+    expect(existsSync(join(homeQueue, 'remote')), "no remote/ in HOME's queue folder").toBe(false)
+    const on = await runWith(x)
+    expect(on.r.code, on.r.output).toBe(0)
+    expect(on.seen, 'CONTROL: the queue on lists the attempt').toEqual([{ x: { runs: [expect.objectContaining({ target: 't1', files: 2 })], unreadable: 0 }, home: { runs: [], unreadable: 0 } }])
   })
 })
 
