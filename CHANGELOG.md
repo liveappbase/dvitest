@@ -5,7 +5,7 @@
 ### Remote
 
 - A run that stays here because a local slot is free keeps that slot. Before, the route gave the slot back and the run asked the queue again when it started, so another run could take the slot first and this run waited here although a target was free.
-- A run that fits a target but finds every target parked, and has no free local slot, now waits in the route instead of in the queue. Every 15 s (`health.rerouteEveryMs`) it looks again: a local slot that frees is kept for it; a target that is no longer parked takes it. Before, it waited in the queue and never looked at the targets again. Ctrl-C ends the wait with exit code 130 and no journal row. The queue's bound (`queue.maxWaitMs`) counts from the start of this wait, and the journal row's `waitedS` includes it.
+- A run that fits a target but finds every target parked, and has no free local slot, now waits in the route instead of in the queue. Every 15 s (`health.rerouteEveryMs`) it looks again: a local slot that frees is kept for it; a target that is no longer parked takes it. Before, it waited in the queue and never looked at the targets again. The wait shows as the queue's does: a "still waiting" line every `queue.heartbeatMs`, and an entry in `dvitest status` and `status --json` (the JSON schema is unchanged; the entry's `what` ends in "(waits for a local slot or a target)"). Ctrl-C ends the wait with exit code 130 and no journal row. The queue's bound (`queue.maxWaitMs`) counts from the start of this wait, and the journal row's `waitedS` includes it.
 
 ## 0.2.3
 

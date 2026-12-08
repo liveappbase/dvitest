@@ -283,7 +283,9 @@ project whose dvitest() has no targets comes first: give each project the same
   waits, and one line says so. While it waits it looks again every 15 s (`health: {
   rerouteEveryMs }`): a local slot that frees is kept for the run, and a target that is no longer
   parked takes it (one line says so). When both happen at once, the local slot wins. The run holds
-  no local slot while it is sent. Ctrl-C ends the wait (exit code 130, no journal row). The queue's
+  no local slot while it is sent. The wait shows as the queue's does: a "still waiting" line every
+  `queue.heartbeatMs`, and an entry in `dvitest status` (and `status --json`) whose label ends in
+  "(waits for a local slot or a target)", gone as soon as the wait ends. Ctrl-C ends the wait (exit code 130, no journal row). The queue's
   bound (`queue.maxWaitMs`) counts from the start of this wait: past it, the run takes the
   overflow slot here, as a run that waits in the queue does. Only this stay waits: a run that stays
   for any other reason (its size, its traits, `localOnly`, a variable, the manual route) goes to the
