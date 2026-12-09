@@ -75,6 +75,7 @@
 // sending side moves a run to another target only before that line.
 import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
+import type { Slot } from './queue/lock.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
 import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
@@ -167,6 +168,8 @@ export interface RunDeps {
   loadQueue: () => Promise<QueueModule>
   /** How long to wait for a seam function (SEAM_MS). */
   seamMs: number
+  /** The admission's clock. */
+  now: () => number
 }
 
 const TRACKER = Symbol.for('dvitest.workers')
@@ -274,6 +277,8 @@ export interface RemoteMark {
   resultMs: number
   /** From the hand-off to the target to the run's start there. */
   waitMs?: number
+  /** The route's wait before it sent the run (no healthy target, then one came back). */
+  routeWaitMs?: number
   /** The exit code of vitest on the target. */
   rc: number
   fields: Fields
@@ -309,6 +314,12 @@ export class QueueRun {
   private remote: RemoteMark | null = null
   /** Why this start's run stays here although it was to go to a target (the send check). */
   private stayedHere: string | null = null
+  /** The slot the route took for this run (remote/start.ts), and how long the route waited for it:
+   *  the first admission takes it instead of a slot of its own; close() gives it back if none did. */
+  private kept: { slot: Slot; waitedMs: number; since?: number } | null = null
+  /** When the route began this run's wait: the first admission counts its wait from there. */
+  private since: number | null = null
+  private readonly closing = new AbortController()
 
   constructor(
     private readonly host: RunHost,
@@ -321,6 +332,7 @@ export class QueueRun {
       out: deps.out ?? ((line) => process.stderr.write(`${line}\n`)),
       loadQueue: deps.loadQueue ?? (() => import('./queue/index.js')),
       seamMs: deps.seamMs ?? SEAM_MS,
+      now: deps.now ?? Date.now,
     }
     this.startedBase = this.deps.tracker.started
   }
@@ -336,12 +348,28 @@ export class QueueRun {
   }
 
   async onTestRunStart(specs: readonly TestSpecification[]): Promise<void> {
+    try {
+      await this.startRun(specs)
+    } finally {
+      this.dropKept()
+    }
+  }
+
+  private async startRun(specs: readonly TestSpecification[]): Promise<void> {
     if (this.closed) return
     // A REMOTE RUN: this start only merges the target's result. No slot, no policy: the policy was
     // asked before the run left, and the slot was taken in the target's queue.
     if (this.remote !== null) return
     if (this.host.config.watch === true) return this.watchRun(specs)
     const files = specs.length
+    // a fast lane the route kept is no admission for a run that is not small: it goes back as soon
+    // as that is known, and the run waits for a normal slot (a kept slot is never a bypass, so
+    // index -1 is the fast lane)
+    if (this.kept?.slot.index === -1 && !(files >= 1 && files <= SMALL_MAX)) {
+      // a fast lane won in the route's wait: the normal admission keeps that wait's bound
+      if (this.kept.since !== undefined) this.since = this.kept.since
+      this.dropKept()
+    }
     // the marker is a parent's, unless THIS QueueRun is in the queue (it set the marker for its
     // own workers, or it waits): another start of the same QueueRun is not nested in itself. A
     // different vitest instance that a holder started (a globalSetup or a test that calls
@@ -423,6 +451,29 @@ export class QueueRun {
     this.stayedHere = why
   }
 
+  /** The route holds a slot for this run: the run's admission. */
+  keepSlot(slot: Slot, waitedMs: number, since?: number): void {
+    if (this.closed) return slot.release()
+    this.dropKept()
+    this.kept = { slot, waitedMs, ...(since !== undefined ? { since } : {}) }
+  }
+
+  /** The route waited for this run since `since`, and holds no slot for it. */
+  waitedSince(since: number): void {
+    this.since = since
+  }
+
+  /** Aborted when this start closes. */
+  get closedSignal(): AbortSignal {
+    return this.closing.signal
+  }
+
+  private dropKept(): void {
+    const k = this.kept
+    this.kept = null
+    k?.slot.release()
+  }
+
   /** The run went to a target, and this start merges its result. */
   markRemote(m: Omit<RemoteMark, 'written'>): void {
     this.remote = { ...m, written: false }
@@ -447,7 +498,7 @@ export class QueueRun {
       this.deps.out(`dvitest: target "${m.target}" exited with code ${m.rc}, but its report has no failure — the run is RED`)
     }
     if (m.cfg?.enabled === true) {
-      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, fields: m.fields })
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, fields: m.fields })
     }
   }
 
@@ -583,7 +634,13 @@ export class QueueRun {
         )
       }
     }
+    const { kept, since } = this
+    this.kept = null
+    this.since = null
     const a = await q.admit({
+      ...(kept === null ? {} : { held: { slot: kept.slot, waitedMs: kept.waitedMs } }),
+      ...(since === null ? {} : { since }),
+      now: this.deps.now,
       dir: cfg.dir,
       budget: cfg.budget,
       heartbeatMs: cfg.heartbeatMs,
@@ -652,7 +709,9 @@ export class QueueRun {
     // a merge that never reached its end (it threw) still writes its row
     this.finishRemote()
     this.closed = true
+    this.closing.abort()
     this.pending?.ctl.abort()
+    this.dropKept()
     this.release()
   }
 

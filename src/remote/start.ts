@@ -27,7 +27,8 @@ import { basename, dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
-import { queueConfig, type QueueConfig } from '../queue/config.js'
+import type { Slot } from '../queue/lock.js'
+import { DEFAULT_MAX_WAIT_MS, queueConfig, type QueueConfig } from '../queue/config.js'
 import { recordAdmit } from '../queue/record.js'
 import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
@@ -101,24 +102,146 @@ export function runShape(vitest: VitestLike, argv: readonly string[] = process.a
   }
 }
 
-/** Is a local slot free right now? A non-blocking try on the queue (a held slot is given back at
- *  once). A queue that is off or cannot be used counts as free: the run stays here. */
-async function localSlotFree(opts: { queue?: RemoteOptions & { dir?: string } } & Record<string, any>, small: boolean): Promise<boolean> {
+/** A non-blocking try for a local slot, held under the run's own label: the slot, `busy`, or
+ *  `free` when the queue is off or cannot be used (the run stays here, and admits as it would). */
+async function trySlot(opts: { queue?: RemoteOptions & { dir?: string } } & Record<string, any>, small: boolean): Promise<Slot | 'busy' | 'free'> {
   let cfg: QueueConfig
   try {
     cfg = queueConfig(opts.queue ?? {}, process.env)
   } catch {
-    return true
+    return 'free'
   }
-  if (!cfg.enabled) return true
+  if (!cfg.enabled) return 'free'
   try {
     const q = await import('../queue/index.js')
-    const slot = q.acquireSlot(cfg.dir, { budget: cfg.budget, label: 'dvitest: is a slot free?', fast: small })
-    if (slot === null) return false
-    slot.release()
-    return true
+    const slot = q.acquireSlot(cfg.dir, { budget: cfg.budget, label: `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120), fast: small })
+    if (slot === null) return 'busy'
+    if (slot.bypassed === true) {
+      slot.release()
+      return 'free'
+    }
+    return slot
   } catch {
-    return true
+    return 'free'
+  }
+}
+
+const REROUTE_EVERY_MS = 15_000
+
+/** The queue's bound and heartbeat for the route's wait, and its folder (null when off). */
+const waitSettings = (opts: Record<string, any>): { boundMs: number; heartbeatMs: number; dir: string | null } => {
+  try {
+    const cfg = queueConfig(opts.queue ?? {}, process.env)
+    return { boundMs: cfg.maxWaitMs, heartbeatMs: cfg.heartbeatMs, dir: cfg.enabled ? cfg.dir : null }
+  } catch {
+    return { boundMs: DEFAULT_MAX_WAIT_MS, heartbeatMs: 30_000, dir: null }
+  }
+}
+
+/** The wait's sleep: ends early on an abort, never rejects. */
+export const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise<void>((resolve) => {
+    const onAbort = () => (clearTimeout(timer), resolve())
+    const timer = setTimeout(() => (signal.removeEventListener('abort', onAbort), resolve()), ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+
+type Take = () => Promise<Slot | 'busy' | 'free'>
+
+/** Test seams of routeStart. */
+export interface RouteSeams {
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+  /** Around each try for a local slot in the wait. */
+  take?: (real: Take) => ReturnType<Take>
+  /** The wait's clock (and the park list's). */
+  now?: () => number
+}
+
+type Waited =
+  | { kind: 'slot'; slot: Slot; waitedMs: number }
+  | { kind: 'remote'; targets: Target[] }
+  | { kind: 'bound' }
+  | { kind: 'unusable' }
+  | { kind: 'stopped' }
+  | { kind: 'closed' }
+
+/** THE WAIT OF A RUN THAT FITS A TARGET THAT IS PARKED, in the route (a route takes effect only
+ *  before vitest starts the run): a local slot, held for the run; else a fitted target that is no
+ *  longer parked; else a sleep. Past `boundMs` it ends with no slot, and the queue's own bound
+ *  (admit.ts, counted from `since`) takes the overflow slot. Ctrl-C and the start's close end it,
+ *  holding nothing. THE WAIT IS VISIBLE as the queue's is: an entry `dvitest status` lists while it
+ *  waits, and a line every `heartbeatMs`. A run that needs what this machine lacks (`local` false)
+ *  never takes a local slot here: only a target, or the bound. */
+async function waitForSlotOrTarget(o: {
+  fit: Target[]
+  local: boolean
+  isParked: (name: string) => boolean
+  take: Take
+  everyMs: number
+  since: number
+  boundMs: number
+  heartbeatMs: number
+  closed: AbortSignal
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>
+  enter: () => Promise<{ leave: () => void } | null>
+  say: (line: string) => void
+  /** The line that says the wait began. */
+  first: string
+  now: () => number
+}): Promise<Waited> {
+  const ctl = new AbortController()
+  const onSignal = () => ctl.abort()
+  const onClose = () => ctl.abort()
+  o.closed.addEventListener('abort', onClose, { once: true })
+  // a start closed before this listener was added
+  if (o.closed.aborted) ctl.abort()
+  const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
+  process.removeAllListeners('SIGINT')
+  process.removeAllListeners('SIGTERM')
+  process.on('SIGINT', onSignal)
+  process.on('SIGTERM', onSignal)
+  const ended = () => (o.closed.aborted ? { kind: 'closed' as const } : { kind: 'stopped' as const })
+  let ticket: { leave: () => void } | null = null
+  let lastBeat = o.since
+  let nextCheck = o.since
+  const deadline = o.since + o.boundMs
+  try {
+    if (ctl.signal.aborted) return ended()
+    o.say(o.first)
+    lastBeat = o.now()
+    ticket = await o.enter()
+    for (;;) {
+      if (ctl.signal.aborted) return ended()
+      // THE BOUND FIRST, on every round: a late wake past it never sends
+      if (o.now() >= deadline) return { kind: 'bound' }
+      // A RE-CHECK only at its tick: a heartbeat wake prints and probes nothing
+      if (o.now() >= nextCheck) {
+        const got = o.local ? await o.take() : 'busy'
+        // a close during the probe, whatever it answered
+        if (ctl.signal.aborted) {
+          if (got !== 'busy' && got !== 'free') got.release()
+          return ended()
+        }
+        if (got === 'free') return { kind: 'unusable' }
+        if (got !== 'busy') return { kind: 'slot', slot: got, waitedMs: o.now() - o.since }
+        if (o.now() >= deadline) return { kind: 'bound' }
+        const pool = o.fit.filter((t) => !o.isParked(t.name))
+        if (pool.length > 0) return { kind: 'remote', targets: pool }
+        nextCheck = o.now() + o.everyMs
+      }
+      const now = o.now()
+      if (now - lastBeat >= o.heartbeatMs) {
+        o.say(`dvitest: still waiting — for ${o.local ? 'a local slot or a target' : 'a target'}, waited ${Math.round((now - o.since) / 1000)}s`)
+        lastBeat = now
+      }
+      await o.sleep(Math.max(1, Math.min(nextCheck, deadline, lastBeat + o.heartbeatMs) - now), ctl.signal)
+    }
+  } finally {
+    ticket?.leave()
+    o.closed.removeEventListener('abort', onClose)
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+    for (const [sig, fns] of Object.entries(saved)) for (const fn of fns) process.on(sig, fn as () => void)
   }
 }
 
@@ -203,7 +326,7 @@ async function openStage(cache: string, top: string, key: string): Promise<{ dir
   return { dir, close: () => rmSync(slot, { recursive: true, force: true }) }
 }
 
-export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Record<string, any>, run: QueueRun): Promise<void> {
+export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Record<string, any>, run: QueueRun, seams: RouteSeams = {}): Promise<void> {
   const env = process.env
   const cache = cacheDir(env)
   // a target is parked by its destination, not its name (health.ts)
@@ -211,7 +334,8 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     const t = (opts.targets ?? []).find((x) => x.name === name)
     return t === undefined ? name : parkKey(t)
   }
-  const isParked = (name: string) => parkedUntil(cache, keyOf(name), Date.now()) !== null
+  const now = seams.now ?? Date.now
+  const isParked = (name: string) => parkedUntil(cache, keyOf(name), now()) !== null
   let specs: TestSpecification[] | null = null
   // THE FILTERS come from this process's own command line, through vitest's public parser; vitest's
   // internal `_cliFilters` is only printed (and is the fallback when the line cannot be parsed)
@@ -228,114 +352,213 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
     return specs
   }
   const shape = runShape(vitest)
-  const choice = await chooseRoute(opts, shape, {
-    env,
-    localTraits: [process.platform, process.arch],
-    localSlotFree: async () => {
-      const n = (await glob()).length
-      return localSlotFree(opts, n >= 1 && n <= 10)
-    },
-    isParked,
-    files: async () => (await glob()).map((s) => s.moduleId),
-  })
+  const small = async () => {
+    const n = (await glob()).length
+    return n >= 1 && n <= 10
+  }
+  // THE PROBED SLOT IS KEPT for a run that stays because it is free: given back, it could be gone
+  // by the time the run asks the queue for one
+  let probed: Slot | null = null
+  let choice
+  try {
+    choice = await chooseRoute(opts, shape, {
+      env,
+      localTraits: [process.platform, process.arch],
+      localSlotFree: async () => {
+        const got = await trySlot(opts, await small())
+        if (got === 'busy') return false
+        if (got !== 'free') probed = got
+        return true
+      },
+      isParked,
+      files: async () => (await glob()).map((s) => s.moduleId),
+    })
+  } catch (e) {
+    ;(probed as Slot | null)?.release()
+    throw e
+  }
+  const p = probed as Slot | null
+  const keep = choice.kind === 'local' && choice.stay === 'local slot free' ? p : null
+  if (p !== null && keep === null) p.release()
+  /** THE SEND CHECK'S FIRST PART, before anything is staged: null (after its stay line) when it
+   *  keeps the run here, else what the send needs. */
+  const presend = async (targets: Target[], all: TestSpecification[]) => {
+    const first = targets[0]!
+    const g = gitInfo(process.cwd())
+    if (g === null) {
+      say(`dvitest: this run stays here — ${gitRefusal(process.cwd()) ?? 'the folder is not in a git work tree with a commit, so there is nothing to send'}`)
+      return null
+    }
+    const cwdRel = relative(g.top, process.cwd())
+    if (cwdRel.startsWith('..')) {
+      say(`dvitest: this run stays here — it was started outside its git work tree`)
+      return null
+    }
+    const stayHere = (why: string, journal: string) => {
+      say(`dvitest: this run stays here, not on target "${first.name}" — ${why}`)
+      run.keepHere(journal)
+    }
+    // THE VALUES of the allowed variables go through the same content scan as the files
+    const envOf = new Map(targets.map((t) => [t.name, targetEnv(opts, t, env)]))
+    const values = scanValues([...envOf.values()].flat())
+    if (values.length > 0) {
+      const list = values.map((v) => `${v.name} (${v.rule})`).join(', ')
+      stayHere(`a variable's value looks like a credential: ${list}. Remove the name from env, or run here.`, `env: ${list}`)
+      return null
+    }
+    // THE SUPPORTED SHAPE (shape.ts): one check, before anything is staged, packed, probed or pushed
+    const history = historyProblem(g.top)
+    let list: SendList
+    try {
+      list = listSend(g.top, g.base?.sha ?? null)
+    } catch (e) {
+      say(`dvitest: this run stays here — the send check could not list the tree (${(e as Error).message.split('\n')[0]})`)
+      return null
+    }
+    let attrs: [string, string][] = []
+    try {
+      if (history === null && list.nested.length === 0) attrs = [...filterAttrs(g.top, g.top, list.files)]
+    } catch (e) {
+      say(`dvitest: this run stays here — the send check could not read the filter attributes (${(e as Error).message.split('\n')[0]})`)
+      return null
+    }
+    let cfg: QueueConfig | null = null
+    try {
+      cfg = queueConfig(opts.queue ?? {}, env)
+    } catch {
+      cfg = null
+    }
+    // THE LINKS the shape check reads, read once: the staged copy is compared with them
+    const links = sentLinks(g.top, list.files)
+    const failed = supportedShape({
+      history,
+      nested: list.nested,
+      filters: attrs,
+      top: realPath(g.top),
+      specs: all.map((s) => s.moduleId),
+      ownAllowOnly: ownAllowOnly(vitest),
+      sent: list.files,
+      links,
+      configs: configFiles(vitest),
+      packages: linkedPackages(realPath(g.top), list.files, [ownPackage()]),
+      declared: declaredPackages(realPath(g.top), list.files),
+      code: installCode(realPath(g.top), list.files),
+      unlocked: unlockedManifests(realPath(g.top), list.files),
+      ssh: targets.map((t) => [t.name, t.ssh] as const),
+      selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),
+      folders: { content: [join(cache, 'stage'), join(cache, 'history'), join(cache, 'known'), tmpdir()].map(realPath), queue: cfg?.enabled === true ? realPath(cfg.dir) : null },
+    })
+    if (failed !== null) {
+      say(`dvitest: this run stays here — ${failed.line}`)
+      run.keepHere(failed.journal)
+      return null
+    }
+    // THE RUN'S OWN FOLDER on the target (the list of what was sent, the result): a sent file there
+    // would be written over, and the tree check does not compare it
+    const own = list.files.filter((f) => f === '.dvitest-run' || f.startsWith('.dvitest-run/'))
+    if (own.length > 0) {
+      const named = own.slice(0, 3).join(', ') + (own.length > 3 ? ` and ${own.length - 3} more` : '')
+      stayHere(`a sent file is in \`.dvitest-run/\`, the folder the run uses on the target: ${named}. Move it, or run here.`, `run folder: ${named}`)
+      return null
+    }
+    // THE FILES THE TARGET MUST RUN: the resolved specs, after --shard as vitest applies it before a run
+    let ran: TestSpecification[] = all
+    if (vitest.config.shard) {
+      try {
+        if (typeof vitest._shardSpecifications !== 'function') throw new Error('this vitest does not say which files a shard picks')
+        ran = await vitest._shardSpecifications(all)
+      } catch (e) {
+        say(`dvitest: this run stays here — the files of its --shard could not be known here (${(e as Error).message.split('\n')[0]})`)
+        return null
+      }
+    }
+    const expected = ran.map((s) => ({ project: s.project.name, file: s.moduleId }))
+    return { first, g, cwdRel, stayHere, envOf, list, links, cfg, expected }
+  }
+  // A RUN THAT CANNOT LEAVE does not wait for a target: no file, or a selection the send check refuses
+  const mayLeave = async () => (await glob()).length > 0 && shape.selection == null && shape.command !== 'related'
+  let routeWaitMs = 0
+  const w = waitSettings(opts)
+  // a queue that is off has no wait to show and no bound: the run stays here, as before
+  if (choice.kind === 'local' && choice.stay === 'no healthy target' && choice.fit !== undefined && w.dir !== null && (await mayLeave())) {
+    // THE SEND CHECK FIRST: a run it would keep here does not wait for a target
+    run.keepHere(choice.stay)
+    const before = await glob()
+    if ((await presend(choice.fit, before)) === null) return
+    // the bound counts from here: the send check is not part of the wait
+    const since = now()
+    const fast = await small()
+    const label = `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120)
+    const real: Take = () => trySlot(opts, fast)
+    const forWhat = choice.fitsHere === false ? 'a target' : 'a local slot or a target'
+    const waited = await waitForSlotOrTarget({
+      fit: choice.fit,
+      local: choice.fitsHere !== false,
+      isParked,
+      take: seams.take === undefined ? real : () => seams.take!(real),
+      everyMs: opts.health?.rerouteEveryMs ?? REROUTE_EVERY_MS,
+      since,
+      boundMs: w.boundMs,
+      heartbeatMs: w.heartbeatMs,
+      closed: run.closedSignal,
+      sleep: seams.sleep ?? abortableSleep,
+      enter: async () => {
+        if (w.dir === null) return null
+        try {
+          const q = await import('../queue/index.js')
+          return q.enterWaiting(w.dir, { since, what: `${label} (waits for ${forWhat})`, kind: 'vitest', tree: q.treeName(process.cwd()) })
+        } catch {
+          return null
+        }
+      },
+      say,
+      first: `dvitest: ${choice.reason} — this run waits for ${forWhat}`,
+      now,
+    })
+    if (waited.kind === 'closed') return
+    if (waited.kind === 'stopped') {
+      say('dvitest: stopped — while it waited for a local slot or a target')
+      process.exit(130)
+      return
+    }
+    if (waited.kind !== 'remote') {
+      if (waited.kind === 'slot') say('dvitest: this run stays here — a local slot is free')
+      else if (waited.kind === 'unusable') say('dvitest: this run stays here — the queue could not be used while it waited')
+      else if (choice.fitsHere === false) say(`dvitest: this run stays here — ${choice.reason}`)
+      else say(`dvitest: this run stays here — ${choice.reason}, and no local slot after ${Math.round((now() - since) / 1000)}s: past the queue's bound, it takes the overflow slot`)
+      run.keepHere(choice.stay)
+      if (waited.kind === 'slot') run.keepSlot(waited.slot, waited.waitedMs, since)
+      else run.waitedSince(since)
+      return
+    }
+    // a send that falls back here keeps the wait's bound
+    run.waitedSince(since)
+    routeWaitMs = now() - since
+    // THE SELECTION AT SEND TIME: what goes is globbed from the tree as it is now, and the checks
+    // (size, traits, localOnly) were made on the list from before the wait
+    specs = null
+    const fresh = await glob()
+    const key = (l: TestSpecification[]) => l.map((x) => `${x.project.name}\0${x.moduleId}`).sort().join('\n')
+    if (key(fresh) !== key(before)) {
+      say(`dvitest: this run stays here — its test files changed while it waited (${before.length} before, ${fresh.length} now)`)
+      run.keepHere('files changed while waiting')
+      return
+    }
+    say(`dvitest: target "${waited.targets[0]!.name}" is no longer parked — this run goes there`)
+    choice = { kind: 'remote' as const, targets: waited.targets }
+  }
   if (choice.kind === 'local') {
+    if (keep !== null) run.keepSlot(keep, 0)
     if (!choice.quiet) say(`dvitest: this run stays here — ${choice.reason}`)
     // THE JOURNAL says why a run that could have gone stayed
     if (choice.stay !== undefined) run.keepHere(choice.stay)
     return
   }
   const t0 = Date.now()
-  const first = choice.targets[0]!
   const all = await glob()
-  const g = gitInfo(process.cwd())
-  if (g === null) {
-    say(`dvitest: this run stays here — ${gitRefusal(process.cwd()) ?? 'the folder is not in a git work tree with a commit, so there is nothing to send'}`)
-    return
-  }
-  const cwdRel = relative(g.top, process.cwd())
-  if (cwdRel.startsWith('..')) {
-    say(`dvitest: this run stays here — it was started outside its git work tree`)
-    return
-  }
-  const stayHere = (why: string, journal: string) => {
-    say(`dvitest: this run stays here, not on target "${first.name}" — ${why}`)
-    run.keepHere(journal)
-  }
-  // THE VALUES of the allowed variables go through the same content scan as the files
-  const envOf = new Map(choice.targets.map((t) => [t.name, targetEnv(opts, t, env)]))
-  const values = scanValues([...envOf.values()].flat())
-  if (values.length > 0) {
-    const list = values.map((v) => `${v.name} (${v.rule})`).join(', ')
-    stayHere(`a variable's value looks like a credential: ${list}. Remove the name from env, or run here.`, `env: ${list}`)
-    return
-  }
-  // THE SUPPORTED SHAPE (shape.ts): one check, before anything is staged, packed, probed or pushed
-  const history = historyProblem(g.top)
-  let list: SendList
-  try {
-    list = listSend(g.top, g.base?.sha ?? null)
-  } catch (e) {
-    say(`dvitest: this run stays here — the send check could not list the tree (${(e as Error).message.split('\n')[0]})`)
-    return
-  }
-  let attrs: [string, string][] = []
-  try {
-    if (history === null && list.nested.length === 0) attrs = [...filterAttrs(g.top, g.top, list.files)]
-  } catch (e) {
-    say(`dvitest: this run stays here — the send check could not read the filter attributes (${(e as Error).message.split('\n')[0]})`)
-    return
-  }
-  let cfg: QueueConfig | null = null
-  try {
-    cfg = queueConfig(opts.queue ?? {}, env)
-  } catch {
-    cfg = null
-  }
-  // THE LINKS the shape check reads, read once: the staged copy is compared with them
-  const links = sentLinks(g.top, list.files)
-  const failed = supportedShape({
-    history,
-    nested: list.nested,
-    filters: attrs,
-    top: realPath(g.top),
-    specs: all.map((s) => s.moduleId),
-    ownAllowOnly: ownAllowOnly(vitest),
-    sent: list.files,
-    links,
-    configs: configFiles(vitest),
-    packages: linkedPackages(realPath(g.top), list.files, [ownPackage()]),
-    declared: declaredPackages(realPath(g.top), list.files),
-    code: installCode(realPath(g.top), list.files),
-    unlocked: unlockedManifests(realPath(g.top), list.files),
-    ssh: choice.targets.map((t) => [t.name, t.ssh] as const),
-    selection: shape.selection ?? (shape.command === 'related' ? '`vitest related`' : null),
-    folders: { content: [join(cache, 'stage'), join(cache, 'history'), join(cache, 'known'), tmpdir()].map(realPath), queue: cfg?.enabled === true ? realPath(cfg.dir) : null },
-  })
-  if (failed !== null) {
-    say(`dvitest: this run stays here — ${failed.line}`)
-    run.keepHere(failed.journal)
-    return
-  }
-  // THE RUN'S OWN FOLDER on the target (the list of what was sent, the result): a sent file there
-  // would be written over, and the tree check does not compare it
-  const own = list.files.filter((f) => f === '.dvitest-run' || f.startsWith('.dvitest-run/'))
-  if (own.length > 0) {
-    const named = own.slice(0, 3).join(', ') + (own.length > 3 ? ` and ${own.length - 3} more` : '')
-    stayHere(`a sent file is in \`.dvitest-run/\`, the folder the run uses on the target: ${named}. Move it, or run here.`, `run folder: ${named}`)
-    return
-  }
-  // THE FILES THE TARGET MUST RUN: the resolved specs, after --shard as vitest applies it before a run
-  let ran: TestSpecification[] = all
-  if (vitest.config.shard) {
-    try {
-      if (typeof vitest._shardSpecifications !== 'function') throw new Error('this vitest does not say which files a shard picks')
-      ran = await vitest._shardSpecifications(all)
-    } catch (e) {
-      say(`dvitest: this run stays here — the files of its --shard could not be known here (${(e as Error).message.split('\n')[0]})`)
-      return
-    }
-  }
-  const expected = ran.map((s) => ({ project: s.project.name, file: s.moduleId }))
+  const pre = await presend(choice.targets, all)
+  if (pre === null) return
+  const { first, g, cwdRel, stayHere, envOf, list, links, cfg, expected } = pre
   const stage = await openStage(cache, g.top, g.key)
   const into = mkdtempSync(join(tmpdir(), 'dvitest-result-'))
   let keepInto = false
@@ -526,13 +749,13 @@ export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Recor
         return
       }
       case 'red':
-        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }) }, fields: outcome.fields })
+        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, waitedMs: routeWaitMs, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }) }, fields: outcome.fields })
         throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
       case 'merged': {
         keepInto = true
         const cleanup = () => rmSync(into, { recursive: true, force: true })
         vitest.config.mergeReports = outcome.blobDir
-        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), rc: outcome.rc, fields: outcome.fields, cfg })
+        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, routeWaitMs, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), rc: outcome.rc, fields: outcome.fields, cfg })
         vitest.onClose(cleanup)
         process.once('exit', cleanup)
       }

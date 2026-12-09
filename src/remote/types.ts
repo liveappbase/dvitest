@@ -58,6 +58,8 @@ export interface HealthOptions {
   answerMs?: number
   /** How long a parked target is left out. Default: 10 minutes. */
   parkMs?: number
+  /** A run that waits here because no target is healthy looks again this often. Default: 15 s. */
+  rerouteEveryMs?: number
 }
 
 export interface RemoteOptions {

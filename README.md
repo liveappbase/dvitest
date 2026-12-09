@@ -277,10 +277,33 @@ project whose dvitest() has no targets comes first: give each project the same
   it, the run is local and nothing is said.
 - `route: 'auto'`: a run goes to the first healthy target ONLY when every local slot of the queue
   is held. With a free local slot it stays here, because a small local run with a free slot ends
-  sooner than the fixed cost of a remote run. "A local slot is free" comes from a look at the
-  queue before the run is admitted (a slot taken and given back at once), so a run that starts
-  just after may still wait. A run that fits a target, has no free local slot and finds no
-  healthy target (each one parked) stays here, and one line says so.
+  sooner than the fixed cost of a remote run. The slot the route finds free is the slot the run
+  keeps: no other run can take it before this run starts, and its journal row says it waited 0 s.
+- A run that fits a target, has no free local slot and finds no healthy target (each one parked)
+  waits, and one line says so. While it waits it looks again every 15 s (`health: {
+  rerouteEveryMs }`): a local slot that frees is kept for the run, and a target that is no longer
+  parked takes it (one line says so). When both happen at once, the local slot wins. The run holds
+  no local slot while it is sent. The wait shows as the queue's does: a "still waiting" line every
+  `queue.heartbeatMs`, and an entry in `dvitest status` (and `status --json`) whose label ends in
+  "(waits for a local slot or a target)", gone as soon as the wait ends. Ctrl-C ends the wait
+  (exit code 130, no journal row). The queue's bound (`queue.maxWaitMs`) counts from the start of
+  this wait (after the send check's first part), also when a send after it fails and the run falls
+  back here, and when the run gives back a fast lane it got in the wait because it is not small:
+  past it, the run takes the overflow slot here, as a run that waits in the queue does. The journal row's `waitedS` is
+  the wait up to the moment the run got its slot (0 for a slot the route found free), and on a
+  remote run's row, the wait before it was sent (0 when it was sent at once).
+- A run that needs a trait this machine lacks waits for a target only: it takes no local slot
+  while it waits. Past the queue's bound it runs here, as before.
+- The send check's first part (the tree, the variables, the supported shape, the run folder) runs
+  before the wait: a run it would keep here does not wait. When a target comes back, the test
+  files are globbed again; if they changed while the run waited, it stays here, with one line.
+  The whole send check runs again at the send, on the tree as it is then.
+  With the queue off, nothing waits.
+- Only this stay waits. A run that stays for any other reason (its size, its traits, `localOnly`,
+  a variable, the manual route) goes to the queue at once, and so does a run of no test file and
+  a run the send check would keep here anyway (`--changed`, `--last-failed`, `vitest related`).
+- `health.rerouteEveryMs` and `health.parkMs` must be numbers of 100 (ms) or more; anything else
+  fails the config load.
 - `requires.traits`: a run goes only to a target that has all of them. Under `auto`, a run that
   needs a trait this machine lacks goes to a target whatever the queue. This machine's traits are
   its platform and its CPU type, as Node.js names them (for example `darwin` and `arm64`).
