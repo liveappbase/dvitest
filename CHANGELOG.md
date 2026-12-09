@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
+
+dvitest says what it holds, as data, for a tool that shows a machine's test load. A run also keeps a local slot that the route found free for it, and a run that waits looks at the targets again.
 
 ### Remote
 
@@ -10,10 +12,6 @@
 - Before the wait, the send check's first part runs: a run it would keep here does not wait. The whole send check runs again at the send, on the tree as it is then. A run whose test files changed while it waited stays here, with one line. With the queue off, nothing waits. The wait re-checks only every `health.rerouteEveryMs`; a heartbeat only prints. The bound is checked before the targets on every round.
 - A kept fast-lane slot under a run that turns out not to be small is given back at once: the run waits for a normal slot, and the journal has one admission row, not a fast one too.
 - BREAKING for a config with a bad value: `health.rerouteEveryMs` and `health.parkMs` below 100, or not a finite number, now fail the config load, naming the option.
-
-## 0.2.3
-
-dvitest says what it holds, as data, for a tool that shows a machine's test load.
 
 ### Queue
 
