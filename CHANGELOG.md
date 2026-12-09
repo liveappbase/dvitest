@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Remote
+
+- The plugin loads again when the native lock module cannot load (a missing prebuild); 0.2.3 needed it at load since `listInFlight`.
+
 ## 0.2.3
 
 dvitest says what it holds, as data, for a tool that shows a machine's test load. A run also keeps a local slot that the route found free for it, and a run that waits looks at the targets again.

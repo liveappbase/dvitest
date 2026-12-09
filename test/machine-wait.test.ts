@@ -2,7 +2,9 @@
 // with an injected clock and a fake transport that moves it: the wait runs from the hand-off to the
 // transport until the target's `started` line, exactly — not from the run's start (the probe takes
 // time first), not to the run's end (the tests take time after). The same on a `merged` and on a
-// `red` outcome. CONTROL: a target that never prints `started` gives no wait.
+// `red` outcome. CONTROL: a target that never prints `started` gives no wait. The time taken to make
+// the in-flight file (queue/inflight.ts, imported at the point of use) is before the hand-off, so
+// not in the wait.
 import { afterAll, describe, expect, it } from 'vitest'
 import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
 import type { Target, Transport, TransportRun } from '../src/remote/types.js'
@@ -72,6 +74,19 @@ describe('the wait on the target', () => {
     const clock = { t: 10_000 }
     const r = await remoteRun(input(), deps(clock, timed(clock, 'die-after-start')))
     expect(r).toMatchObject({ kind: 'red', target: 'a', waitMs: WAIT_MS })
+  })
+  it('the time to make the in-flight file is not in the wait', async () => {
+    const clock = { t: 10_000 }
+    const LOAD_MS = 700
+    const d: RemoteDeps = {
+      ...deps(clock, timed(clock, 'ok')),
+      inFlight: async () => {
+        clock.t += LOAD_MS
+        return null
+      },
+    }
+    const r = await remoteRun({ ...input(), queueDir: '/queue' }, d)
+    expect(r).toMatchObject({ kind: 'merged', target: 'a', waitMs: WAIT_MS, ms: PROBE_MS + LOAD_MS + WAIT_MS + TESTS_MS })
   })
   it('CONTROL: no `started` line -> no wait', async () => {
     const clock = { t: 10_000 }
