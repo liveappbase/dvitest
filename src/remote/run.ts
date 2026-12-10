@@ -22,7 +22,7 @@
 import { ANSWER_MS, PARK_MS } from './health.js'
 import { moduleProblem } from './modules.js'
 import { fileSetProblem, readResult, type RanFile } from './result.js'
-import { enterInFlight } from '../queue/inflight.js'
+import type { InFlight, InFlightTicket } from '../queue/inflight.js'
 import type { Fields } from '../queue/record.js'
 import type { RemoteOptions, Target, Transport, TransportResult, TransportRun } from './types.js'
 
@@ -63,6 +63,8 @@ export interface RemoteDeps {
   now: () => number
   /** Aborted on Ctrl-C. */
   signal: AbortSignal
+  /** Makes the attempt's in-flight file (queue/inflight.ts); absent: `enterInFlight` below. */
+  inFlight?: (dir: string, f: InFlight) => Promise<InFlightTicket | null>
 }
 
 export type Outcome =
@@ -95,6 +97,19 @@ async function answers(tr: Transport, t: Target, ms: number, outer: AbortSignal)
     ctl.abort()
     outer.removeEventListener('abort', onAbort)
   }
+}
+
+/** queue/inflight.ts's enterInFlight, imported at the point of use: it needs the native lock module,
+ *  and the plugin must load where that module cannot. A module that cannot load is no file, as any
+ *  other failure there. */
+async function enterInFlight(dir: string, f: InFlight): Promise<InFlightTicket | null> {
+  let mod: typeof import('../queue/inflight.js')
+  try {
+    mod = await import('../queue/inflight.js')
+  } catch {
+    return null
+  }
+  return mod.enterInFlight(dir, f)
 }
 
 const mins = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`)
@@ -130,6 +145,9 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
       d.out(`dvitest: target "${t.name}" did not answer (${silent}) — parked for ${mins(parkMs)}, ${next}`)
       continue
     }
+    // THE ATTEMPT IN FLIGHT, for a status reader (queue/inflight.ts): a file that cannot be made is
+    // no file, never a change to the run
+    const flying = i.queueDir ? await (d.inFlight ?? enterInFlight)(i.queueDir, { runId: i.run, target: t.name, since: d.now(), files: i.expected.length }) : null
     let seen = false
     // THE WAIT ON THE TARGET: from the hand-off to the transport to the target's `started` line
     // (the send, the install and the wait in the target's queue)
@@ -142,10 +160,9 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     let tail = ''
     let notReady = ''
     let res: TransportResult
-    // THE ATTEMPT IN FLIGHT, for a status reader (queue/inflight.ts): a file that cannot be made is
-    // no file, never a change to the run
-    const flying = i.queueDir ? enterInFlight(i.queueDir, { runId: i.run, target: t.name, since: d.now(), files: i.expected.length }) : null
     try {
+      // Ctrl-C while the file was made: no transport call
+      if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
       res = await tr.run({
         target: t,
         run: i.run,

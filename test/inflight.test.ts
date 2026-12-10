@@ -7,6 +7,9 @@
 // - a file whose lock is held and whose text cannot be read is counted as unreadable, never absent;
 // - THE FILE NEVER CHANGES A RUN: `remote/` a regular file, the outcome is the same as with no
 //   file; CONTROL: the normal path lists the attempt.
+// - CTRL-C WHILE THE FILE IS MADE (it is imported at the point of use, so that takes a turn): the
+//   run ends `stopped`, the transport is never called, and the ticket is left once. CONTROL: no
+//   Ctrl-C, the transport runs once and the ticket is left once.
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
@@ -183,5 +186,45 @@ describe('the file never changes a run', () => {
     const seen: Seen[] = []
     await remoteRun(input([A, B], q), rdeps(fake({ a: 'ok', b: 'ok' }, [q], seen, intact())))
     expect(seen.map((s) => s.list.runs.map((x) => x.target))).toEqual([['a']])
+  })
+})
+
+describe('Ctrl-C while the in-flight file is made', () => {
+  const counted = () => {
+    const n = { runs: 0, leaves: 0 }
+    const tr: Transport = {
+      name: 'fake',
+      async probe() {},
+      async run(r: TransportRun) {
+        n.runs++
+        r.onStderr(Buffer.from(`dvitest: started ${r.run}\n`))
+        return { code: 0, stdout: intact() }
+      },
+    }
+    return { n, tr }
+  }
+  it('the run ends stopped, the transport is never called, and the ticket is left once', async () => {
+    const { n, tr } = counted()
+    const ctl = new AbortController()
+    const d: RemoteDeps = {
+      ...rdeps(tr),
+      signal: ctl.signal,
+      inFlight: async () => {
+        ctl.abort()
+        return { leave: () => void n.leaves++ }
+      },
+    }
+    const r = await remoteRun(input([A], queue()), d)
+    expect(r).toMatchObject({ kind: 'stopped', target: 'a' })
+    expect(n.runs, 'no transport call').toBe(0)
+    expect(n.leaves).toBe(1)
+  })
+  it('CONTROL: no Ctrl-C: the transport runs once and the ticket is left once', async () => {
+    const { n, tr } = counted()
+    const d: RemoteDeps = { ...rdeps(tr), inFlight: async () => ({ leave: () => void n.leaves++ }) }
+    const r = await remoteRun(input([A], queue()), d)
+    expect(r).toMatchObject({ kind: 'merged', target: 'a' })
+    expect(n.runs).toBe(1)
+    expect(n.leaves).toBe(1)
   })
 })
