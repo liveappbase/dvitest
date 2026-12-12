@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Remote
+
+- The folders dvitest names for a run on a target have plain names: the run's temp folder (its `TMPDIR`) is `run-tmp`, not `.dvitest-tmp`, and the ssh transport's default runs folder is `~/dv-runs`, not `~/.dvitest/runs`. A test sees both in its temp paths: a leading dot broke a git ref built from one, and "test" in the path broke a suite that refuses that word. Both now work there as they do here.
+- On an ssh target that used the default folder, a new client no longer uses `~/.dvitest/runs` or cleans it: once no older client runs there, remove it by hand. dvitest uses `~/dv-runs` only when it made it, or it is new or empty: a `~/dv-runs` that holds other files, cannot be listed, or is a link, is not ready, and dvitest changes nothing in it.
+- A project whose folder is named `run-tmp` is not ready on a target (the line says why): the run tries the next target, then runs here.
+
 ## 0.2.4
 
 ### Remote
