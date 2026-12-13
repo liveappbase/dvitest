@@ -562,7 +562,11 @@ Gaps this does not close, both directions:
     the time here, so a test that reads a file's modification time sees another time.
   The tree is in the run's folder on the target under the same folder name as here (vitest names
   a project that has no name after its folder), and the run's TMPDIR is a fresh folder beside it
-  (`.dvitest-tmp`), which goes with the run folder.
+  (`run-tmp`), which goes with the run folder. The folders dvitest names for a run have plain
+  names (no leading dot, no "test"), because a test sees them in every temp path: a git ref built
+  from a temp path, or a suite that refuses a path that holds "test", is not broken by a part dvitest
+  added (the target's own folders, such as its home, are the target's).
+  A project whose folder is named `run-tmp` is not ready on a target, and runs here.
   The list of what was sent travels in `.dvitest-run/` at the top of the tree: on an `rtest`
   target, a repository whose ignore rules match `.dvitest-run/` is not ready (rtest would leave the
   list out), so the run moves, and runs here.
@@ -749,7 +753,10 @@ says `redirectFailed: true` and one line says so.
   config check refuses it). The staged copy is at the same path from run to run (one per run at once),
   so the server keeps one mirror per such path. The history goes to `/work/caches/dvitest/git/`
   on the server.
-- `ssh`: rsync sends the staged copy into `dir` (default `~/.dvitest/runs`) and the run runs there
+- `ssh`: rsync sends the staged copy into `dir` (default `~/dv-runs`) and the run runs there. dvitest
+  uses the default only when it made it (it holds dvitest's mark) or a listing shows it empty: one that
+  holds other files, one it cannot list, or a link, is not ready, and dvitest changes nothing in it. Its janitor removes
+  a run folder there whose run is gone
   in a process group of its own. The target needs bash, git, rsync, tar and Node.js.
 - An object with `probe(target, { answerMs, signal })` and `run(request)` is a transport too (see
   `Transport` in the types).

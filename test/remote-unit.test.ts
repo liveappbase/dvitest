@@ -18,8 +18,8 @@
 // - cell 4, EXIT RULES (the result half): a missing report, a garbled one, one from another vitest
 //   version, a missing exit code -> not usable, naming what is missing; CONTROL: an intact one is.
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, join, relative } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { checkRemoteOptions, targetEnv } from '../src/remote/config.js'
 import { cacheDir, park, parkedUntil } from '../src/remote/health.js'
@@ -542,7 +542,13 @@ describe('round 1, P2-2: the ssh transport leaves no tree behind', () => {
   it('a run folder left by a connection lost after the sync is gone after the next start; CONTROL: a live run and a young one are kept', async () => {
     const { sshTransport } = await import('../src/remote/transports.js')
     const home = tempDir()
-    const runs = join(home, '.dvitest', 'runs')
+    const runs = join(home, 'dv-runs')
+    // dvitest#20: the runs folder an older dvitest used is not this one; its janitor leaves it alone
+    const old = join(home, '.dvitest', 'runs')
+    mkdirSync(join(old, '1000-7-old'), { recursive: true })
+    // the default runs folder is dvitest's: it holds dvitest's mark (a run made it)
+    mkdirSync(runs)
+    writeFileSync(join(runs, '.dvitest-runs'), '')
     // a live run (its pid file names this process) and a young one (still syncing) of other starts
     mkdirSync(join(runs, '1500-9-live'), { recursive: true })
     writeFileSync(join(runs, '1500-9-live.pid'), `${process.pid}\n`)
@@ -558,7 +564,130 @@ describe('round 1, P2-2: the ssh transport leaves no tree behind', () => {
     })
     const left = readdirSync(runs).sort()
     expect(left).not.toContain('1000-1-aaa')
-    expect(left).toEqual(['1500-9-live', '1500-9-live.pid', young].sort())
+    expect(left).toEqual(['.dvitest-runs', '1500-9-live', '1500-9-live.pid', young].sort())
+    expect(readdirSync(old)).toEqual(['1000-7-old'])
+  })
+})
+
+/** dvitest#20: a path part dvitest picks for a run is plain: no leading "." (a git ref part may not start with one) and
+ *  no "test" (a suite may refuse a path that holds it: an eval that keeps the word from its model). */
+const plain = (part: string): boolean => !part.startsWith('.') && !/test/i.test(part)
+
+describe('dvitest#20: the folders dvitest picks for a run are plain', () => {
+  it('the ssh transport with no dir: the run runs under ~/dv-runs/<run>, and each part dvitest picked is plain; CONTROL: the old default is not', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const out = join(tempDir(), 'pwd.txt')
+    const run = `${Date.now()}-3-plain`
+    const r = sshRequest({ run, script: `pwd -P > '${out}'` })
+    const res = await withEnv({ FAKE_HOME: home }, () => sshTransport().run(r))
+    expect(res.code).toBe(0)
+    const parts = relative(realpathSync(home), readFileSync(out, 'utf8').trim()).split('/')
+    expect(parts).toEqual(['dv-runs', run, basename(r.send.dir)])
+    expect(parts.slice(0, 2).filter((p) => !plain(p))).toEqual([])
+    expect(['.dvitest', 'runs'].filter((p) => !plain(p))).toEqual(['.dvitest'])
+  })
+
+  it("the default ~/dv-runs that dvitest did not make (it holds other files, or is a link): not ready, the line names it, and nothing in it changes; CONTROL: a new or empty one is made dvitest's, and a set `dir` is used as it is", async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const go = async (home: string, dir?: string): Promise<{ code: number; err: string }> => {
+      let err = ''
+      const r = sshRequest({ run: `${Date.now()}-5-own` })
+      const res = await withEnv({ FAKE_HOME: home }, () => sshTransport().run({ ...r, target: { ...r.target, dir }, onStderr: (b: Buffer) => (err += b.toString()) }))
+      return { code: res.code, err }
+    }
+    // a user's own folder, with an old digit-led folder the janitor would take for a run's
+    const home = tempDir()
+    mkdirSync(join(home, 'dv-runs', '2024-photos'), { recursive: true })
+    chmodSync(join(home, 'dv-runs'), 0o755)
+    const theirs = await go(home)
+    expect(theirs.code, theirs.err).toBe(125)
+    expect(theirs.err).toMatch(/dv-runs holds files dvitest did not make/)
+    expect(theirs.err.match(/target not ready/g) ?? [], 'the reason once, with no second prefix').toHaveLength(1)
+    expect(theirs.err).toContain('the target could not make the run folder or keep the history (~/dv-runs holds files dvitest did not make; move them, or set dir)')
+    expect(readdirSync(join(home, 'dv-runs'))).toEqual(['2024-photos'])
+    expect(statSync(join(home, 'dv-runs')).mode & 0o777).toBe(0o755)
+    // one it cannot list is not taken for empty
+    const shut = tempDir()
+    mkdirSync(join(shut, 'dv-runs', '2024-x'), { recursive: true })
+    chmodSync(join(shut, 'dv-runs'), 0o300)
+    const unread = await go(shut)
+    chmodSync(join(shut, 'dv-runs'), 0o700)
+    expect(unread.code, unread.err).toBe(125)
+    expect(unread.err).toMatch(/dv-runs cannot be read/)
+    expect(readdirSync(join(shut, 'dv-runs'))).toEqual(['2024-x'])
+    // a mark that is a link is no mark, and its target is not written
+    const fake = tempDir()
+    mkdirSync(join(fake, 'dv-runs', '2024-y'), { recursive: true })
+    const precious = join(tempDir(), 'precious.txt')
+    writeFileSync(precious, 'keep\n')
+    symlinkSync(precious, join(fake, 'dv-runs', '.dvitest-runs'))
+    const marked = await go(fake)
+    expect(marked.code, marked.err).toBe(125)
+    expect(readFileSync(precious, 'utf8')).toBe('keep\n')
+    expect(readdirSync(join(fake, 'dv-runs')).sort()).toEqual(['.dvitest-runs', '2024-y'])
+    // two first runs: the other wrote its mark and its run folder between this run's look and its listing; this run
+    // goes (the state it then sees: the mark, and a run folder)
+    // (an `ls` first on PATH makes the other run's mark and run folder as this run lists the folder)
+    const racing = tempDir()
+    mkdirSync(join(racing, 'dv-runs'))
+    const bin = tempDir()
+    const other = `${Date.now()}-8-other`
+    writeFileSync(join(bin, 'ls'), `#!/bin/sh\nd=${JSON.stringify(join(racing, 'dv-runs'))}\n: > "$d/.dvitest-runs"\nmkdir -p "$d/${other}"\nexec /bin/ls "$@"\n`, { mode: 0o755 })
+    const raced = await withEnv({ PATH: `${bin}:${process.env.PATH ?? ''}` }, () => go(racing))
+    expect(raced.code, raced.err).toBe(0)
+    expect(readdirSync(join(racing, 'dv-runs'))).toContain(other)
+    // a link in its place, to a folder of the user's
+    const linked = tempDir()
+    const elsewhere = tempDir()
+    mkdirSync(join(elsewhere, '2024-notes'))
+    symlinkSync(elsewhere, join(linked, 'dv-runs'))
+    const link = await go(linked)
+    expect(link.code, link.err).toBe(125)
+    expect(link.err).toMatch(/dv-runs is a link/)
+    expect(readdirSync(elsewhere)).toEqual(['2024-notes'])
+    // CONTROL: none yet, and an empty one: made dvitest's, and the run goes. The mark is there BEFORE the run folder (a
+    // `mkdir` first on PATH looks), so a run that comes at the same time never sees a run folder with no mark
+    const fresh = tempDir()
+    const seen = join(tempDir(), 'mkdir.log')
+    const shim = tempDir()
+    writeFileSync(join(shim, 'mkdir'), `#!/bin/sh\nfor a; do case $a in */dv-runs/[0-9]*) if [ -e "\${a%/*}/.dvitest-runs" ]; then echo mark >> ${JSON.stringify(seen)}; else echo none >> ${JSON.stringify(seen)}; fi ;; esac; done\nexec /bin/mkdir "$@"\n`, { mode: 0o755 })
+    expect((await withEnv({ PATH: `${shim}:${process.env.PATH ?? ''}` }, () => go(fresh))).code).toBe(0)
+    expect(readFileSync(seen, 'utf8')).toBe('mark\n')
+    expect(readdirSync(join(fresh, 'dv-runs'))).toContain('.dvitest-runs')
+    const empty = tempDir()
+    mkdirSync(join(empty, 'dv-runs'))
+    expect((await go(empty)).code).toBe(0)
+    // CONTROL: a set dir holding other files is the user's choice, used as before
+    const set = tempDir()
+    mkdirSync(join(set, 'mine', 'notes'), { recursive: true })
+    const chosen = await go(set, 'mine')
+    expect(chosen.code, chosen.err).toBe(0)
+    expect(readdirSync(join(set, 'mine'))).toContain('notes')
+  })
+
+  it("a project folder with the temp folder's name: not ready, and the line names why; CONTROL: another name runs", async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const { targetScript, TMP_NAME } = await import('../src/remote/script.js')
+    expect(TMP_NAME).toBe('run-tmp')
+    expect(plain(TMP_NAME)).toBe(true)
+    const once = async (name: string): Promise<{ code: number; err: string }> => {
+      const top = join(tempDir(), name)
+      mkdirSync(top)
+      writeFileSync(join(top, 'notes.txt'), 'n\n')
+      const run = `${Date.now()}-4-${name}`
+      const script = targetScript({ run, up: '.', history: null, requires: {}, install: undefined, env: [], localTop: top, command: ['true'] })
+      let err = ''
+      const r = { ...sshRequest({ run, script }), top, cwd: top, send: { dir: top, files: ['notes.txt'] } }
+      const res = await withEnv({ FAKE_HOME: tempDir() }, () => sshTransport().run({ ...r, onStderr: (b: Buffer) => (err += b.toString()) }))
+      return { code: res.code, err }
+    }
+    const same = await once('run-tmp')
+    expect(same.code, same.err).toBe(125)
+    expect(same.err).toContain(`the project's folder is named ${TMP_NAME}`)
+    const other = await once('proj')
+    expect(other.err).not.toContain("the project's folder is named")
+    expect(other.code, other.err).toBe(0)
   })
 })
 

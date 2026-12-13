@@ -35,7 +35,7 @@ export interface Target {
    *  /work/caches/dvitest for rtest, ~/.dvitest/git for ssh). dvitest owns this folder: one made by
    *  an older dvitest is removed and made again. */
   gitDir?: string
-  /** ssh transport: the folder the run folders go in (default ~/.dvitest/runs). */
+  /** ssh transport: the folder the run folders go in (default ~/dv-runs). */
   dir?: string
   /** Push the run's snapshot (the scanned tree, as one commit on top of the remote branch's own
    *  history) and the default branch to the target (default true). */

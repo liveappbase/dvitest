@@ -258,7 +258,7 @@ describe('round 21, E: a project named after the top folder', () => {
 })
 
 // - D, THE RUN'S OWN TEMP FOLDER: on the target the run gets a fresh TMPDIR, a folder BESIDE its copy
-//   of the tree in the run's own folder (`<run folder>/.dvitest-tmp`, the tree is
+//   of the tree in the run's own folder (`<run folder>/run-tmp`, the tree is
 //   `<run folder>/<top's name>`), which goes with the run folder. The module net does not count a
 //   module in that folder (by real path); a module anywhere else outside the tree still counts.
 //   (i) a test that writes a module into os.tmpdir() during the run and imports it: the same verdict
@@ -282,7 +282,9 @@ describe('round 21, D: a module the run itself makes in its temp folder', () => 
     expect(away.code, away.output).toBe(0)
     const seen = JSON.parse(readFileSync(out, 'utf8')) as { tmp: string; top: string }
     expect(seen.tmp.startsWith(`${seen.top}/`)).toBe(false)
-    expect(seen.tmp).toBe(join(dirname(seen.top), '.dvitest-tmp'))
+    expect(seen.tmp).toBe(join(dirname(seen.top), 'run-tmp'))
+    // dvitest#20: the part dvitest picked has no leading "." (a git ref part may not) and no "test"
+    expect(seen.tmp.split('/').pop()).not.toMatch(/^\.|test/i)
   })
 
   it('(ii) CONTROL: a module put in the target\'s temp folder BEFORE the run, and imported: green here, RED there', async () => {

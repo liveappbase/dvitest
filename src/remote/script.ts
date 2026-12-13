@@ -83,8 +83,10 @@ const SHA = /^[0-9a-f]{40,64}$/
 /** THE RUN'S OWN TEMP FOLDER on the target, BESIDE its copy of the tree in the run's own folder (a
  *  transport puts the tree at `<run folder>/<the top's name>`, and removes the run folder at the
  *  end): the run's TMPDIR. Not in the tree, so no include glob, tree check or module net sees what a
- *  test writes there as part of the tree; the module net leaves out a module in it (modules.ts). */
-export const TMP_NAME = '.dvitest-tmp'
+ *  test writes there as part of the tree; the module net leaves out a module in it (modules.ts).
+ *  A PLAIN NAME (dvitest#20): a test sees it in every temp path, so no leading "." (a git ref part
+ *  may not start with one) and no "test" (a suite may refuse a path that holds it). */
+export const TMP_NAME = 'run-tmp'
 
 /** The list of what was sent, from the top of the tree (written there by sendcheck.ts's
  *  `writeSent`; in the run's own folder, which the check does not compare). */
@@ -166,6 +168,7 @@ export function targetScript(p: ScriptParts): string {
   // THE RUN'S TEMP FOLDER, fresh, beside the tree (TMP_NAME); after the allowlist, so it is this one
   lines.push(
     `P=$(cd "$T/.." && pwd -P) || notready 'the run folder is not there'`,
+    `[ "\${T##*/}" != ${q(TMP_NAME)} ] || notready "the project's folder is named ${TMP_NAME}, the name of the run's temp folder"`,
     `( umask 077 && mkdir "$P/${TMP_NAME}" ) || notready "cannot make the run's temp folder"`,
     `export TMPDIR="$P/${TMP_NAME}"`,
   )

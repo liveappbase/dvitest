@@ -20,7 +20,8 @@
 // deletes from the mirror (`--delete-excluded`), so a file it ignored is MISSING there, never an old
 // copy.
 //
-// SSH: rsync sends the staged folder into a fresh run folder under `dir` (default ~/.dvitest/runs),
+// SSH: rsync sends the staged folder into a fresh run folder under `dir` (default ~/dv-runs: a plain
+// name, as the run's temp folder's (script.ts TMP_NAME), since a test sees it in its temp paths),
 // as `<run folder>/<the top's name>`: the target's top has this machine's folder name (vitest names
 // a project with no name after it), and the run's TMPDIR is beside it (script.ts).
 // The run script goes over the session's stdin into a file only the user can read, next to the
@@ -276,7 +277,7 @@ async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResu
     ].join('; '),
   )
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
-  if (made.code !== 0) return notReady(r, `the target could not keep the history (${made.stderr.trim().split('\n').pop() ?? made.code})`, made.code === 255 ? 255 : 125)
+  if (made.code !== 0) return notReady(r, `the target could not make the run folder or keep the history (${made.stderr.trim().split('\n').pop() ?? made.code})`, made.code === 255 ? 255 : 125)
   if (r.history === null) return null
   const refs = [`+${r.history.head}:refs/dvitest/${r.run}/head`, ...(r.history.base === null ? [] : [`+${r.history.base.sha}:refs/dvitest/${r.run}/base`])]
   // FROM THE STORE, never the user's repository; nothing of the user's config decides what goes
@@ -380,19 +381,36 @@ async function rtestWith(r: TransportRun, root: string, env: NodeJS.ProcessEnv):
   return { code: res.code, stdout: res.stdout }
 }
 
+/** The file that marks the default ssh runs folder as dvitest's (sshTransport). */
+const OWN_MARK = '.dvitest-runs'
+
 export function sshTransport(): Transport {
   return {
     name: 'ssh',
     probe: sshProbe,
     async run(r) {
       const t = r.target
-      const base = t.dir ?? '.dvitest/runs'
+      const base = t.dir ?? 'dv-runs'
       const rel = r.cwd === r.top ? '.' : relative(r.top, r.cwd)
       // the runs folder, and THE JANITOR: a run folder whose run is gone goes (its pid is dead; or
       // it has no pid and its run id is over an hour old: the connection was lost after the sync)
       const prepare = [
+        `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac`,
+        // THE DEFAULT IS DVITEST'S ONLY BY ITS MARK: ~/dv-runs is a plain name in the user's home, so the chmod and the
+        // janitor below touch it only when it holds OWN_MARK as a plain file (dvitest made it), or a listing that worked
+        // shows it empty; a link there, one it cannot list, or one that holds other files is not ready and stays as it
+        // is. The mark is read AFTER the listing: another run's mark, written between the two, still counts (that run
+        // writes it before its run folder). A set `dir` is the user's choice, used as it is
+        ...(t.dir === undefined
+          ? [
+              `M="$R/${OWN_MARK}"`,
+              `if [ -L "$R" ]; then echo '~/dv-runs is a link; remove it, or set dir' >&2; exit 125; fi`,
+              `if [ -d "$R" ]; then l=$(ls -A "$R") || l='?'; if [ -n "$l" ] && ! { [ -f "$M" ] && [ ! -L "$M" ]; }; then if [ "$l" = '?' ]; then echo '~/dv-runs cannot be read; fix its mode, or set dir' >&2; else echo '~/dv-runs holds files dvitest did not make; move them, or set dir' >&2; fi; exit 125; fi; fi`,
+            ]
+          : []),
         // the runs folder is private, whatever the umask (one an older dvitest made is closed again)
-        `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac; ( umask 077 && mkdir -p "$R" ) && chmod 700 "$R" || exit 125`,
+        `( umask 077 && mkdir -p "$R" ) && chmod 700 "$R" || exit 125`,
+        ...(t.dir === undefined ? [`: > "$R/${OWN_MARK}" || exit 125`] : []),
         'old=$(( $(date +%s) - 3600 ))',
         `for d in "$R"/*; do [ -d "$d" ] || continue; if [ -e "$d.pid" ]; then pid=$(cat "$d.pid" 2>/dev/null); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; else s=\${d##*/}; s=\${s%%-*}; case $s in ''|*[!0-9]*) continue ;; esac; [ "$((s / 1000))" -lt "$old" ] || continue; fi; rm -rf "$d" "$d.pid" "$d.sh"; done`,
         `for p in "$R"/*.pid; do [ -e "$p" ] || continue; [ -d "\${p%.pid}" ] && continue; pid=$(cat "$p" 2>/dev/null); if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$p" "\${p%.pid}.sh"; fi; done`,

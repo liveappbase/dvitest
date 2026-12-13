@@ -137,7 +137,7 @@ it('waits until it is let go', async () => {
     git(top, 'add', '.')
     git(top, 'commit', '-q', '-m', 'h')
     const head = git(top, 'rev-parse', 'HEAD').trim()
-    const walk = `const fs=require('fs'),p=require('path');const open=[],seen=[];const w=(d)=>{const s=fs.lstatSync(d);if(!s.isDirectory())return;seen.push(d);if(s.mode&0o077)open.push(d+' '+(s.mode&0o777).toString(8));for(const n of fs.readdirSync(d))w(p.join(d,n))};w(p.join(process.env.HOME,'.dvitest'));fs.writeFileSync(${JSON.stringify(out)},JSON.stringify({open,seen}))`
+    const walk = `const fs=require('fs'),p=require('path');const open=[],seen=[];const w=(d)=>{const s=fs.lstatSync(d);if(!s.isDirectory())return;seen.push(d);if(s.mode&0o077)open.push(d+' '+(s.mode&0o777).toString(8));for(const n of fs.readdirSync(d))w(p.join(d,n))};w(p.join(process.env.HOME,'.dvitest'));w(p.join(process.env.HOME,'dv-runs'));fs.writeFileSync(${JSON.stringify(out)},JSON.stringify({open,seen}))`
     const run = `${Date.now()}-1-modes`
     const stage = tempDir()
     writeFileSync(join(stage, 'notes.txt'), 'n\n')
@@ -163,7 +163,7 @@ it('waits until it is let go', async () => {
     // the tree is in the run folder under the top's own name, and the run's TMPDIR beside it
     expect(w.seen.some((p) => p.endsWith(`${run}/${basename(stage)}/.git`))).toBe(true)
     expect(w.seen.some((p) => p.endsWith(`${run}/${basename(stage)}/.dvitest-run/blob`))).toBe(true)
-    expect(w.seen.some((p) => p.endsWith(`${run}/.dvitest-tmp`))).toBe(true)
+    expect(w.seen.some((p) => p.endsWith(`${run}/run-tmp`))).toBe(true)
     expect(w.seen.some((p) => /k\.git\/objects\/[0-9a-f]{2}$/.test(p))).toBe(true)
     expect(w.open).toEqual([])
   })

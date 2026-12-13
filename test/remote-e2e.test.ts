@@ -137,7 +137,7 @@ describe.skipIf(kinds.length === 0)('remote e2e (DVITEST_E2E)', () => {
      *  config does. */
     const keyOf = (over: Record<string, unknown> = {}) => parkKey({ ...t.target, ...over } as unknown as Target)
     /** The transport's own copy of trees (rtest's mirror) and the run folders, on the target. */
-    const stores = () => (kind === 'rtest' ? '/work/sources /work/runs' : kind === 'ssh-container' ? '/home/runner/.dvitest/runs' : String((t.target as { dir: string }).dir))
+    const stores = () => (kind === 'rtest' ? '/work/sources /work/runs' : kind === 'ssh-container' ? '/home/runner/dv-runs' : String((t.target as { dir: string }).dir))
     /** Where the pushed history is kept on the target: every repository in it is searched. */
     const histories = () => (kind === 'rtest' ? '/work/caches/dvitest/git' : kind === 'ssh-container' ? '/home/runner/.dvitest/git' : dirname(String((t.target as { gitDir: string }).gitDir)))
     /** How many lines of the objects of repository `g` (every object, reachable or not) hold `canary`. */
@@ -903,7 +903,7 @@ it('waits until it is let go, and its data arrived', async () => {
             ? ['/work/caches/dvitest', top, ...t.sh(`ls -d /work/sources/*/ 2>/dev/null || true`).trim().split('\n').filter(Boolean)]
             : kind === 'ssh-container'
               ? // the target's queue folder (~/.dvitest/queue) keeps the umask's mode by design (README)
-                ['/home/runner/.dvitest/runs', '/home/runner/.dvitest/git']
+                ['/home/runner/dv-runs', '/home/runner/.dvitest/git']
               : [String(target.dir), dirname(String(target.gitDir))]
         const there = walkThere(paths)
         t.sh(`touch ${go}`)
@@ -920,11 +920,11 @@ it('waits until it is let go, and its data arrived', async () => {
         expect(here.open).toEqual([])
         // what the run's own processes write in its TMPDIR (node's compile cache) keeps their umask;
         // the TMPDIR itself is private (round 21), so it is in no list here
-        expect(there.open.filter((p) => !p.includes('/.dvitest-tmp/'))).toEqual([])
+        expect(there.open.filter((p) => !p.includes('/run-tmp/'))).toEqual([])
         // round 6: no folder of the run is under the queue folder: the walks above saw none, and the
         // queue folders (here under the same parent as the cache and the temp folder; there the
         // target's own) hold no folder of a copy, a store or a result
-        const content = /[\\/](stage|history|known|runs|git|tests|blob|\.git|\.dvitest-run|dvitest-[^\\/]*)$/
+        const content = /[\\/](stage|history|known|runs|dv-runs|git|tests|blob|\.git|\.dvitest-run|dvitest-[^\\/]*)$/
         const queueHere = join(dir, 'queue')
         expect(here.seen.filter((p) => p === queueHere || p.startsWith(`${queueHere}/`))).toEqual([])
         expect(walkHere([queueHere]).seen.filter((p) => content.test(p))).toEqual([])
