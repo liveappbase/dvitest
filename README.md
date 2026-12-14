@@ -319,14 +319,47 @@ project whose dvitest() has no targets comes first: give each project the same
   goes nowhere. For now `maxFiles` is per machine; what a run costs on a machine depends on the
   project too.
 - A target with `paused: true` is in no run's pool.
+- A target's `preferFiles` (an integer of 1 or more; `auto` only): a run of at least `preferFiles`
+  test files (counted as for `maxFiles`) goes to that target BEFORE the queue is asked, even with a
+  local slot free, when the run fits the target (paused, `maxFiles`, the traits, `localOnly`), the
+  target is not parked, and this machine has no run in flight on it (the runs `dvitest status`
+  lists as in flight; with the queue off, or a list that cannot be read, it counts as busy).
+  Otherwise the usual order. With several such targets, the first one in order that qualifies wins.
+  The run tries it first, then the other healthy targets it fits, in order: a target that fails
+  before the run starts, or that the policy refuses, moves the run on. The target is claimed at the
+  decision and held until the run there ends (or moves on to another target), so two big runs that start at once never both take
+  it: the second one keeps the usual order. The manual route ignores it. For a big run that is
+  better on a quiet machine than in a local slot.
+- `neverLocal(files)`: a reason (a string) means the run never runs on this machine; nothing
+  (`undefined`, `null`, `''`) lets the usual rules decide. With a reason, the route skips the local
+  slot (as for a run that needs a trait this machine lacks); a run that fits a parked target waits
+  for a target only, and takes no local slot while it waits. Where the run would stay here (no target
+  takes it, the wait's bound, the send check, a target that cannot start it), the start FAILS with
+  one line, `dvitest: this run never runs here (<reason>), and no target takes it (<why>)`, and holds
+  no slot: never the overflow slot. A throw in `neverLocal` fails the start with its message. It is
+  asked for a run that could leave, under `manual` too, where a run with no `DVITEST_TARGET` fails.
+  It holds with no target as well: no targets configured, a broken machine file that leaves none
+  (the line names the file's own line), or `route: 'local'` fail such a run (`no targets: <why>`).
+  It is not asked for a run that always runs here (watch mode, `--ui`, `-u`, coverage, a command
+  that is not a run, and the rest of the ALWAYS LOCAL list), nor for a run of no test file (it runs
+  nothing): such a run runs here. In a project-based run, `neverLocal` holds when it is set in the
+  root config and the projects do not extend it, or in only some project configs: the start fails
+  with the same line, which says how to fix the config.
+  `DVITEST_LOCAL=1` is a person's escape: the run runs here, and one line says so,
+  `dvitest: this run runs here despite neverLocal (<reason>), because DVITEST_LOCAL=1` (or, when
+  `neverLocal` throws, a line that names the failure).
 - THE ORDER, under `auto`: first the run is fitted to the targets (paused, `maxFiles`, the traits,
   `localOnly`); a run that fits none stays here, quietly (a `localOnly` reason, and a trait this
-  machine lacks, are said). Then the queue: a free local slot keeps it here. Only then does a run
+  machine lacks, are said). Then `preferFiles`: a big run goes to a quiet preferred target. Then the
+  queue: a free local slot keeps it here (not with a `neverLocal` reason). Only then does a run
   with no healthy target say so.
 - Under `manual`, the same rules keep a `DVITEST_TARGET` run here, with one line: a paused target,
   a run of more files than its `maxFiles`, a trait it lacks, a `localOnly` reason.
 - The journal row of a run that could have gone and stayed says why, in `stayedHere`: `maxFiles`,
   `traits: <missing>`, `localOnly: <reason>`, `paused`, `local slot free` or `no healthy target`.
+- The row of a run that a route rule sent says which, in `routedBy`: `preferFiles`, or
+  `neverLocal: <reason>`. A start that `neverLocal` failed writes one `refused` row with the line in
+  `refusal` and `routedBy: "neverLocal: <reason>"`.
 
 #### The machine file
 
@@ -364,9 +397,9 @@ Each field has one home:
 
 | field | home | why |
 |---|---|---|
-| `name`, `transport`, `host`, `ssh`, `rtest`, `traits`, `dir`, `gitDir`, `history`, `maxFiles`, `paused` | machine file | facts of the machine, and of this computer's access to it |
+| `name`, `transport`, `host`, `ssh`, `rtest`, `traits`, `dir`, `gitDir`, `history`, `maxFiles`, `preferFiles`, `paused` | machine file | facts of the machine, and of this computer's access to it |
 | a target's `env` (fixed values) | machine file | a value that is the machine's own (rare) |
-| `install`, `requires`, `env` (names copied from here), `localOnly`, `traitsFor` | project config | how the project runs anywhere |
+| `install`, `requires`, `env` (names copied from here), `localOnly`, `neverLocal`, `traitsFor` | project config | how the project runs anywhere |
 | `targetEnv` (fixed values) | project config | a project value for every target |
 | `pathPrepend` (folders) | project config | `~/<folder>` is under the target's HOME, `<folder>` under the top of the sent tree |
 
@@ -383,7 +416,8 @@ not a vitest run reads the file through this package's `./targets` export (`read
 which loads no vitest.
 
 `REMOTE_FEATURES` (from the main export) names the remote options this dvitest has
-(`machineTargets`, `maxFiles`, `traitsFor`, `localOnly`, `pathPrepend`, `targetEnv`), so a config
+(`machineTargets`, `maxFiles`, `traitsFor`, `localOnly`, `pathPrepend`, `targetEnv`, `preferFiles`,
+`neverLocal`), so a config
 can use one only when the installed dvitest has it. `readResolved(plugin)` is the supported read of
 what a `dvitest()` resolved: its route, each target's `name`, `maxFiles`, `paused` and `from`
 (`project` or `machine`), the machine file, and whether `install`, `traitsFor` and `localOnly` are

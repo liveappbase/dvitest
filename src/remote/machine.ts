@@ -9,8 +9,8 @@
 //
 // THE FILE HOLDS TARGETS AND NOTHING ELSE: `{ "targets": [ ... ] }`, each target with only the keys a
 // target has (name, transport rtest or ssh, host, ssh, rtest, traits, dir, gitDir, history, env,
-// maxFiles, paused). How a project runs (install, requires, env names, targetEnv, pathPrepend,
-// traitsFor, localOnly) is the project's config.
+// maxFiles, preferFiles, paused). How a project runs (install, requires, env names, targetEnv,
+// pathPrepend, traitsFor, localOnly, neverLocal) is the project's config.
 //
 // A BROKEN FILE IS NO FILE, said once: bad JSON, an unknown key, a bad value, anything the config
 // check refuses, a file not owned by the user, or one others may write. The run never fails for it:
@@ -25,7 +25,7 @@ import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { checkRemoteOptions } from './config.js'
-import { MACHINE_FILE_BROKEN } from './route.js'
+import { MACHINE_FILE_BROKEN, MACHINE_FILE_PROBLEM } from './route.js'
 import type { RemoteOptions, Target } from './types.js'
 
 /** The variable that names another machine file. */
@@ -145,8 +145,9 @@ export function mergeMachineTargets<T extends RemoteOptions>(
   const f = readMachineFile(env)
   if (f.problem !== null) {
     sayOnce(out, `dvitest: the machine file ${f.path} is not used (${f.problem}) — no machine targets`)
-    // a DVITEST_TARGET that names one of its targets runs here, never fails the run (route.ts)
-    return { opts: { ...opts, [MACHINE_FILE_BROKEN]: true }, machineFile: f.path, fromMachine: new Set() }
+    // a DVITEST_TARGET that names one of its targets runs here, never fails the run; a run that
+    // never runs here names the file's line when no target is left (route.ts)
+    return { opts: { ...opts, [MACHINE_FILE_BROKEN]: true, [MACHINE_FILE_PROBLEM]: `the machine file ${f.path} is not used (${f.problem})` }, machineFile: f.path, fromMachine: new Set() }
   }
   const own = new Set((opts.targets ?? []).map((t) => t.name))
   const kept: Target[] = []

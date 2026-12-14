@@ -221,6 +221,16 @@ class Refusal extends Error {
   }
 }
 
+/** A run that never runs here and that no target takes: vitest prints the line, and the run does
+ *  not run. */
+class Nowhere extends Error {
+  constructor(line: string) {
+    super(line)
+    this.name = 'Nowhere'
+    this.stack = this.message
+  }
+}
+
 const errorKind = (e: unknown): string => (e instanceof Error ? e.name : typeof e)
 
 class SeamTimeout extends Error {
@@ -281,6 +291,8 @@ export interface RemoteMark {
   routeWaitMs?: number
   /** The exit code of vitest on the target. */
   rc: number
+  /** The route rule that sent the run (preferFiles, neverLocal), for the row. */
+  routedBy?: string
   fields: Fields
   cfg: QueueConfig | null
   written: boolean
@@ -445,6 +457,29 @@ export class QueueRun {
     throw new Refusal(message)
   }
 
+  /** A run that never runs here (neverLocal) and that no target takes: no slot is held, ONE
+   *  refused row says why, and the start fails with the line. */
+  async nowhere(line: string, routedBy: string, specs: readonly TestSpecification[]): Promise<never> {
+    this.dropKept()
+    // the row has what every refused row has: the annotate fields, and why the run stayed
+    const files = specs.length
+    const fields = await this.annotated(specs, { files, small: files >= 1 && files <= SMALL_MAX, inherited: false })
+    if (this.stayedHere !== null) fields.stayedHere = this.stayedHere
+    let cfg: QueueConfig | null = null
+    try {
+      cfg = queueConfig(this.opts.queue ?? {}, process.env)
+    } catch {
+      cfg = null
+    }
+    if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, refused: line, routedBy, fields })
+    throw new Nowhere(line)
+  }
+
+  /** Did this start's run go to a target? */
+  get wentRemote(): boolean {
+    return this.remote !== null
+  }
+
   /** The run stays here because of what it would have sent: its row says why (names and rules,
    *  never a value). */
   keepHere(why: string): void {
@@ -498,7 +533,7 @@ export class QueueRun {
       this.deps.out(`dvitest: target "${m.target}" exited with code ${m.rc}, but its report has no failure — the run is RED`)
     }
     if (m.cfg?.enabled === true) {
-      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, fields: m.fields })
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, ...(m.routedBy === undefined ? {} : { routedBy: m.routedBy }), fields: m.fields })
     }
   }
 
@@ -736,6 +771,9 @@ interface VitestLike extends RunHost {
 interface Hooked {
   config: object
   run: QueueRun
+  /** This start's route, while it runs (vitest runs the projects' hooks together): a later hook
+   *  waits for it before it reads whether the run went to a target. */
+  route?: Promise<void>
 }
 
 const STARTED = Symbol.for('dvitest.startedSaid')
@@ -770,6 +808,8 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
       const hooked = g[HOOKED] as WeakMap<object, Hooked>
       const prior = hooked.get(vitest)
       if (prior?.config === vitest.config) {
+        // NEVERLOCAL IN ONLY SOME PROJECT CONFIGS: a dvitest() without it took this start first
+        await neverUnread(vitest as never, opts, prior, NEVER_SOME)
         // TARGETS IN ONLY SOME PROJECT CONFIGS: a dvitest() with no targets took this start first,
         // so these targets cannot send it; a run that would have gone says so (once per start)
         if ((opts.targets?.length ?? 0) > 0 && !asked().has(vitest.config)) {
@@ -786,7 +826,8 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
       // globalSetup mark of the earlier start is never read again
       if (prior !== undefined) prior.run.close()
       const run = new QueueRun(vitest, opts)
-      hooked.set(vitest, { config: vitest.config, run })
+      const entry: Hooked = { config: vitest.config, run }
+      hooked.set(vitest, entry)
       vitest.config.reporters.push({
         onTestRunStart: async (specs: readonly TestSpecification[]) => {
           await run.onTestRunStart(specs)
@@ -813,9 +854,16 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
         vitest.onClose(() => hooked.get(vitest)?.run.close())
         process.once('exit', () => hooked.get(vitest)?.run.close())
       }
+      if (opts.neverLocal !== undefined) neverAsked().add(vitest.config)
       if ((opts.targets?.length ?? 0) > 0) {
         asked().add(vitest.config)
-        await routeStart(vitest as never, opts, run)
+        entry.route = routeStart(vitest as never, opts, run)
+        await entry.route
+      } else if (opts.neverLocal !== undefined) {
+        // NO TARGET, and a run that may never run here: the route asks neverLocal, and fails the
+        // start when it gives a reason (remote/route.ts)
+        entry.route = routeStart(vitest as never, opts, run)
+        await entry.route
       }
     },
   }
@@ -827,6 +875,54 @@ function asked(): WeakSet<object> {
   const g = globalThis as unknown as Globals
   g[ASKED] ??= new WeakSet<object>()
   return g[ASKED] as WeakSet<object>
+}
+
+/** The starts (by `vitest.config`) whose route a dvitest plugin with neverLocal asked. */
+const NEVER_ASKED = Symbol.for('dvitest.neverAsked')
+function neverAsked(): WeakSet<object> {
+  const g = globalThis as unknown as Globals
+  g[NEVER_ASKED] ??= new WeakSet<object>()
+  return g[NEVER_ASKED] as WeakSet<object>
+}
+
+const NEVER_SOME = "neverLocal is set in only some project configs, and a dvitest() without it took the run first. Put the same dvitest({ neverLocal }) in each project's config, or use `extends: true`"
+const NEVER_ROOT = "neverLocal is set in the root config, and vitest calls a root plugin for a project only when the project extends the root config. Put dvitest({ neverLocal }) in each project's config, or use `extends: true`"
+
+/** The run's test specs, as the route globs them (once). */
+function specsOf(vitest: { config: object } & Record<string, any>, filters: string[]): () => Promise<TestSpecification[]> {
+  let specs: TestSpecification[] | null = null
+  return async () => {
+    if (specs === null) {
+      specs = (await vitest.globTestSpecifications(filters)) as TestSpecification[]
+      vitest.clearSpecificationsCache?.()
+    }
+    return specs
+  }
+}
+
+/** NEVERLOCAL NO HOOK ASKED (a project-based run): a start whose route no dvitest() with neverLocal
+ *  asked, and whose run did not go to a target, FAILS with the never-runs-here line when this
+ *  neverLocal gives a reason (as the route itself would: remote/route.ts). The same rules: not for a
+ *  run that always runs here, nor under DVITEST_LOCAL=1, nor for a run of no test file. */
+async function neverUnread(vitest: { config: object } & Record<string, any>, opts: RemoteOptions, first: Hooked | undefined, why: string): Promise<void> {
+  if (opts.neverLocal === undefined || neverAsked().has(vitest.config)) return
+  neverAsked().add(vitest.config)
+  // THE FIRST HOOK'S ROUTE ENDS FIRST: it may be sending the run right now (vitest runs the
+  // projects' hooks together). A route that failed has failed the start already
+  if (first?.route !== undefined && !(await first.route.then(() => true, () => false))) return
+  if (first?.run.wentRemote === true) return
+  const { chooseRoute, nowhereLine } = await import('./remote/route.js')
+  const { cliFilters, runShape } = await import('./remote/start.js')
+  const own: unknown = (vitest.config as Record<string, unknown>)._cliFilters
+  const filters = cliFilters(process.argv) ?? (Array.isArray(own) ? (own as string[]) : [])
+  const specs = specsOf(vitest, filters)
+  const choice = await chooseRoute({ ...opts, targets: [], route: 'auto' }, runShape(vitest as never), { env: process.env, localTraits: [process.platform, process.arch], localSlotFree: async () => false, isParked: () => false, files: async () => (await specs()).map((x) => x.moduleId) })
+  if (choice.kind === 'local' && choice.note !== undefined) process.stderr.write(`${choice.note}\n`)
+  if (choice.kind !== 'local' || choice.never === undefined) return
+  const line = nowhereLine(choice.never, why)
+  // through the start's own run: one refused row, and no slot held (a slot its route kept goes back)
+  if (first !== undefined) await first.run.nowhere(line, `neverLocal: ${choice.never}`, await specs())
+  throw new Nowhere(line)
 }
 
 /** Would this start have asked for a target with these targets (anything but a quiet local route)?
@@ -862,6 +958,9 @@ async function wouldGo(vitest: { config: object } & Record<string, any>, opts: R
  *  configureServer): too late to send the run, so a run that would have gone says in one line that
  *  it stays here, and how to fix it. */
 export async function rootTargetsUnread(vitest: { config: object } & Record<string, any>, opts: RemoteOptions): Promise<void> {
+  const g = globalThis as unknown as Globals
+  await neverUnread(vitest, opts, (g[HOOKED] as WeakMap<object, Hooked> | undefined)?.get(vitest), NEVER_ROOT)
+  if ((opts.targets?.length ?? 0) === 0) return
   if (asked().has(vitest.config)) return
   if (!(await wouldGo(vitest, opts))) return
   process.stderr.write(

@@ -12,7 +12,7 @@ import type { Route } from './remote/types.js'
 
 /** The remote options this dvitest has, by name: a config uses one only when its installed dvitest
  *  names it here. */
-export const REMOTE_FEATURES: readonly string[] = Object.freeze(['machineTargets', 'maxFiles', 'traitsFor', 'localOnly', 'pathPrepend', 'targetEnv'])
+export const REMOTE_FEATURES: readonly string[] = Object.freeze(['machineTargets', 'maxFiles', 'traitsFor', 'localOnly', 'pathPrepend', 'targetEnv', 'preferFiles', 'neverLocal'])
 
 /** What a dvitest() resolved: its route, its targets (after the machine file), and which of the
  *  project's run options are set. */
@@ -187,7 +187,8 @@ export function dvitest(given: DvitestOptions = {}): DvitestPlugin | DvitestWork
     // A ROOT CONFIG'S TARGETS (plugin.ts, rootTargetsUnread): vite calls this for the root's server
     // too, which configureVitest never sees in a project-based run; the root's reporters are the run's
     configureServer(server: any) {
-      if (targets === 0) return
+      // (neverLocal too: a project that does not extend the root config never asks it)
+      if (targets === 0 && opts.neverLocal === undefined) return
       const reporters: unknown = server?.config?.test?.reporters
       if (!Array.isArray(reporters) || reporters.some((r) => (r as Record<symbol, unknown> | null)?.[ROOT_WATCH] === true)) return
       reporters.push({ [ROOT_WATCH]: true, onInit: (vitest: any) => rootTargetsUnread(vitest, opts) })
