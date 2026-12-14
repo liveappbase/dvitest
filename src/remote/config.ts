@@ -54,7 +54,7 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const TARGET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const TRANSPORTS = new Set(['rtest', 'ssh'])
 /** Every key a target may have; another one is a typo or an option of a newer dvitest. */
-export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'paused']
+export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'preferFiles', 'paused']
 const TARGET_KEY = new Set(TARGET_KEYS)
 
 const fail = (what: string): never => {
@@ -164,7 +164,7 @@ export function checkRemoteOptions(o: RemoteOptions): void {
   }
   // null is not set, as 0.2.1 read it (env, traits, history and requires.traits)
   if (o.requires?.traits != null && !isWords(o.requires.traits)) fail('requires.traits must be a list of words')
-  for (const k of ['traitsFor', 'localOnly'] as const) {
+  for (const k of ['traitsFor', 'localOnly', 'neverLocal'] as const) {
     if (o[k] !== undefined && typeof o[k] !== 'function') fail(`${k} must be a function of the run's test files`)
   }
   const seen = new Set<string>()
@@ -174,8 +174,10 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     seen.add(t.name)
     const unknown = Object.keys(t).find((k) => !TARGET_KEY.has(k))
     if (unknown !== undefined) fail(`target "${t.name}": unknown key "${unknown}" (a target has: ${TARGET_KEYS.join(', ')})`)
-    const max: unknown = t.maxFiles
-    if (max !== undefined && (typeof max !== 'number' || !Number.isInteger(max) || max < 1)) fail(`target "${t.name}": maxFiles must be an integer of 1 or more, not ${JSON.stringify(max) ?? String(max)}`)
+    for (const k of ['maxFiles', 'preferFiles'] as const) {
+      const n: unknown = t[k]
+      if (n !== undefined && (typeof n !== 'number' || !Number.isInteger(n) || n < 1)) fail(`target "${t.name}": ${k} must be an integer of 1 or more, not ${JSON.stringify(n) ?? String(n)}`)
+    }
     if (t.paused !== undefined && typeof t.paused !== 'boolean') fail(`target "${t.name}": paused must be true or false`)
     // EACH KEY ITS TYPE: a value of another type is read wrong later (a string's includes() matches
     // a part of a trait) or throws out of the route

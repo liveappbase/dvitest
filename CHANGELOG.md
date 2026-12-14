@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Remote
+
+- A target's `preferFiles` (an integer of 1 or more, in the project config or the machine file): under `auto`, a run of at least that many test files goes to the target before the queue is asked, even with a local slot free, when the run fits the target, the target is not parked, and this machine has no run in flight on it. With several such targets the first one in order that qualifies wins; the run then tries the other healthy targets it fits, in order, when that one fails before the run starts or the policy refuses it. The target is claimed at the decision and held until the run there ends or moves on to another target, so two big runs that start at once never both take it. The manual route ignores it.
+- `neverLocal(files)`: a reason means the run never runs on this machine. The route skips the local slot; a run that waits for a parked target takes no local slot. Where the run would stay here (no target takes it, the wait's bound, the send check, a target that cannot start it), the start fails with one line, `dvitest: this run never runs here (<reason>), and no target takes it (<why>)`, holding no slot (never the overflow slot), and one `refused` row. A throw in `neverLocal` fails the start with its message. This holds with no target too (none configured, a broken machine file that leaves none, or `route: 'local'`): such a run fails with `no targets: <why>`. A run that always runs here (watch mode, coverage, a command that is not a run, ...) and a run of no test file are not asked. In a project-based run, a `neverLocal` in the root config (projects that do not extend it) or in only some project configs fails the start the same way. `DVITEST_LOCAL=1` still runs the run here, and one line says it runs here despite neverLocal (or names neverLocal's failure, when it throws). The refused row has the annotate fields and `stayedHere`, as other refused rows.
+- The journal row of a run that `preferFiles` or `neverLocal` sent says so, in `routedBy` (`preferFiles`, `neverLocal: <reason>`).
+- `REMOTE_FEATURES` names `preferFiles` and `neverLocal`.
+
 ## 0.2.5
 
 ### Remote

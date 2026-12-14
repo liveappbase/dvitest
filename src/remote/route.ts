@@ -15,6 +15,15 @@
 // healthy targets with the run's traits, in order; a run that needs a trait this machine lacks
 // goes away whatever the queue. Auto is off until a project turns it on. A run that fits a target
 // but finds none healthy waits in start.ts, with the targets it fits (`fit`).
+//
+// PREFERFILES (a target key, auto only): a run of at least `preferFiles` files that fits the target
+// goes to it BEFORE the local-slot check, when the target is not parked and this machine has no run
+// in flight on it (an in-flight list that cannot be read counts as one). The first such target wins.
+//
+// NEVERLOCAL (a project option): a reason means the run never runs here. It is asked once the run
+// may leave (after the shapes that need this machine), on the manual and the auto route; the route
+// then skips the local-slot stay, and a run no target takes comes back local with `never` set: the
+// start fails it (start.ts), and holds no slot. A throw fails the start.
 import type { RemoteOptions, Target } from './types.js'
 
 /** What vitest's resolved config says about this start. */
@@ -41,7 +50,15 @@ export interface RunShape {
 /** A local choice's `stay` is the journal's reason (`stayedHere`) for a run that could have gone;
  *  on a stay for no healthy target, `fit` is the targets that take the run once one is unparked,
  *  and `fitsHere` whether this machine has every trait it needs. */
-export type RouteChoice = { kind: 'local'; reason: string; quiet: boolean; stay?: string; fit?: Target[]; fitsHere?: boolean } | { kind: 'remote'; targets: Target[] }
+export type RouteChoice =
+  /** `note`: the one line of a run that runs here although neverLocal had a say (DVITEST_LOCAL=1). */
+  | { kind: 'local'; reason: string; quiet: boolean; stay?: string; fit?: Target[]; fitsHere?: boolean; never?: string; note?: string }
+  /** `never`: neverLocal's reason (the run must not fall back here); `routedBy`: the journal's
+   *  reason when preferFiles or neverLocal sent the run. */
+  | { kind: 'remote'; targets: Target[]; never?: string; routedBy?: string }
+
+/** The one line of a start that never runs here and that no target takes. */
+export const nowhereLine = (reason: string, why: string): string => `dvitest: this run never runs here (${reason}), and no target takes it (${why})`
 
 export interface RouteDeps {
   env: Record<string, string | undefined>
@@ -50,8 +67,13 @@ export interface RouteDeps {
   /** Is a local slot free right now? Asked only on the auto route. */
   localSlotFree: () => Promise<boolean>
   isParked: (name: string) => boolean
+  /** Claim the target for a preferFiles run: true when this machine has no run in flight there and
+   *  this run now holds the claim (start.ts holds it through the attempt); false when it is busy or
+   *  cannot tell. Asked in order, only for a target the run qualifies for; absent: never claimed. */
+  claim?: (name: string) => boolean
   /** The run's test files (absolute module ids), one per spec, as vitest globs them from the
-   *  command line's filters. Asked only when a rule reads them (maxFiles, traitsFor, localOnly). */
+   *  command line's filters. Asked only when a rule reads them (maxFiles, preferFiles, traitsFor,
+   *  localOnly, neverLocal). */
   files?: () => Promise<readonly string[]>
 }
 
@@ -60,6 +82,8 @@ export interface RouteDeps {
  *  stays here (the file's own line said why) instead of failing. A global symbol: another copy of
  *  dvitest reads it. */
 export const MACHINE_FILE_BROKEN = Symbol.for('dvitest.machineFileBroken')
+/** Set with it: the machine file's own line (why it is not used), for a run that never runs here. */
+export const MACHINE_FILE_PROBLEM = Symbol.for('dvitest.machineFileProblem')
 
 const local = (reason: string, quiet = true, stay?: string): RouteChoice => (stay === undefined ? { kind: 'local', reason, quiet } : { kind: 'local', reason, quiet, stay })
 
@@ -67,16 +91,49 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   const env = deps.env
   if (env.DVITEST_ROLE === 'target') return local('this run is on a target')
   if (env.DVITEST_CHILD === '1' || (env.DVITEST_QUEUE_HELD !== undefined && env.DVITEST_QUEUE_HELD !== '')) return local('a nested run')
-  if (env.DVITEST_LOCAL === '1') return local('DVITEST_LOCAL=1')
+  // THE RUN'S OWN FILES, globbed once, only when a rule reads them
+  let globbed: readonly string[] | null = null
+  const runFiles = async () => (globbed ??= deps.files === undefined ? [] : await deps.files())
+  // a run that cannot work as a merge, or needs this machine: neverLocal is never asked for it
+  const stay = needsHere(shape)
+  if (env.DVITEST_LOCAL === '1') {
+    // A PERSON'S ESCAPE: the run runs here, and says so when neverLocal would have kept it off, or
+    // failed (a throw does not fail a run a person sent here)
+    let note: string | null = null
+    try {
+      const despite = stay === undefined ? await neverHere(o, runFiles) : null
+      if (despite !== null) note = `dvitest: this run runs here despite neverLocal (${despite}), because DVITEST_LOCAL=1`
+    } catch (e) {
+      note = `dvitest: this run runs here because DVITEST_LOCAL=1, and ${(e as Error).message.replace(/^dvitest: /, '')}`
+    }
+    return note === null ? local('DVITEST_LOCAL=1') : { kind: 'local', reason: 'DVITEST_LOCAL=1', quiet: true, note }
+  }
   const targets = o.targets ?? []
   const route = o.route ?? 'manual'
-  if (route === 'local' || targets.length === 0) return local('no remote route')
+  if (route === 'local' || targets.length === 0) {
+    // NO TARGET: a run that never runs here has nowhere to go
+    const never = stay === undefined ? await neverHere(o, runFiles) : null
+    if (never === null) return local('no remote route')
+    const problem = (o as Record<symbol, unknown>)[MACHINE_FILE_PROBLEM]
+    const why = route === 'local' ? "no targets: the route is 'local'" : typeof problem === 'string' ? `no targets: ${problem}` : 'no targets'
+    return { kind: 'local', reason: why, quiet: false, never }
+  }
   const named = env.DVITEST_TARGET ?? ''
   if (named !== '' && !targets.some((t) => t.name === named)) {
     if ((o as Record<symbol, unknown>)[MACHINE_FILE_BROKEN] === true) return local(`DVITEST_TARGET names "${named}", and the machine file is not used`)
     throw new Error(`dvitest: DVITEST_TARGET names "${named}", but the targets are: ${targets.map((t) => t.name).join(', ')}`)
   }
-  // a run that cannot work as a merge, or needs this machine
+  if (stay !== undefined) return local(`${stay} runs here`, named === '')
+  const never = await neverHere(o, runFiles)
+  const c = await fitted(o, deps, targets, route, named, never, runFiles)
+  if (never === null) return c
+  if (c.kind === 'remote') return { ...c, never, routedBy: c.routedBy ?? `neverLocal: ${never}` }
+  return { ...c, quiet: false, never, ...(c.stay === 'no healthy target' ? { fitsHere: false } : {}) }
+}
+
+/** Why a run of this shape runs here whatever the route (it cannot work as a merge, or needs this
+ *  machine), or undefined. */
+function needsHere(shape: RunShape): string | undefined {
   const why: [boolean, string][] = [
     [shape.watch, 'watch mode'],
     [shape.ui, '--ui'],
@@ -91,12 +148,30 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
     // `vitest related` is a run whose files come from this checkout: the supported shape says so
     [shape.command !== null && shape.command !== 'run' && shape.command !== 'related', `\`vitest ${shape.command ?? ''}\` is not a run`],
   ]
-  const stay = why.find(([c]) => c)
-  if (stay !== undefined) return local(`${stay[1]} runs here`, named === '')
-  // THE RUN'S OWN FILES (globbed once, only when a rule reads them): its size, its traits, and
-  // whether it may leave at all
-  let globbed: readonly string[] | null = null
-  const runFiles = async () => (globbed ??= deps.files === undefined ? [] : await deps.files())
+  return why.find(([c]) => c)?.[1]
+}
+
+/** neverLocal's reason, or null. A throw fails the start; a value that is not a reason or nothing
+ *  counts as a reason (the run then never runs here). A run of no test file is not asked: it runs
+ *  nothing, so it is not a run that could leave. */
+async function neverHere(o: RemoteOptions, runFiles: () => Promise<readonly string[]>): Promise<string | null> {
+  if (o.neverLocal === undefined) return null
+  const files = [...new Set(await runFiles())]
+  if (files.length === 0) return null
+  let r: unknown
+  try {
+    r = await o.neverLocal(files)
+  } catch (e) {
+    throw new Error(`dvitest: neverLocal failed (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`)
+  }
+  if (r === undefined || r === null || r === '') return null
+  return typeof r === 'string' ? r : 'neverLocal did not return a reason or nothing'
+}
+
+/** The route of a run that may leave: fitted to the targets, then the queue. With `never` set the
+ *  run has no local-slot stay. */
+async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], route: string, named: string, never: string | null, runFiles: () => Promise<readonly string[]>): Promise<RouteChoice> {
+  // THE RUN'S OWN FILES: its size, its traits, and whether it may leave at all
   const unique = async () => [...new Set(await runFiles())]
   const sized = (t: Target, n: number) => t.maxFiles === undefined || (n >= 1 && n <= t.maxFiles)
   // THE TRAITS THE RUN NEEDS, asked only once paused and size leave a target that may take it: a
@@ -138,7 +213,7 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
     const missing = lacks(t)
     if (missing.length > 0) return local(`target "${named}" lacks ${missing.join(', ')}`, false, `traits: ${missing.join(', ')}`)
     const reason = await keepHere()
-    if (reason !== null) return local(reason, false, `localOnly: ${reason}`)
+    if (reason !== null) return local(never === null ? reason : `localOnly: ${reason}`, false, `localOnly: ${reason}`)
     return { kind: 'remote', targets: [t] }
   }
   // THE AUTO ROUTE. First the run is fitted to the targets (paused, size, traits, localOnly): a run
@@ -160,10 +235,19 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
     return local(`no target has ${missing}`, localFits, `traits: ${missing}`)
   }
   const reason = await keepHere()
-  if (reason !== null) return local(reason, false, `localOnly: ${reason}`)
-  // Then the queue: a run that may run here (it needs no trait this machine lacks) and has a free
-  // local slot stays; only a run that fits a target and has no slot here says that no target answers
-  if (localFits && (await deps.localSlotFree())) return local('a local slot is free', true, 'local slot free')
+  if (reason !== null) return local(never === null ? reason : `localOnly: ${reason}`, false, `localOnly: ${reason}`)
+  // A BIG RUN goes to a quiet preferred target before the queue is asked (preferFiles)
+  if (withTraits.some((t) => t.preferFiles !== undefined)) {
+    const n = (await runFiles()).length
+    const quiet = (t: Target) => !deps.isParked(t.name) && deps.claim?.(t.name) === true
+    const preferred = withTraits.find((t) => t.preferFiles !== undefined && n >= t.preferFiles && quiet(t))
+    // the other healthy targets the run fits follow it: a failure or a refusal there moves on
+    if (preferred !== undefined) return { kind: 'remote', targets: [preferred, ...withTraits.filter((t) => t !== preferred && !deps.isParked(t.name))], routedBy: 'preferFiles' }
+  }
+  // Then the queue: a run that may run here (it needs no trait this machine lacks, and neverLocal
+  // gave no reason) and has a free local slot stays; only a run that fits a target and has no slot
+  // here says that no target answers
+  if (localFits && never === null && (await deps.localSlotFree())) return local('a local slot is free', true, 'local slot free')
   const pool = withTraits.filter((t) => !deps.isParked(t.name))
   if (pool.length === 0) return { kind: 'local', reason: need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', quiet: false, stay: 'no healthy target', fit: withTraits, fitsHere: localFits }
   return { kind: 'remote', targets: pool }

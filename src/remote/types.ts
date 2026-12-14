@@ -45,6 +45,11 @@ export interface Target {
   /** The most test files a run may have to go to this target: a run goes here only when the
    *  test files vitest globs for it number 1 to maxFiles (an integer >= 1). Default: any. */
   maxFiles?: number
+  /** The AUTO route sends a run of at least this many test files (as vitest globs them; an integer
+   *  >= 1) to this target BEFORE it asks for a local slot, when the run fits the target (paused,
+   *  maxFiles, traits, localOnly), the target is not parked, and this machine has no run in flight
+   *  on it. Else the usual order. The first such target in order wins. The manual route ignores it. */
+  preferFiles?: number
   /** A paused target is in no run's pool: an auto run never goes to it, and a DVITEST_TARGET run
    *  that names it stays here with one line. */
   paused?: boolean
@@ -95,6 +100,12 @@ export interface RemoteOptions {
   /** A reason to keep a run here, from its test files (absolute module ids), or nothing: files
    *  that must not leave this machine yet. */
   localOnly?: (files: readonly string[]) => string | null | undefined | Promise<string | null | undefined>
+  /** A reason why a run never runs on THIS machine, from its test files (absolute module ids), or
+   *  nothing. With a reason the run goes to a target or fails: it never takes a local slot (in the
+   *  route, in the wait for a parked target, or at the wait's bound), and a run no target takes
+   *  fails its start with one line. Asked for a run that could leave (like traitsFor and localOnly);
+   *  a throw fails the start. */
+  neverLocal?: (files: readonly string[]) => string | null | undefined | Promise<string | null | undefined>
 }
 
 /** One run on a target, as a transport gets it. */

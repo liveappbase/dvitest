@@ -1,5 +1,6 @@
-// The remote runs of this machine IN FLIGHT now, made visible to a status reader. Display only:
-// nothing here decides where a run goes.
+// The remote runs of this machine IN FLIGHT now, made visible to a status reader. One route rule
+// reads it too: a target's `preferFiles` takes a big run only when this machine has no run in
+// flight on it (remote/start.ts; a list that cannot be read counts as one).
 //
 // Each remote ATTEMPT (one target, one run) holds a kernel lock on its own file,
 // `<dir>/remote/<runId>.<target>.json`, for the whole transport run (send, install, run). The

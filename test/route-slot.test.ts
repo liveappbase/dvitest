@@ -52,6 +52,7 @@ import { QueueRun, queuePlugin } from '../src/plugin.js'
 import { cacheDir, park, parkKey } from '../src/remote/health.js'
 import { queueState, statusReport } from '../src/queue/status.js'
 import { listWaiters } from '../src/queue/waiters.js'
+import { enterInFlight } from '../src/queue/inflight.js'
 import { abortableSleep, routeStart } from '../src/remote/start.js'
 import type { RemoteOptions, Target, Transport, TransportRun } from '../src/remote/types.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
@@ -891,6 +892,229 @@ describe('wait in the route (no healthy target)', () => {
     expect(waitingHere(s.queue)).toEqual([])
     expect(heldSlots(s.queue)).toEqual(['slot-0', 'fast-0'])
     expect(s.sent).toEqual([])
+    s.run.close()
+  })
+})
+
+/** The blocking transport's run calls, counted as they come (before its gate opens). */
+const started = new WeakMap<Setup, number>()
+const calls = (s: Setup) => started.get(s) ?? 0
+
+describe('preferFiles and neverLocal at the start', () => {
+  const NEVER = 'the whole suite'
+  const line = (why: string) => `dvitest: this run never runs here (${NEVER}), and no target takes it (${why})`
+  const never = { neverLocal: () => NEVER }
+  const failure = async (p: Promise<void>) => {
+    const e = await p.then(() => null, (x: unknown) => x)
+    if (!(e instanceof Error)) throw new Error('the start did not fail')
+    return e.message
+  }
+  const refused = (s: Setup) => s.rows().filter((r) => r.refused === true)
+
+  // the fixture tree tracks one test file: the size rule is the route's (prefer-never.test.ts)
+  it('preferFiles: a run of preferFiles files goes to the quiet preferred target, a local slot free; its row says preferFiles', async () => {
+    const s = setup(1, { target: { preferFiles: 1 } })
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(s.sent).toHaveLength(1)
+    expect(s.sent[0]!.held, 'no local slot held at the send').toEqual([])
+    s.run.close()
+    expect(s.rows().filter((r) => r.remote === 'box')).toEqual([expect.objectContaining({ routedBy: 'preferFiles' })])
+  })
+
+  it('preferFiles: a run of ours in flight on the target (a live in-flight file) -> the free local slot', async () => {
+    const s = setup(1, { target: { preferFiles: 1 } })
+    const ticket = enterInFlight(s.queue, { runId: 'r-other', target: 'box', since: Date.now(), files: 3 })
+    expect(ticket, 'CONTROL: the in-flight file was made').not.toBeNull()
+    try {
+      await routeStart(s.vitest as never, s.opts, s.run)
+    } finally {
+      ticket?.leave()
+    }
+    expect(s.sent).toEqual([])
+    expect(heldSlots(s.queue), 'the probed local slot, kept').toEqual(['slot-0'])
+    s.run.close()
+  })
+
+  /** A preferred target A whose transport fails before the run starts, and a target B. */
+  const two = (s: Setup, a: Partial<Target>) => {
+    const A: Target = { name: 'a', transport: transport(s.sent, s.queue, { at: () => 0 }), preferFiles: 1, ...a }
+    const B: Target = { ...s.target, name: 'b' }
+    s.opts.targets = [A, B]
+    return { A, B }
+  }
+
+  it('preferFiles: the preferred target fails before it starts -> the run goes to the next target, and the row says preferFiles', async () => {
+    const s = setup(1)
+    two(s, {})
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(s.sent, 'a, then b').toHaveLength(2)
+    s.run.close()
+    expect(s.rows().filter((r) => r.remote !== undefined)).toEqual([expect.objectContaining({ remote: 'b', routedBy: 'preferFiles' })])
+  })
+
+  it('preferFiles: the policy refuses the preferred target -> the run goes to the next target, not refused', async () => {
+    const s = setup(1)
+    const { A } = two(s, {})
+    A.transport = transport(s.sent, s.queue)
+    s.opts.policy = (_specs: unknown, ctx: { target?: string }) => (ctx.target === 'a' ? { refuse: 'not a' } : undefined)
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(s.sent, 'b only').toHaveLength(1)
+    s.run.close()
+    expect(s.rows().filter((r) => r.refused === true)).toEqual([])
+    expect(s.rows().filter((r) => r.remote !== undefined)).toEqual([expect.objectContaining({ remote: 'b', routedBy: 'preferFiles' })])
+  })
+
+  it('CONTROL: the preferred target is the only target and fails -> the run comes back here', async () => {
+    const s = setup(1, { target: { preferFiles: 1 }, failAt: () => 0 })
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(s.sent).toHaveLength(1)
+    expect(s.rows().filter((r) => r.remote !== undefined)).toEqual([])
+    s.run.close()
+  })
+
+  it('after the run moves past the preferred target (the policy refused it), its claim is given back: a second big run may prefer it', async () => {
+    const s = setup(1, { queue: { budget: 1 } })
+    let open = () => {}
+    const gate = new Promise<void>((r) => (open = r))
+    const sentA: Sent[] = []
+    const inner = transport(s.sent, s.queue)
+    let onB = 0
+    const blocking: Transport = { name: 'blocking', probe: async () => {}, run: async (r) => ((onB += 1), await gate, inner.run(r)) }
+    s.opts.targets = [{ name: 'a', transport: transport(sentA, s.queue), preferFiles: 1 }, { name: 'b', transport: blocking }]
+    let refused = false
+    s.opts.policy = (_specs: unknown, ctx: { target?: string }) => (ctx.target === 'a' && !refused ? ((refused = true), { refuse: 'not now' }) : undefined)
+    const first = routeStart(s.vitest as never, s.opts, s.run)
+    await waitFor(() => onB === 1, 30_000, 'the first run on b')
+    const v2 = fakeVitest(process.cwd(), 1)
+    const run2 = new QueueRun(v2 as never, s.opts, { out: () => {} })
+    await routeStart(v2 as never, s.opts, run2)
+    open()
+    await first
+    expect(sentA, 'the second run went to a').toHaveLength(1)
+    run2.close()
+    s.run.close()
+    expect(s.rows().filter((r) => r.remote === 'a')).toEqual([expect.objectContaining({ routedBy: 'preferFiles' })])
+  })
+
+  it('preferFiles is claimed at the decision: two runs at once -> one goes to the target, the other keeps the free local slot', async () => {
+    const s = setup(1, { queue: { budget: 1 } })
+    let open = () => {}
+    const gate = new Promise<void>((r) => (open = r))
+    const inner = transport(s.sent, s.queue)
+    const blocking: Transport = { name: 'blocking', probe: async () => {}, run: async (r) => (started.set(s, calls(s) + 1), await gate, inner.run(r)) }
+    s.opts.targets = [{ name: 'box', transport: blocking, preferFiles: 1 }]
+    // BOTH AT ONCE: neither run's attempt is in flight when the other decides
+    const v2 = fakeVitest(process.cwd(), 1)
+    const run2 = new QueueRun(v2 as never, s.opts, { out: () => {} })
+    const first = routeStart(s.vitest as never, s.opts, s.run)
+    const second = routeStart(v2 as never, s.opts, run2)
+    const how = await Promise.race([Promise.race([first, second]).then(() => 'decided'), waitFor(() => calls(s) >= 2, 30_000, 'a second send').then(() => 'sent')])
+    open()
+    await Promise.all([first, second])
+    expect(how, 'one run did not go to the claimed target').toBe('decided')
+    expect(calls(s), 'one run at the target').toBe(1)
+    expect(heldSlots(s.queue), 'the other run keeps the free local slot').toEqual(['slot-0'])
+    s.run.close()
+    run2.close()
+    expect(s.rows().filter((r) => r.routedBy === 'preferFiles')).toHaveLength(1)
+  })
+
+  it('CONTROL: one after the other (the first finished) -> both go to the preferred target', async () => {
+    const s = setup(1, { target: { preferFiles: 1 } })
+    await routeStart(s.vitest as never, s.opts, s.run)
+    s.run.close()
+    const v2 = fakeVitest(process.cwd(), 1)
+    const run2 = new QueueRun(v2 as never, s.opts, { out: () => {} })
+    await routeStart(v2 as never, s.opts, run2)
+    run2.close()
+    expect(s.sent).toHaveLength(2)
+    expect(s.rows().filter((r) => r.routedBy === 'preferFiles')).toHaveLength(2)
+  })
+
+  it('neverLocal: a free local slot and a healthy target -> the target; its row says neverLocal', async () => {
+    const s = setup(1, { extra: never })
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(s.sent).toHaveLength(1)
+    expect(s.sent[0]!.held).toEqual([])
+    s.run.close()
+    expect(s.rows().filter((r) => r.remote === 'box')).toEqual([expect.objectContaining({ routedBy: `neverLocal: ${NEVER}` })])
+  })
+
+  it('CONTROL: neverLocal returning nothing -> the free local slot', async () => {
+    const s = setup(3, { extra: { neverLocal: () => null } })
+    await routeStart(s.vitest as never, s.opts, s.run)
+    expect(s.sent).toEqual([])
+    expect(heldSlots(s.queue)).toEqual(['slot-0'])
+    s.run.close()
+  })
+
+  it('neverLocal + every target paused: the start fails with the line, holds no slot, and its row says why', async () => {
+    const s = setup(3, { target: { paused: true }, extra: never })
+    const lines = stderrLines()
+    expect(await failure(routeStart(s.vitest as never, s.opts, s.run))).toBe(line('every target is paused'))
+    expect(heldSlots(s.queue)).toEqual([])
+    expect(lines.filter((l) => l.line.includes('stays here'))).toEqual([])
+    expect(refused(s)).toEqual([expect.objectContaining({ refusal: line('every target is paused'), routedBy: `neverLocal: ${NEVER}` })])
+    s.run.close()
+    expect(heldSlots(s.queue)).toEqual([])
+  })
+
+  it('neverLocal + a parked target: the wait never takes the free local slot, and at the bound the start fails, with no overflow slot', async () => {
+    const BOUND = 1200
+    const s = setup(1, { queue: { maxWaitMs: BOUND }, extra: never })
+    park(s.cache, parkKey(s.target), Date.now() + 60_000)
+    const lines = stderrLines()
+    const msg = await failure(routeStart(s.vitest as never, s.opts, s.run))
+    expect(msg).toMatch(/^dvitest: this run never runs here \(the whole suite\), and no target takes it \(no healthy target, and none came back in \d+s\)$/)
+    expect(lines.some((l) => l.line.includes('this run waits for a target')), 'CONTROL: it waited').toBe(true)
+    expect(heldSlots(s.queue), 'no slot: the free one was never taken, and no overflow').toEqual([])
+    expect(s.sent).toEqual([])
+    s.run.close()
+    expect(admits(s.rows())).toEqual([])
+  })
+
+  it('neverLocal throws: the start fails with its message, holding no slot', async () => {
+    const s = setup(3, { extra: { neverLocal: () => {
+      throw new Error('boom')
+    } } })
+    expect(await failure(routeStart(s.vitest as never, s.opts, s.run))).toBe('dvitest: neverLocal failed (boom)')
+    expect(heldSlots(s.queue)).toEqual([])
+    s.run.close()
+  })
+
+  it('localOnly and neverLocal both give a reason: the start fails, holding no slot', async () => {
+    const s = setup(3, { extra: { ...never, localOnly: () => 'needs the local docker' } })
+    expect(await failure(routeStart(s.vitest as never, s.opts, s.run))).toBe(line('localOnly: needs the local docker'))
+    expect(heldSlots(s.queue)).toEqual([])
+    s.run.close()
+  })
+
+  it('neverLocal + a send check that would keep the run here: the start fails, never runs here', async () => {
+    const s = setup(1, { extra: never })
+    mkdirSync(join(process.cwd(), '.dvitest-run'), { recursive: true })
+    writeFileSync(join(process.cwd(), '.dvitest-run', 'notes.txt'), 'x\n')
+    const lines = stderrLines()
+    expect(await failure(routeStart(s.vitest as never, s.opts, s.run))).toMatch(/^dvitest: this run never runs here \(the whole suite\), and no target takes it \(a sent file is in `\.dvitest-run\/`/)
+    expect(lines.filter((l) => l.line.includes('stays here'))).toEqual([])
+    expect(heldSlots(s.queue)).toEqual([])
+    expect(s.sent).toEqual([])
+    s.run.close()
+  })
+
+  it('the refused row of a start neverLocal failed has the annotate fields and stayedHere, as other refused rows', async () => {
+    const s = setup(1, { extra: { ...never, annotate: () => ({ team: 'core' }) } })
+    mkdirSync(join(process.cwd(), '.dvitest-run'), { recursive: true })
+    writeFileSync(join(process.cwd(), '.dvitest-run', 'notes.txt'), 'x\n')
+    await failure(routeStart(s.vitest as never, s.opts, s.run))
+    expect(refused(s)).toEqual([expect.objectContaining({ team: 'core', stayedHere: 'run folder: .dvitest-run/notes.txt', routedBy: `neverLocal: ${NEVER}` })])
+    s.run.close()
+  })
+
+  it('neverLocal + a target that cannot start the run: the start fails, never runs here', async () => {
+    const s = setup(1, { extra: never, failAt: () => 0 })
+    expect(await failure(routeStart(s.vitest as never, s.opts, s.run))).toMatch(/^dvitest: this run never runs here \(the whole suite\), and no target takes it \(.+\)$/)
+    expect(s.sent, 'CONTROL: it was sent').toHaveLength(1)
+    expect(heldSlots(s.queue)).toEqual([])
     s.run.close()
   })
 })
