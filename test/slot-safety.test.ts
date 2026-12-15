@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { acquireSlot, admit, listWaiters, sweepWaiters, tryKernelLock, type Slot } from '../src/queue/index.js'
-import { REPO, tempDir } from './support/fixture.js'
+import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 import { holder, kill, killChildren, slotFile, waiter, waitFor } from './support/queue.js'
 import { tidyQueueDir } from './support/tidy.js'
 
@@ -32,6 +32,7 @@ afterEach(() => {
 afterAll(() => {
   for (const d of made.splice(0)) tidyQueueDir(d, ['outside'])
 })
+afterAll(cleanupFixtures)
 
 const PRECIOUS = 'precious bytes\n'
 const quiet = { heartbeatMs: 60_000, pollMs: 50, onLine: () => {} }

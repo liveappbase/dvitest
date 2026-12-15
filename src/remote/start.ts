@@ -33,12 +33,13 @@ import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
 import type { Slot } from '../queue/lock.js'
 import { DEFAULT_MAX_WAIT_MS, queueConfig, type QueueConfig } from '../queue/config.js'
-import { recordAdmit } from '../queue/record.js'
+import { readAdmits, recordAdmit } from '../queue/record.js'
 import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
 import { ANSWER_MS, cacheDir, park, parkedUntil, parkKey } from './health.js'
 import { chooseRoute, nowhereLine, type RunShape } from './route.js'
-import { remoteRun } from './run.js'
+import { remoteRun, type Asked } from './run.js'
+import { LEASE_MAX_MIN, slotBusy } from './slot.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanOutbound, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
 import { declaredPackages, installCode, linkedPackages, linksMoved, realPath, sentLinks, supportedShape, unlockedManifests } from './shape.js'
@@ -168,6 +169,8 @@ type Waited =
   | { kind: 'unusable' }
   | { kind: 'stopped' }
   | { kind: 'closed' }
+  /** Every target the wait had was refused by the policy: `target` is the last one. */
+  | { kind: 'refused'; target: string; reason: string }
 
 /** THE WAIT OF A RUN THAT FITS A TARGET THAT IS PARKED, in the route (a route takes effect only
  *  before vitest starts the run): a local slot, held for the run; else a fitted target that is no
@@ -192,6 +195,14 @@ async function waitForSlotOrTarget(o: {
   /** The line that says the wait began. */
   first: string
   now: () => number
+  /** A slot target's broker state, asked again at each re-check, at most `ms` and until `signal`:
+   *  why it is busy, or null. Asked only of a target whose policy answered in this round's read. */
+  admit?: (t: Target, signal: AbortSignal, ms: number) => Promise<string | null>
+  /** THE POLICY for a target, at most `ms` and until `signal`: its refusal, null when it permits, or
+   *  undefined when it did not answer in time. ONE READ A ROUND: a target whose policy has not
+   *  answered is busy for the round (nothing asked of it), a refused one LEAVES the wait; with none
+   *  left the wait ends. */
+  refuse?: (t: Target, signal: AbortSignal, ms: number) => Promise<string | null | undefined>
 }): Promise<Waited> {
   const ctl = new AbortController()
   const onSignal = () => ctl.abort()
@@ -209,6 +220,8 @@ async function waitForSlotOrTarget(o: {
   let lastBeat = o.since
   let nextCheck = o.since
   const deadline = o.since + o.boundMs
+  // the targets the wait waits for: one the policy refuses leaves it
+  let fit = [...o.fit]
   try {
     if (ctl.signal.aborted) return ended()
     o.say(o.first)
@@ -220,17 +233,74 @@ async function waitForSlotOrTarget(o: {
       if (o.now() >= deadline) return { kind: 'bound' }
       // A RE-CHECK only at its tick: a heartbeat wake prints and probes nothing
       if (o.now() >= nextCheck) {
-        const got = o.local ? await o.take() : 'busy'
-        // a close during the probe, whatever it answered
-        if (ctl.signal.aborted) {
-          if (got !== 'busy' && got !== 'free') got.release()
-          return ended()
+        const round = o.now()
+        // the local slot, at the round's start and again at its end: one that frees is taken within
+        // one interval, however long the targets' reads took
+        const local = async (): Promise<Waited | null> => {
+          const got = o.local ? await o.take() : 'busy'
+          // a close during the probe, whatever it answered
+          if (ctl.signal.aborted) {
+            if (got !== 'busy' && got !== 'free') got.release()
+            return ended()
+          }
+          if (got === 'free') return { kind: 'unusable' }
+          if (got !== 'busy') return { kind: 'slot', slot: got, waitedMs: o.now() - o.since }
+          return null
         }
-        if (got === 'free') return { kind: 'unusable' }
-        if (got !== 'busy') return { kind: 'slot', slot: got, waitedMs: o.now() - o.since }
+        const first = await local()
+        if (first !== null) return first
         if (o.now() >= deadline) return { kind: 'bound' }
-        const pool = o.fit.filter((t) => !o.isParked(t.name))
+        // THE ROUND'S READS END WITHIN ONE INTERVAL (and the wait's bound, and a close): the targets in
+        // order, as the route walks them (each one's policy, then a slot target's broker state; slot
+        // targets next to each other together), to the first that takes the run; a silent broker or
+        // a hung policy is cut there
+        const until = Math.min(deadline, round + o.everyMs)
+        const left = () => Math.max(1, until - o.now())
+        const refused = new Map<string, string>()
+        let read = false
+        const slotted = (t: Target) => t.slot !== undefined && o.admit !== undefined
+        const takes = async (t: Target): Promise<boolean> => {
+          if (o.isParked(t.name)) return false
+          const no = o.refuse === undefined ? null : await o.refuse(t, ctl.signal, left())
+          // a policy that has not answered: nothing is asked of the target this round
+          if (no === undefined) return false
+          if (no !== null) return (refused.set(t.name, no), false)
+          if (ctl.signal.aborted) return false
+          if (!slotted(t)) return true
+          // a slot target's broker is asked: that read takes time, whatever the clock says
+          read = true
+          return (await o.admit!(t, ctl.signal, left())) === null
+        }
+        let pool: Target[] = []
+        for (let k = 0; k < fit.length && !ctl.signal.aborted; ) {
+          let j = k + 1
+          if (slotted(fit[k]!)) while (j < fit.length && slotted(fit[j]!)) j++
+          const ok = await Promise.all(fit.slice(k, j).map(takes))
+          const i = ok.indexOf(true)
+          if (i >= 0) {
+            // the taker, then the later targets (asked when the ones before them fail before the start)
+            pool = [fit[k + i]!, ...fit.slice(k + i + 1).filter((t) => !o.isParked(t.name) && !refused.has(t.name))]
+            break
+          }
+          k = j
+        }
+        // a close, or the bound, while a slot broker was asked
+        if (ctl.signal.aborted) return ended()
+        // A REFUSED TARGET LEAVES THE WAIT; with none left the run is refused at once
+        if (refused.size > 0) {
+          const last = fit.filter((t) => refused.has(t.name)).pop()!
+          fit = fit.filter((t) => !refused.has(t.name))
+          if (fit.length === 0) return { kind: 'refused', target: last.name, reason: refused.get(last.name)! }
+        }
+        // the local slot again at the round's end, within the bound, when time passed or a broker was asked
+        // (whatever the clock did meanwhile): one that freed during the reads wins over a target
+        if (o.local && (read || o.now() > round) && o.now() < deadline) {
+          const last = await local()
+          if (last !== null) return last
+        }
+        if (pool.length > 0 && o.now() >= deadline) return { kind: 'bound' }
         if (pool.length > 0) return { kind: 'remote', targets: pool }
+        // ONE INTERVAL BETWEEN TWO ROUNDS, from this one's end: a silent broker is never asked back to back
         nextCheck = o.now() + o.everyMs
       }
       const now = o.now()
@@ -375,6 +445,70 @@ async function preferClaims(dir: string | null): Promise<{ claim: (name: string)
   }
 }
 
+/** `p`'s value, or null when `signal` aborts first, `ms` passes first, or it rejects. */
+function within<T>(p: Promise<T>, signal: AbortSignal, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve(null)
+    const done = (v: T | null) => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      resolve(v)
+    }
+    const onAbort = () => done(null)
+    const timer = setTimeout(() => done(null), Math.max(0, ms))
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(done, () => done(null))
+  })
+}
+
+/** A slot target's broker state, through its transport (`slotState`), bounded by `answerMs`: why
+ *  the target is busy for this run, or null when it may be claimed. A target with no slot: null. */
+async function askSlot(t: Target, answerMs: number, outer?: AbortSignal): Promise<string | null> {
+  if (t.slot === undefined) return null
+  const tr = transportFor(t)
+  if (tr.slotState === undefined) return `its transport (${tr.name}) cannot ask a slot broker`
+  const ctl = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const onAbort = () => ctl.abort()
+  outer?.addEventListener('abort', onAbort, { once: true })
+  try {
+    const line = await Promise.race([
+      tr.slotState(t, { socket: t.slot.socket, answerMs, signal: ctl.signal }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer in ${Math.round(answerMs / 1000)} s`)), answerMs)
+        // a close ends the ask at once
+        if (outer?.aborted) reject(new Error('stopped'))
+        ctl.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+      }),
+    ])
+    return slotBusy(line)
+  } catch (e) {
+    return `the slot broker did not answer (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`
+  } finally {
+    clearTimeout(timer)
+    outer?.removeEventListener('abort', onAbort)
+    ctl.abort()
+  }
+}
+
+/** A target's setup in seconds: the median of the targetWaitS of its runs in the journal (the last 14
+ *  days), or null when it has none (or the queue is off). */
+function setupOf(dir: string | null, name: string, nowMs: number): number | null {
+  if (dir === null) return null
+  let waits: number[]
+  try {
+    waits = readAdmits(dir, nowMs - 14 * 86_400_000)
+      .filter((r) => r.remote === name && typeof r.targetWaitS === 'number')
+      .map((r) => r.targetWaitS!)
+      .sort((a, b) => a - b)
+  } catch {
+    return null
+  }
+  if (waits.length === 0) return null
+  const mid = Math.floor(waits.length / 2)
+  return waits.length % 2 === 1 ? waits[mid]! : (waits[mid - 1]! + waits[mid]!) / 2
+}
+
 export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Record<string, any>, run: QueueRun, seams: RouteSeams = {}): Promise<void> {
   const end: End = { never: null, why: null, release: () => {}, specs: async () => [] }
   try {
@@ -441,6 +575,29 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
   const claims = (opts.targets ?? []).some((t) => t.preferFiles !== undefined) ? await preferClaims(w.dir) : null
   end.release = () => claims?.release()
   end.specs = glob
+  // A SLOT TARGET'S STATE (slot.ts): asked once per target for the route's decision, again at each
+  // re-check of the wait
+  const answerMs = opts.health?.answerMs ?? ANSWER_MS
+  // THE POLICY, ONE DECISION PER TARGET for this selection: the route and the wait walk the targets
+  // in order and ask it before anything is asked of a target (a refused one is left out), up to the
+  // first that takes the run; remoteRun takes the same answers, and asks a later target only when
+  // the ones before it fail before the start. A selection that changed in the wait keeps the run
+  // here, so the answers stay its own
+  const policyOf = new Map<string, Promise<Asked>>()
+  const policy = (t: Target): Promise<Asked> => {
+    let p = policyOf.get(t.name)
+    if (p === undefined) policyOf.set(t.name, (p = glob().then((all) => run.askForRemote(all, t.name))))
+    return p
+  }
+  // A RUN THAT CANNOT LEAVE (no file, or a selection the send check refuses) does not wait for a
+  // target, and nothing is asked for it: not the policy, not a target's state
+  const mayLeave = async () => (await glob()).length > 0 && shape.selection == null && shape.command !== 'related'
+  const asked = new Map<string, Promise<string | null>>()
+  const admitOnce = (t: Target) => {
+    let p = asked.get(t.name)
+    if (p === undefined) asked.set(t.name, (p = askSlot(t, answerMs)))
+    return p
+  }
   let choice
   try {
     choice = await chooseRoute(opts, shape, {
@@ -455,10 +612,20 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       isParked,
       claim: (name) => claims?.claim(name) ?? false,
       files: async () => (await glob()).map((s) => s.moduleId),
+      refuse: async (t) => ((await mayLeave()) ? ((await policy(t)).refuse ?? null) : null),
+      admit: async (t) => ((await mayLeave()) ? admitOnce(t) : null),
+      setupS: (name) => setupOf(w.dir, name, now()),
+      say,
     })
   } catch (e) {
     ;(probed as Slot | null)?.release()
     throw e
+  }
+  // EVERY TARGET THE RUN WOULD GO TO REFUSES IT: the run is refused, with that answer's fields
+  if (choice.kind === 'refused') {
+    ;(probed as Slot | null)?.release()
+    const a = await policy({ name: choice.target } as Target)
+    return run.refuseRemote(a.refuse ?? choice.reason, a.fields)
   }
   end.never = choice.never ?? null
   if (choice.kind === 'local' && choice.note !== undefined) say(choice.note)
@@ -560,8 +727,6 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
     const expected = ran.map((s) => ({ project: s.project.name, file: s.moduleId }))
     return { first, g, cwdRel, stayHere, envOf, list, links, cfg, expected }
   }
-  // A RUN THAT CANNOT LEAVE does not wait for a target: no file, or a selection the send check refuses
-  const mayLeave = async () => (await glob()).length > 0 && shape.selection == null && shape.command !== 'related'
   let routeWaitMs = 0
   // a queue that is off has no wait to show and no bound: the run stays here, as before
   if (choice.kind === 'local' && choice.stay === 'no healthy target' && choice.fit !== undefined && w.dir !== null && (await mayLeave())) {
@@ -598,7 +763,25 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       say,
       first: `dvitest: ${choice.reason} — this run waits for ${forWhat}`,
       now,
+      // a target whose policy the route did not ask (it was parked): asked now, but never past the
+      // wait's bound or a Ctrl-C; a refused one leaves the wait, and nothing is asked of a target
+      // whose policy has not answered
+      // (the one read of the round: the state is asked only on its answer, never on a second read
+      // that could say otherwise)
+      refuse: async (t, signal, ms) => {
+        const a = await within(policy(t), signal, ms)
+        return a === null ? undefined : (a.refuse ?? null)
+      },
+      admit: async (t, signal, ms) => {
+        if (signal.aborted || ms <= 0) return 'stopped'
+        return askSlot(t, Math.min(answerMs, ms), signal)
+      },
     })
+    // EVERY TARGET IT WAITED FOR WAS REFUSED: the run is refused (it does not run here instead)
+    if (waited.kind === 'refused') {
+      const a = await policy({ name: waited.target } as Target)
+      return run.refuseRemote(a.refuse ?? waited.reason, a.fields)
+    }
     if (waited.kind === 'closed') return 'gone'
     if (waited.kind === 'stopped') {
       say('dvitest: stopped — while it waited for a local slot or a target')
@@ -728,6 +911,8 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
           command,
           ci,
           treeCheck: true,
+          ...(t.wrap === undefined ? {} : { wrap: t.wrap }),
+          ...(t.slot === undefined ? {} : { slot: { ...t.slot, leaseMaxMs: (opts.leaseMaxMin ?? LEASE_MAX_MIN) * 60_000, leaseMaxMin: opts.leaseMaxMin ?? LEASE_MAX_MIN } }),
         }),
       )
     }
@@ -743,7 +928,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       return here(`the list of what is sent could not be read (${(e as Error).message.split('\n')[0]})`)
     }
     for (const t of choice.targets) {
-      const settings = [t.host ?? '', t.dir ?? '', ...(t.ssh ?? []), defaultGitDir(t, g.key), t.rtest ?? '']
+      const settings = [t.host ?? '', t.dir ?? '', ...(t.ssh ?? []), defaultGitDir(t, g.key), t.rtest ?? '', t.slot?.socket ?? '']
       const hit = scanOutbound(
         [scripts.get(t.name)!, sentText, settings.join('\n')],
         [
@@ -773,9 +958,9 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
         return here(`the ${hit.part} that would go to the target looks like a credential (${hit.rule}). Remove it, or run here.`, t.name)
       }
     }
-    // CTRL-C WAITS FOR THE TARGET: vitest's own handlers would exit at once and leave the run going
-    // on the target, so while the run is away they are set aside, and put back after it, on every
-    // path
+    // CTRL-C ENDS THE TRANSPORT, BOUNDED: vitest's own handlers would exit at once, before the run's
+    // input on the target is closed and this side's folders are gone, so while the run is away they are
+    // set aside, and put back after it, on every path. Nothing waits for the target to report back
     const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
     process.removeAllListeners('SIGINT')
     process.removeAllListeners('SIGTERM')
@@ -801,11 +986,12 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
         },
         {
           out: say,
-          ask: (t) => (claims?.keep(t.name), run.askForRemote(all, t.name)),
+          ask: (t) => (claims?.keep(t.name), policy(t)),
           stderr: (c) => process.stderr.write(c),
           transportFor,
           isParked,
           park: (name, until) => park(cache, keyOf(name), until),
+          admit: (t, signal) => askSlot(t, answerMs, signal),
           now: Date.now,
           signal: ctl.signal,
         },
@@ -823,8 +1009,9 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       case 'stopped': {
         const target = outcome.target
         // exit only after the folders are gone (process.exit does not run `finally`)
+        const ending = outcome.ending
         after = () => {
-          say(`dvitest: stopped — the run on target "${target}" was stopped`)
+          say(stoppedLine(target, ending))
           return process.exit(130)
         }
         return 'gone'
@@ -849,4 +1036,13 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
     if (!keepInto) rmSync(into, { recursive: true, force: true })
     if (after !== null) after()
   }
+}
+
+/** What a Ctrl-C says: it stopped HERE; then only what is known of the far side: nothing had started
+ *  there, or the server ends the run (within the transport's bound, when it has one). No answer from
+ *  the far side is waited for. */
+export function stoppedLine(target: string, ending?: { withinS?: number }): string {
+  if (ending === undefined) return `dvitest: stopped here; nothing had started on target "${target}"`
+  if (ending.withinS === undefined) return `dvitest: stopped here; the server on target "${target}" was asked to end the run`
+  return `dvitest: stopped here; the server ends the run on target "${target}" within ${ending.withinS} s`
 }

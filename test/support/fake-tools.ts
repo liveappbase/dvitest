@@ -45,6 +45,8 @@ function wrapper(name: string, program: string): string {
 export const fakeSsh = (): string => wrapper('fake-ssh', 'fake-ssh.sh')
 /** The fake rtest client, as a target's `rtest`. */
 export const fakeRtest = (): string => wrapper('fake-rtest', 'fake-rtest.sh')
+/** A login shell that is not POSIX (fish and tcsh rules), as FAKE_SSH_SHELL. */
+export const strictShell = (): string => join(import.meta.dirname, 'strict-shell.sh')
 
 /** Run `fn` with these variables set in this process, and the FAKE_* ones handed to the wrappers. */
 export async function withFakeEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> {

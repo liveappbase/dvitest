@@ -24,6 +24,23 @@
 // may leave (after the shapes that need this machine), on the manual and the auto route; the route
 // then skips the local-slot stay, and a run no target takes comes back local with `never` set: the
 // start fails it (start.ts), and holds no slot. A throw fails the start.
+//
+// THE TARGETS IN ORDER: the route walks the targets the run would go to now, and the first that
+// takes it ends the walk (a later target is asked nothing; remoteRun asks it only when the ones
+// before it fail before the start). Each target's POLICY (`refuse`, once per selection) comes before
+// anything is asked of the target: a refused one is LEFT OUT (neither free nor busy: no state read,
+// never in the wait); a slot target the policy permits is then asked its state. A target with no
+// slot is asked alone; slot targets next to each other are asked together, so several silent
+// brokers cost one answerMs. When every target is refused, the run is REFUSED (`kind: 'refused'`),
+// as remoteRun refuses it.
+//
+// A SLOT TARGET (Target.slot: a CI runner host that shares its slot pool with CI, slot.ts) is asked
+// for its broker's state (`admit`) only when the run would go to it now: a busy one is left out for
+// this run as a parked one is (the pool, preferFiles, the wait, the manual route). THE WHOLE-SUITE
+// ESTIMATE: a neverLocal answer with `cpuSeconds` leaves out each slot target whose estimate
+// (cpuSeconds / its cpus + its setup) is over neverLocalMaxMin; with none left the run is told to run
+// in CI. With no cpuSeconds there is no bound, and one line says so.
+import { DEFAULT_SETUP_S, estimateMin, NEVER_LOCAL_MAX_MIN } from './slot.js'
 import type { RemoteOptions, Target } from './types.js'
 
 /** What vitest's resolved config says about this start. */
@@ -56,6 +73,8 @@ export type RouteChoice =
   /** `never`: neverLocal's reason (the run must not fall back here); `routedBy`: the journal's
    *  reason when preferFiles or neverLocal sent the run. */
   | { kind: 'remote'; targets: Target[]; never?: string; routedBy?: string }
+  /** Every target the run would go to now is refused by the policy: `target` is the last one asked. */
+  | { kind: 'refused'; target: string; reason: string }
 
 /** The one line of a start that never runs here and that no target takes. */
 export const nowhereLine = (reason: string, why: string): string => `dvitest: this run never runs here (${reason}), and no target takes it (${why})`
@@ -75,6 +94,23 @@ export interface RouteDeps {
    *  command line's filters. Asked only when a rule reads them (maxFiles, preferFiles, traitsFor,
    *  localOnly, neverLocal). */
   files?: () => Promise<readonly string[]>
+  /** A target with a `slot`: why it is busy for this run (its broker's state), or null. Asked only
+   *  for a target the run would go to now; absent: never busy. */
+  admit?: (t: Target) => Promise<string | null>
+  /** THE POLICY for a target, asked before anything is asked of the target (its state): its refusal,
+   *  or null. Asked in order, only until a target takes the run (slot targets next to each other
+   *  are asked together, so the rest of the taker's group is asked too); absent: none refuses. */
+  refuse?: (t: Target) => Promise<string | null>
+  /** A target's setup in seconds (the p50 of its journal's targetWaitS), or null (then 120 s). */
+  setupS?: (name: string) => number | null
+  /** One line for the person (a run that never runs here and has no time bound). */
+  say?: (line: string) => void
+}
+
+/** neverLocal's answer: its reason, and the run's cpu seconds when it gave them. */
+interface Never {
+  reason: string
+  cpuSeconds?: number
 }
 
 /** Set by the machine-file merge (machine.ts) on the options of a project that opted in and whose
@@ -102,7 +138,7 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
     let note: string | null = null
     try {
       const despite = stay === undefined ? await neverHere(o, runFiles) : null
-      if (despite !== null) note = `dvitest: this run runs here despite neverLocal (${despite}), because DVITEST_LOCAL=1`
+      if (despite !== null) note = `dvitest: this run runs here despite neverLocal (${despite.reason}), because DVITEST_LOCAL=1`
     } catch (e) {
       note = `dvitest: this run runs here because DVITEST_LOCAL=1, and ${(e as Error).message.replace(/^dvitest: /, '')}`
     }
@@ -112,7 +148,7 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   const route = o.route ?? 'manual'
   if (route === 'local' || targets.length === 0) {
     // NO TARGET: a run that never runs here has nowhere to go
-    const never = stay === undefined ? await neverHere(o, runFiles) : null
+    const never = stay === undefined ? (await neverHere(o, runFiles))?.reason ?? null : null
     if (never === null) return local('no remote route')
     const problem = (o as Record<symbol, unknown>)[MACHINE_FILE_PROBLEM]
     const why = route === 'local' ? "no targets: the route is 'local'" : typeof problem === 'string' ? `no targets: ${problem}` : 'no targets'
@@ -124,9 +160,10 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
     throw new Error(`dvitest: DVITEST_TARGET names "${named}", but the targets are: ${targets.map((t) => t.name).join(', ')}`)
   }
   if (stay !== undefined) return local(`${stay} runs here`, named === '')
-  const never = await neverHere(o, runFiles)
-  const c = await fitted(o, deps, targets, route, named, never, runFiles)
-  if (never === null) return c
+  const nv = await neverHere(o, runFiles)
+  const never = nv?.reason ?? null
+  const c = await fitted(o, deps, targets, route, named, nv, runFiles)
+  if (never === null || c.kind === 'refused') return c
   if (c.kind === 'remote') return { ...c, never, routedBy: c.routedBy ?? `neverLocal: ${never}` }
   return { ...c, quiet: false, never, ...(c.stay === 'no healthy target' ? { fitsHere: false } : {}) }
 }
@@ -154,7 +191,7 @@ function needsHere(shape: RunShape): string | undefined {
 /** neverLocal's reason, or null. A throw fails the start; a value that is not a reason or nothing
  *  counts as a reason (the run then never runs here). A run of no test file is not asked: it runs
  *  nothing, so it is not a run that could leave. */
-async function neverHere(o: RemoteOptions, runFiles: () => Promise<readonly string[]>): Promise<string | null> {
+async function neverHere(o: RemoteOptions, runFiles: () => Promise<readonly string[]>): Promise<Never | null> {
   if (o.neverLocal === undefined) return null
   const files = [...new Set(await runFiles())]
   if (files.length === 0) return null
@@ -165,12 +202,20 @@ async function neverHere(o: RemoteOptions, runFiles: () => Promise<readonly stri
     throw new Error(`dvitest: neverLocal failed (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`)
   }
   if (r === undefined || r === null || r === '') return null
-  return typeof r === 'string' ? r : 'neverLocal did not return a reason or nothing'
+  if (typeof r === 'string') return { reason: r }
+  // THE ESTIMATE'S FORM: { reason, cpuSeconds }; a cpuSeconds that is not a count of seconds is none
+  if (typeof r === 'object' && typeof (r as Never).reason === 'string') {
+    const { reason, cpuSeconds } = r as Never
+    if (reason === '') return null
+    return typeof cpuSeconds === 'number' && Number.isFinite(cpuSeconds) && cpuSeconds >= 0 ? { reason, cpuSeconds } : { reason }
+  }
+  return { reason: 'neverLocal did not return a reason or nothing' }
 }
 
 /** The route of a run that may leave: fitted to the targets, then the queue. With `never` set the
  *  run has no local-slot stay. */
-async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], route: string, named: string, never: string | null, runFiles: () => Promise<readonly string[]>): Promise<RouteChoice> {
+async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], route: string, named: string, nv: Never | null, runFiles: () => Promise<readonly string[]>): Promise<RouteChoice> {
+  const never = nv?.reason ?? null
   // THE RUN'S OWN FILES: its size, its traits, and whether it may leave at all
   const unique = async () => [...new Set(await runFiles())]
   const sized = (t: Target, n: number) => t.maxFiles === undefined || (n >= 1 && n <= t.maxFiles)
@@ -200,6 +245,67 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
     }
   }
   const lacks = (t: Target) => need.filter((x) => !(t.traits ?? []).includes(x))
+  // THE POLICY, once per target, before anything is asked of it: a refused target is left out
+  // (neither free nor busy)
+  const refused = new Map<string, string>()
+  const policyOf = new Map<string, Promise<string | null>>()
+  const refusedWhy = async (t: Target): Promise<string | null> => {
+    if (deps.refuse === undefined) return null
+    let p = policyOf.get(t.name)
+    if (p === undefined) policyOf.set(t.name, (p = deps.refuse(t)))
+    const why = await p
+    if (why !== null) refused.set(t.name, why)
+    return why
+  }
+  // A SLOT TARGET'S STATE, once per target: why it is busy, or null
+  const busy = new Map<string, string>()
+  const stateOf = new Map<string, Promise<string | null>>()
+  const slotted = (t: Target) => t.slot !== undefined && deps.admit !== undefined
+  const busyWhy = async (t: Target): Promise<string | null> => {
+    if (!slotted(t)) return null
+    let p = stateOf.get(t.name)
+    if (p === undefined) stateOf.set(t.name, (p = deps.admit!(t)))
+    const why = await p
+    if (why !== null) busy.set(t.name, why)
+    return why
+  }
+  const busyList = () => [...busy].map(([n, w]) => `${n}: ${w}`).join('; ')
+  /** THE WALK: the index in `ts` of the first target that takes the run (not parked, not refused,
+   *  not busy), or -1. Slot targets next to each other are asked together; the walk stops at the
+   *  first group with a taker, so nothing after it is asked. */
+  const firstTaker = async (ts: readonly Target[]): Promise<number> => {
+    for (let k = 0; k < ts.length; ) {
+      let j = k + 1
+      if (slotted(ts[k]!)) while (j < ts.length && slotted(ts[j]!)) j++
+      const takes = await Promise.all(ts.slice(k, j).map(async (t) => !deps.isParked(t.name) && (await refusedWhy(t)) === null && (await busyWhy(t)) === null))
+      const i = takes.indexOf(true)
+      if (i >= 0) return k + i
+      k = j
+    }
+    return -1
+  }
+  /** The targets of a run the target at `k` of `ts` takes: it, then the later ones not left out
+   *  (remoteRun asks each in turn, only when the ones before it fail before the start). */
+  const from = (ts: readonly Target[], k: number): Target[] => [ts[k]!, ...ts.slice(k + 1).filter((t) => !deps.isParked(t.name) && !refused.has(t.name) && !busy.has(t.name))]
+  // THE WHOLE-SUITE ESTIMATE of a run that never runs here: the slot targets it would take too long on
+  // are left out; null when every target is left out, with why
+  const maxMin = o.neverLocalMaxMin ?? NEVER_LOCAL_MAX_MIN
+  const estimated = (ts: Target[]): { kept: Target[]; why: string | null } => {
+    if (nv === null || !ts.some((t) => t.slot !== undefined)) return { kept: ts, why: null }
+    if (nv.cpuSeconds === undefined) {
+      deps.say?.('dvitest: neverLocal gave no cpuSeconds, so no time bound (neverLocalMaxMin) applies to this run')
+      return { kept: ts, why: null }
+    }
+    const over: string[] = []
+    const kept = ts.filter((t) => {
+      if (t.slot === undefined) return true
+      const min = estimateMin(nv.cpuSeconds!, t.slot, deps.setupS?.(t.name) ?? DEFAULT_SETUP_S)
+      if (min <= maxMin) return true
+      over.push(`${t.name}: about ${Math.round(min)} min`)
+      return false
+    })
+    return { kept, why: kept.length > 0 ? null : `every target would take over ${maxMin} min (${over.join('; ')}); run the whole suite in CI (push the branch)` }
+  }
   if (route === 'manual') {
     if (named === '') return local('no DVITEST_TARGET')
     const t = targets.find((x) => x.name === named)!
@@ -214,6 +320,12 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
     if (missing.length > 0) return local(`target "${named}" lacks ${missing.join(', ')}`, false, `traits: ${missing.join(', ')}`)
     const reason = await keepHere()
     if (reason !== null) return local(never === null ? reason : `localOnly: ${reason}`, false, `localOnly: ${reason}`)
+    const long = estimated([t]).why
+    if (long !== null) return local(long, false, 'estimate')
+    const no = await refusedWhy(t)
+    if (no !== null) return { kind: 'refused', target: t.name, reason: no }
+    const full = await busyWhy(t)
+    if (full !== null) return local(`target "${named}" has no free slot (${full})`, false, 'slot busy')
     return { kind: 'remote', targets: [t] }
   }
   // THE AUTO ROUTE. First the run is fitted to the targets (paused, size, traits, localOnly): a run
@@ -228,7 +340,7 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
   const failed = await needs()
   if (failed !== null) return failed
   const localFits = need.every((x) => deps.localTraits.includes(x))
-  const withTraits = fit.filter((t) => lacks(t).length === 0)
+  let withTraits = fit.filter((t) => lacks(t).length === 0)
   if (withTraits.length === 0) {
     const none = need.filter((x) => !fit.some((t) => (t.traits ?? []).includes(x)))
     const missing = (none.length > 0 ? none : need).join(', ')
@@ -236,19 +348,50 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
   }
   const reason = await keepHere()
   if (reason !== null) return local(never === null ? reason : `localOnly: ${reason}`, false, `localOnly: ${reason}`)
+  const est = estimated(withTraits)
+  if (est.why !== null) return local(est.why, false, 'estimate')
+  withTraits = est.kept
   // A BIG RUN goes to a quiet preferred target before the queue is asked (preferFiles)
   if (withTraits.some((t) => t.preferFiles !== undefined)) {
     const n = (await runFiles()).length
-    const quiet = (t: Target) => !deps.isParked(t.name) && deps.claim?.(t.name) === true
-    const preferred = withTraits.find((t) => t.preferFiles !== undefined && n >= t.preferFiles && quiet(t))
-    // the other healthy targets the run fits follow it: a failure or a refusal there moves on
-    if (preferred !== undefined) return { kind: 'remote', targets: [preferred, ...withTraits.filter((t) => t !== preferred && !deps.isParked(t.name))], routedBy: 'preferFiles' }
+    let preferred: Target | undefined
+    let preferRefused = false
+    for (const t of withTraits) {
+      if (t.preferFiles === undefined || n < t.preferFiles || deps.isParked(t.name)) continue
+      // the policy before the claim: a refused target is never claimed
+      if ((await refusedWhy(t)) !== null) {
+        preferRefused = true
+        continue
+      }
+      if (deps.claim?.(t.name) !== true || (await busyWhy(t)) !== null) continue
+      preferred = t
+      break
+    }
+    // the other healthy targets the run fits follow it (but one found busy or refused): a failure
+    // there moves on
+    const rest = withTraits.filter((t) => t !== preferred && !deps.isParked(t.name) && !busy.has(t.name) && !refused.has(t.name))
+    if (preferred !== undefined) return { kind: 'remote', targets: [preferred, ...rest], routedBy: 'preferFiles' }
+    // a preferred target the policy refused: the run walks the other targets it fits, as it does
+    // when the preferred one fails before the run starts; with none taking it, it goes on to the
+    // queue and the wait, as any run (a busy one is asked again there)
+    if (preferRefused && rest.length > 0) {
+      const k = await firstTaker(rest)
+      if (k >= 0) return { kind: 'remote', targets: from(rest, k), routedBy: 'preferFiles' }
+    }
   }
   // Then the queue: a run that may run here (it needs no trait this machine lacks, and neverLocal
   // gave no reason) and has a free local slot stays; only a run that fits a target and has no slot
   // here says that no target answers
   if (localFits && never === null && (await deps.localSlotFree())) return local('a local slot is free', true, 'local slot free')
-  const pool = withTraits.filter((t) => !deps.isParked(t.name))
-  if (pool.length === 0) return { kind: 'local', reason: need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target', quiet: false, stay: 'no healthy target', fit: withTraits, fitsHere: localFits }
-  return { kind: 'remote', targets: pool }
+  // THE WALK, in order, to the first target that takes the run
+  const k = await firstTaker(withTraits)
+  if (k >= 0) return { kind: 'remote', targets: from(withTraits, k) }
+  // a refused target is never waited for; when every target is refused, so is the run
+  const open = withTraits.filter((t) => !refused.has(t.name))
+  if (open.length === 0) {
+    const last = withTraits[withTraits.length - 1]!
+    return { kind: 'refused', target: last.name, reason: refused.get(last.name)! }
+  }
+  const why = busy.size > 0 ? `no target has a free slot (${busyList()})` : need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target'
+  return { kind: 'local', reason: why, quiet: false, stay: 'no healthy target', fit: open, fitsHere: localFits }
 }

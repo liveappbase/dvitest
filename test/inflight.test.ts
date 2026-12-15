@@ -16,7 +16,7 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { listInFlight, tryKernelLock, type LockAnswer } from '../src/queue/index.js'
 import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
 import type { Target, Transport, TransportRun } from '../src/remote/types.js'
-import { tempDir } from './support/fixture.js'
+import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { NO_MODULES, BLOB, tarOf } from './support/tar.js'
 import { tidyQueueDir } from './support/tidy.js'
 
@@ -28,6 +28,7 @@ afterEach(() => {
 afterAll(() => {
   for (const d of made.splice(0)) tidyQueueDir(d, ['remote'])
 })
+afterAll(cleanupFixtures)
 
 const queue = (): string => {
   const q = tempDir()

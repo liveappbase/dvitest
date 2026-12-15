@@ -19,9 +19,22 @@
 //   after the filters and --shard) is RED, and the line names the files (result.ts).
 // - THE MODULE NET: a run that loaded a module from outside its tree on the target is RED, and the
 //   line names the modules from the top (modules.ts).
+// - A SLOT TARGET'S MARKS (script.ts), read also when the run ended before vitest started (the
+//   install runs in the slot): a scope killed for its memory (`slot-oom`) is RED, naming the
+//   evidence and the slot's memory. A run the lease bound stopped (`slot-over-time`) with no whole
+//   report is NOT RUN: it is admitted once more (the targets in order again; the one retry that
+//   exists, because nothing of it ran to the end), and not run twice it comes back here as no target
+//   having run it. A whole report keeps its own verdict, and a run that said a test failed before
+//   the stop (`dvitest: failed <run>`) is RED. A transport that failed (255, 124) is never
+//   re-admitted: started, it is RED; not started, the run moves on. A scope the target could not show
+//   empty after its stop (`slot-unstopped`) PARKS the target; the run keeps its verdict.
+// - MARKS COME ONLY FROM A RESULT THAT IS ACCEPTED WHOLE (result.ts): its own tar and the run's tar
+//   inside it; a refused one supplies none, and a started run is RED for the refusal.
+// - A SLOT TARGET'S STATE is read before EVERY attempt there (`admit`): a busy one is skipped.
 import { ANSWER_MS, PARK_MS } from './health.js'
 import { moduleProblem } from './modules.js'
-import { fileSetProblem, readResult, type RanFile } from './result.js'
+import { fileSetProblem, readResult, resultFiles, type RanFile } from './result.js'
+import { LEASE_MAX_MIN, SLOT_OOM, SLOT_OVER_TIME, SLOT_UNSTOPPED } from './slot.js'
 import type { InFlight, InFlightTicket } from '../queue/inflight.js'
 import type { Fields } from '../queue/record.js'
 import type { RemoteOptions, Target, Transport, TransportResult, TransportRun } from './types.js'
@@ -65,6 +78,9 @@ export interface RemoteDeps {
   signal: AbortSignal
   /** Makes the attempt's in-flight file (queue/inflight.ts); absent: `enterInFlight` below. */
   inFlight?: (dir: string, f: InFlight) => Promise<InFlightTicket | null>
+  /** A slot target's broker state, read before EVERY attempt there (the first, a fallback, the
+   *  re-admission): why it is busy, or null. */
+  admit?: (t: Target, signal: AbortSignal) => Promise<string | null>
 }
 
 export type Outcome =
@@ -72,7 +88,10 @@ export type Outcome =
   | { kind: 'refused'; message: string; fields: Fields }
   | { kind: 'merged'; target: string; blobDir: string; rc: number; ms: number; fields: Fields; waitMs?: number }
   | { kind: 'red'; target: string; why: string; ms: number; fields: Fields; waitMs?: number }
-  | { kind: 'stopped'; target: string; ms: number }
+  /** `ending`: the run started there (the transport reached its launch step, or the started mark was
+   *  seen), and the far side ends it (within `withinS` seconds, when the transport can say); absent:
+   *  nothing had started there (the push, the sync). */
+  | { kind: 'stopped'; target: string; ms: number; ending?: { withinS?: number } }
 
 class NoAnswer extends Error {}
 
@@ -121,6 +140,9 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
   const started = `dvitest: started ${i.run}`
   let refused: Asked | null = null
   let admitted = false
+  let readmitted = false
+  // the policy is asked once per target, also on a second admission
+  const policy = new Map<string, Asked>()
   for (let k = 0; k < i.targets.length; k++) {
     const t = i.targets[k]!
     const next = k + 1 < i.targets.length ? `trying "${i.targets[k + 1]!.name}"` : 'running here'
@@ -129,7 +151,8 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
       continue
     }
     // THE POLICY FIRST, for this target: a refusal skips it, and nothing is sent to it
-    const asked = await d.ask(t)
+    const asked = policy.get(t.name) ?? (await d.ask(t))
+    policy.set(t.name, asked)
     if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
     if (asked.refuse !== undefined) {
       refused = asked
@@ -137,6 +160,16 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
       continue
     }
     admitted = true
+    // A SLOT TARGET'S STATE, read again for this attempt: busy -> nothing is sent there
+    if (t.slot !== undefined && d.admit !== undefined) {
+      // the run's own abort ends the read (Ctrl-C)
+      const busy = await d.admit(t, d.signal).catch(() => 'the read was stopped')
+      if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
+      if (busy !== null) {
+        d.out(`dvitest: target "${t.name}" has no free slot (${busy}) — ${next}`)
+        continue
+      }
+    }
     const tr = d.transportFor(t)
     const silent = await answers(tr, t, answerMs, d.signal)
     if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
@@ -149,6 +182,9 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     // no file, never a change to the run
     const flying = i.queueDir ? await (d.inFlight ?? enterInFlight)(i.queueDir, { runId: i.run, target: t.name, since: d.now(), files: i.expected.length }) : null
     let seen = false
+    // the target role says `dvitest: failed <run>` at the first failed test (plugin.ts)
+    let failedSaid = false
+    const failed = `dvitest: failed ${i.run}`
     // THE WAIT ON THE TARGET: from the hand-off to the transport to the target's `started` line
     // (the send, the install and the wait in the target's queue)
     const handed = d.now()
@@ -157,8 +193,7 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
       if (!seen) waitMs = d.now() - handed
       seen = true
     }
-    let tail = ''
-    let notReady = ''
+    const said = new StderrMarks(started, failed, see)
     let res: TransportResult
     try {
       // Ctrl-C while the file was made: no transport call
@@ -175,16 +210,7 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
         gitDir: i.gitDir(t),
         signal: d.signal,
         onStderr: (chunk) => {
-          // the line can come in two chunks: keep the last partial line
-          const text = tail + chunk.toString('utf8')
-          const lines = text.split('\n')
-          tail = lines.pop() ?? ''
-          for (const l of lines) {
-            if (l.trim() === started) see()
-            const m = /dvitest: target not ready: (.*)$/.exec(l)
-            if (m) notReady = m[1]!
-          }
-          if (tail.trim() === started) see()
+          said.push(chunk.toString('utf8'))
           d.stderr(chunk)
         },
       })
@@ -201,15 +227,45 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     } finally {
       flying?.leave()
     }
-    if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0 }
-    if (!seen) {
+    failedSaid = said.failed
+    const notReady = said.notReady
+    // the far side has a run to end once the transport reached its launch step (the install runs from there on),
+    // or the started mark was seen; a stop in the push or the sync had started nothing
+    if (d.signal.aborted) return { kind: 'stopped', target: t.name, ms: d.now() - t0, ...(res.launched === true || seen ? { ending: tr.stopWithinS === undefined ? {} : { withinS: tr.stopWithinS } } : {}) }
+    // A SLOT TARGET'S MARKS, read whether or not vitest started (the install runs in the slot too);
+    // they come from the script's own folder, which the run cannot write (script.ts)
+    // ONLY FROM A RESULT THAT IS ACCEPTED WHOLE, its own tar and the run's inside it (result.ts): a
+    // refused one supplies no mark (no memory verdict, no re-admission, no park)
+    const accepted = t.slot === undefined ? null : resultFiles(res.stdout)
+    const marks = accepted === null || typeof accepted === 'string' ? new Map<string, Buffer>() : accepted
+    const unstopped = marks.get(SLOT_UNSTOPPED)?.toString('utf8').trim()
+    if (unstopped !== undefined) {
+      d.park(t.name, d.now() + parkMs)
+      d.out(`dvitest: target "${t.name}": the run's scope ${/^[A-Za-z0-9@._-]{1,80}$/.test(unstopped) ? unstopped : 'of the run'} could not be shown empty — parked for ${mins(parkMs)}`)
+    }
+    const ms = d.now() - t0
+    const oom = marks.get(SLOT_OOM)?.toString('utf8').trim()
+    if (oom !== undefined) return { kind: 'red', target: t.name, why: `the run was killed for memory (the scope's result is oom-kill; its limit was ${/^\d+$/.test(oom) ? oom : t.slot!.memoryMiB} MiB)`, ms, fields: asked.fields, waitMs }
+    const r = seen ? readResult(res.stdout, i.into, i.localVersion, i.top, i.run) : null
+    // a transport that failed is not the lease bound: never admitted again
+    if (marks.has(SLOT_OVER_TIME) && (r === null || !r.ok) && res.code !== 255 && res.code !== 124) {
+      const bound = `held a slot past ${i.opts.leaseMaxMin ?? LEASE_MAX_MIN} min`
+      if (failedSaid) return { kind: 'red', target: t.name, why: `a test failed before the run ${bound}, and no whole report came back`, ms, fields: asked.fields, waitMs }
+      const line = `not run: ${bound}`
+      if (!readmitted) {
+        readmitted = true
+        d.out(`dvitest: target "${t.name}": ${line} — admitted once more`)
+        k = -1
+        continue
+      }
+      return { kind: 'local', reason: `target "${t.name}": ${line}` }
+    }
+    if (r === null) {
       const why = res.code === 125 ? `not ready${notReady === '' ? '' : `: ${notReady}`}` : res.code === 255 ? 'the connection failed' : `it ended with exit code ${res.code} before the run started`
       d.out(`dvitest: target "${t.name}" could not start the run (${why}) — ${next}`)
       continue
     }
     // STARTED: whatever comes back is the result; no other target is tried
-    const r = readResult(res.stdout, i.into, i.localVersion, i.top, i.run)
-    const ms = d.now() - t0
     // THE TRANSPORT'S OWN STATUS counts, also when a whole report came back: a connection that
     // failed (255: the keepalive gave up on a target that stopped answering; the target is parked)
     // or a transport that timed out (124) is RED; so is any other non-zero status of a run whose
@@ -232,4 +288,65 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
   }
   if (!admitted && refused !== null) return { kind: 'refused', message: refused.refuse!, fields: refused.fields }
   return { kind: 'local', reason: 'no target could start the run' }
+}
+
+/** The most of one stderr line the marks are read from: a longer line is no mark (a not-ready line
+ *  keeps the first this many characters of its reason). */
+const LINE_KEEP = 4096
+
+/** THE MARKS ON A RUN'S STDERR, read as it comes, with bounded memory: the start line, the first
+ *  failed test (after the start), and the last not-ready line. A line may come in many chunks; only
+ *  the first LINE_KEEP characters of the unfinished one are kept. */
+export class StderrMarks {
+  started = false
+  failed = false
+  notReady = ''
+  private line = ''
+  private long = false
+  constructor(
+    private readonly startedLine: string,
+    private readonly failedLine: string,
+    private readonly onStarted: () => void = () => {},
+  ) {}
+  /** The next chunk of stderr, as text. */
+  push(text: string): void {
+    let at = 0
+    for (;;) {
+      const nl = text.indexOf('\n', at)
+      this.add(nl === -1 ? text.slice(at) : text.slice(at, nl))
+      if (nl === -1) break
+      this.end()
+      at = nl + 1
+    }
+    // the start line before its newline counts
+    if (!this.long && this.line.trim() === this.startedLine) this.start()
+  }
+  /** How much of the unfinished line is kept. */
+  kept(): number {
+    return this.line.length
+  }
+  private add(piece: string): void {
+    if (this.long) return
+    const room = LINE_KEEP - this.line.length
+    if (piece.length > room) {
+      this.line += piece.slice(0, room)
+      this.long = true
+    } else this.line += piece
+  }
+  private end(): void {
+    const l = this.line
+    const long = this.long
+    this.line = ''
+    this.long = false
+    if (!long) {
+      if (l.trim() === this.startedLine) this.start()
+      if (this.started && l.trim() === this.failedLine) this.failed = true
+    }
+    const m = /dvitest: target not ready: (.*)$/.exec(l)
+    if (m) this.notReady = m[1]!
+  }
+  private start(): void {
+    if (!this.started) this.onStarted()
+    this.started = true
+  }
 }

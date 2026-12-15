@@ -15,20 +15,41 @@
 //   target that dies AFTER `started` is RED and no second target is called.
 // - cell 10, HEALTH: a target that does not answer in time is parked for parkMs and the next one
 //   used; while parked it gets no call; CONTROL: a healthy target is not parked.
+// - ROUND 9 (S2): a Ctrl-C says "stopped here", and what the server does: with the transport's stop bound
+//   once the transport reached its launch step (or the started mark was seen; the ssh transport's bound is its
+//   launchers'), without one when it has none; a Ctrl-C during the sync (no launch, no started mark), and
+//   CONTROL: before the transport was called, that nothing had started there. ROUND 11: a Ctrl-C while the rtest
+//   client runs (its sync, its run) -> the rtest transport reached its launch step; CONTROL: during the history
+//   push before it -> not. ROUND 6, the stderr marks: a 64 MiB line with no newline keeps at most 4 KiB; a
+//   mark split over chunks is read; CONTROL: a long line ending with the start mark is no mark.
+// - ROUND 6b, ONLY A WALLED TARGET TAKES ITS PROGRAMS FROM THE SYSTEM'S FOLDERS: on a host whose git and rsync
+//   are only on the session's PATH, a plain ssh target and a plain rtest target set up, push and run; CONTROL: a
+//   target with a wrap line there is not ready, and the line names git and rsync. The cells' own system
+//   folder, built on a usr-merged host (the same names in /bin and /usr/bin, one a link that leads nowhere):
+//   each name once, the first folder's; CONTROL: the same names, none a broken link.
+// - ROUND 7: a plain target whose session PATH names that folder by a relative path (from the login folder) still
+//   sets up, pushes and runs. A target with a wrap line whose `dir` has a space -> not ready, naming it, nothing
+//   sent; CONTROL: a plain path gets past it.
+// - ROUND 8: a walled target's `dir` of `~/runs`, `pool=runner` or with a `..` part -> not ready before the set-up,
+//   naming it; CONTROL: `dv-runs` and an absolute path get past it.
 // - cell 4, EXIT RULES (the result half): a missing report, a garbled one, one from another vitest
 //   version, a missing exit code -> not usable, naming what is missing; CONTROL: an intact one is.
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, join, relative } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { checkRemoteOptions, targetEnv } from '../src/remote/config.js'
 import { cacheDir, park, parkedUntil } from '../src/remote/health.js'
 import { readResult } from '../src/remote/result.js'
 import { chooseRoute, type RouteDeps, type RunShape } from '../src/remote/route.js'
-import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
+import { remoteRun, StderrMarks, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
+import { stoppedLine } from '../src/remote/start.js'
 import { prepareSend } from '../src/remote/sendcheck.js'
+import { SYSTEM_PATH } from '../src/remote/script.js'
+import { sshSeams, targetReceivePack } from '../src/remote/transports.js'
 import type { RemoteOptions, Target, Transport, TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
+import { linkPrograms } from './support/host-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { BLOB, NO_MODULES, RUN, tarOf } from './support/tar.js'
 
@@ -472,8 +493,11 @@ async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): P
 }
 
 /** A run request for the real ssh/rtest transports: a tree of one file, staged as sent. */
-function sshRequest(o: { run: string; script?: string; answerMs?: number; transport?: 'ssh' | 'rtest'; rtest?: string; history?: boolean }): TransportRun {
-  const top = tempDir()
+function sshRequest(o: { run: string; script?: string; answerMs?: number; transport?: 'ssh' | 'rtest'; rtest?: string; history?: boolean; wrap?: string[]; dir?: string }): TransportRun {
+  // rtest is given the folder that HOLDS the staged copy (its git lists what is ignored there): a folder of its
+  // own, never the temp root other cells write into at the same time
+  const top = o.transport === 'rtest' ? join(tempDir(), 'proj') : tempDir()
+  mkdirSync(top, { recursive: true })
   execFileSync('git', ['init', '-q'], { cwd: top })
   writeFileSync(join(top, 'notes.txt'), 'work in progress\n')
   let history: TransportRun['history'] = null
@@ -482,7 +506,7 @@ function sshRequest(o: { run: string; script?: string; answerMs?: number; transp
     history = { head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: top, encoding: 'utf8' }).trim(), base: null, repo: join(top, '.git') }
   }
   return {
-    target: { name: 'box', transport: o.transport ?? 'ssh', host: 'h', ssh: [FAKE_SSH], rtest: o.rtest },
+    target: { name: 'box', transport: o.transport ?? 'ssh', host: 'h', ssh: [FAKE_SSH], rtest: o.rtest, ...(o.wrap === undefined ? {} : { wrap: o.wrap }), ...(o.dir === undefined ? {} : { dir: o.dir }) },
     run: o.run,
     top,
     cwd: top,
@@ -510,7 +534,7 @@ describe('round 1, P1-3: every ssh call carries a keepalive bound by answerMs', 
     const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean)
     expect(calls.length).toBeGreaterThanOrEqual(5)
     // the history push went through it too
-    expect(calls.some((c) => c.includes('git-receive-pack'))).toBe(true)
+    expect(calls.some((c) => c.includes(targetReceivePack(false)))).toBe(true)
     for (const c of calls) {
       expect(c).toContain('ServerAliveInterval=2')
       expect(c).toContain('ServerAliveCountMax=3')
@@ -740,7 +764,7 @@ describe('round 1, P2-4: the result tar never writes outside its folder', () => 
   }
   // the link and the hard link carry THIS RUN's report name, after the real report: only the type
   // filter of the untar keeps them from replacing it (as an empty report, which does not parse)
-  it('`blob/../../escape.json` (a valid report), and a link and a hard link named as this run’s report write nothing outside and replace nothing; CONTROL: this run’s report is written', () => {
+  it('`blob/../../escape.json` (a valid report), and a link and a hard link named as this run’s report: the result is refused whole, nothing written (CONTROL, a plain result merges: result-untrusted.test.ts)', () => {
     const parent = tempDir()
     const into = join(parent, 'into')
     mkdirSync(into)
@@ -755,17 +779,16 @@ describe('round 1, P2-4: the result tar never writes outside its folder', () => 
       Buffer.alloc(1024),
     ])
     const r = readResult(tar, into, VERSION, '/local/top', RUN)
-    expect(r).toMatchObject({ ok: true })
+    expect(r).toMatchObject({ ok: false, why: expect.stringMatching(/^the result is refused: an entry outside the result folder/) })
     expect(readdirSync(parent).sort()).toEqual(['into'])
-    expect(readdirSync(join(into, 'blob'))).toEqual([`${RUN}.json`])
-    expect(readFileSync(join(into, 'blob', `${RUN}.json`), 'utf8')).toBe(goodBlob())
+    expect(readdirSync(into)).toEqual([])
   })
   it('a run id that is not a plain name (`../../esc`): its report is not read, and nothing is written outside', () => {
     const parent = tempDir()
     const into = join(parent, 'into')
     mkdirSync(into)
     const tar = Buffer.concat([entry('blob/../../esc.json', goodBlob(), '0'), entry('rc', '0\n', '0'), entry('top', '/target/top\n', '0'), entry('modules', NO_MODULES.replace(RUN, '../../esc'), '0'), Buffer.alloc(1024)])
-    expect(readResult(tar, into, VERSION, '/local/top', '../../esc')).toMatchObject({ ok: false, why: 'no test report came back' })
+    expect(readResult(tar, into, VERSION, '/local/top', '../../esc')).toMatchObject({ ok: false, why: expect.stringMatching(/^the result is refused: /) })
     expect(readdirSync(parent).sort()).toEqual(['into'])
   })
 })
@@ -839,3 +862,295 @@ describe('round 1, A-1: variable values go through the content scan', () => {
     expect(scanValues([['C4_PLAIN', 'plain'], ['TZ', 'UTC']])).toEqual([])
   })
 })
+
+describe('round 9, S2: what a Ctrl-C says (no answer is waited for)', () => {
+  it('the line says what was done here and what the server does, with its bound when the transport has one', () => {
+    expect(stoppedLine('box', { withinS: 15 })).toBe('dvitest: stopped here; the server ends the run on target "box" within 15 s')
+    expect(stoppedLine('box', {})).toBe('dvitest: stopped here; the server on target "box" was asked to end the run')
+    expect(stoppedLine('box')).toBe('dvitest: stopped here; nothing had started on target "box"')
+  })
+  for (const withinS of [7, undefined]) {
+    it(`the transport's bound reaches the outcome once the run started there, its started mark seen (${withinS === undefined ? 'none' : `${withinS} s`})`, async () => {
+      const ctl = new AbortController()
+      const t: Transport = {
+        name: 'fake',
+        ...(withinS === undefined ? {} : { stopWithinS: withinS }),
+        async probe() {},
+        async run(r: TransportRun) {
+          r.onStderr(Buffer.from(`dvitest: started ${r.run}\n`))
+          ctl.abort()
+          return { code: 143, stdout: Buffer.alloc(0) }
+        },
+      }
+      const r = await remoteRun(input([A], tempDir()), { ...rdeps(t), signal: ctl.signal })
+      expect(r).toMatchObject({ kind: 'stopped', target: 'a', ending: withinS === undefined ? {} : { withinS } })
+    })
+  }
+  it('a Ctrl-C after the transport reached the launch step, before the started mark (the install runs): the ending, with the bound', async () => {
+    const ctl = new AbortController()
+    const t: Transport = {
+      name: 'fake',
+      stopWithinS: 7,
+      async probe() {},
+      async run() {
+        ctl.abort()
+        return { code: 130, stdout: Buffer.alloc(0), launched: true }
+      },
+    }
+    const r = await remoteRun(input([A], tempDir()), { ...rdeps(t), signal: ctl.signal })
+    expect(r).toMatchObject({ kind: 'stopped', target: 'a', ending: { withinS: 7 } })
+  })
+  it('a Ctrl-C while the transport syncs (called, but the launch step not reached, no started mark): no ending', async () => {
+    const ctl = new AbortController()
+    const t: Transport = {
+      name: 'fake',
+      stopWithinS: 7,
+      async probe() {},
+      async run() {
+        ctl.abort()
+        return { code: 130, stdout: Buffer.alloc(0) }
+      },
+    }
+    const r = await remoteRun(input([A], tempDir()), { ...rdeps(t), signal: ctl.signal })
+    expect(r).toMatchObject({ kind: 'stopped', target: 'a' })
+    expect('ending' in r).toBe(false)
+  })
+  it('CONTROL: a Ctrl-C before the transport was called: no ending', async () => {
+    const ctl = new AbortController()
+    ctl.abort()
+    const t: Transport = { name: 'fake', stopWithinS: 7, async probe() {}, async run() { throw new Error('not called') } }
+    const r = await remoteRun(input([A], tempDir()), { ...rdeps(t), signal: ctl.signal })
+    expect(r).toMatchObject({ kind: 'stopped', target: 'a' })
+    expect('ending' in r).toBe(false)
+  })
+  it('the ssh transport\'s bound is its launchers\' stop bound', async () => {
+    const { sshTransport, sshSeams } = await import('../src/remote/transports.js')
+    expect(sshTransport().stopWithinS).toBe(sshSeams.stopGraceS)
+    expect(sshSeams.stopGraceS).toBe(15)
+  })
+})
+
+describe('round 6, P2-3: the marks on stderr, read with bounded memory', () => {
+  const RUN_ID = 'r1'
+  it('a 64 MiB line with no newline: what is kept of it stays small; a mark after it is still read', () => {
+    const m = new StderrMarks(`dvitest: started ${RUN_ID}`, `dvitest: failed ${RUN_ID}`)
+    const mib = 'x'.repeat(1 << 20)
+    for (let i = 0; i < 64; i++) m.push(mib)
+    expect(m.kept()).toBeLessThanOrEqual(4096)
+    m.push(`\ndvitest: started ${RUN_ID}\n`)
+    expect(m.started).toBe(true)
+  })
+  it('a mark split over two chunks is read: the start, a failure, a not-ready line', () => {
+    const m = new StderrMarks(`dvitest: started ${RUN_ID}`, `dvitest: failed ${RUN_ID}`)
+    m.push('dvitest: sta')
+    m.push(`rted ${RUN_ID}\nsome output\ndvitest: fai`)
+    m.push(`led ${RUN_ID}\ndvitest: target not re`)
+    m.push('ady: no gh on PATH\n')
+    expect(m.started).toBe(true)
+    expect(m.failed).toBe(true)
+    expect(m.notReady).toBe('no gh on PATH')
+  })
+  it('CONTROL: a long line that ends with the start mark is not the start mark', () => {
+    const m = new StderrMarks(`dvitest: started ${RUN_ID}`, `dvitest: failed ${RUN_ID}`)
+    m.push('y'.repeat(10_000))
+    m.push(`dvitest: started ${RUN_ID}\n`)
+    expect(m.started).toBe(false)
+  })
+})
+
+describe('round 6b: only a target with a wrap line takes git, rsync and bash from the system folders', () => {
+  /** A host whose system folders hold everything but git and rsync, and whose login shell puts a folder that holds
+   *  them first on its PATH (its rc file; a git from a package manager, as many hosts have). */
+  let host: { sys: string; rc: string } | undefined
+  const sessionTools = (): { sys: string; rc: string } => {
+    if (host !== undefined) return host
+    const root = tempDir()
+    const sys = join(root, 'sys')
+    const sess = join(root, 'sess')
+    mkdirSync(sess)
+    linkPrograms(SYSTEM_PATH.split(':'), sys, (n) => n.startsWith('git') || n.startsWith('rsync'))
+    for (const n of ['git', 'rsync']) symlinkSync(execFileSync('/bin/sh', ['-c', `command -v ${n}`], { encoding: 'utf8' }).trim(), join(sess, n))
+    const rc = join(root, 'rc')
+    writeFileSync(rc, `export PATH=${JSON.stringify(`${sess}:${sys}`)}\n`)
+    host = { sys, rc }
+    return host
+  }
+  /** A usr-merged host's system folders: /bin is a link to /usr/bin, so each name is in both; `broken`
+   *  adds a program that is a link leading nowhere (as a package can leave behind). */
+  const usrMerged = (broken: boolean): string[] => {
+    const root = tempDir()
+    const usrBin = join(root, 'usr', 'bin')
+    mkdirSync(usrBin, { recursive: true })
+    writeFileSync(join(usrBin, 'prog'), '#!/bin/sh\n')
+    chmodSync(join(usrBin, 'prog'), 0o755)
+    if (broken) symlinkSync(join(root, 'usr', 'lib', 'gone'), join(usrBin, 'left-behind'))
+    symlinkSync(usrBin, join(root, 'bin'))
+    return [usrBin, join(root, 'bin')]
+  }
+  it("the cells' system folder from a usr-merged host with a link that leads nowhere: each name once, the first folder's", () => {
+    const [usrBin, bin] = usrMerged(true)
+    const into = linkPrograms([usrBin!, bin!], join(tempDir(), 'sys'))
+    expect(readdirSync(into).sort()).toEqual(['left-behind', 'prog'])
+    expect(readlinkSync(join(into, 'left-behind'))).toBe(join(usrBin!, 'left-behind'))
+  })
+  it("CONTROL: the same names in both folders, none a broken link: each name once", () => {
+    const [usrBin, bin] = usrMerged(false)
+    expect(readdirSync(linkPrograms([usrBin!, bin!], join(tempDir(), 'sys')))).toEqual(['prog'])
+  })
+  it("a name the cell leaves out is not in its system folder (a host's real systemd-run)", () => {
+    const [usrBin] = usrMerged(false)
+    writeFileSync(join(usrBin!, 'systemd-run'), '#!/bin/sh\n')
+    expect(readdirSync(linkPrograms([usrBin!], join(tempDir(), 'sys'), (n) => n === 'systemd-run'))).toEqual(['prog'])
+  })
+  /** The ref the history push leaves on the target for run `run`, or ''. */
+  const pushed = (home: string, run: string): string => {
+    try {
+      return execFileSync('git', ['--git-dir', join(home, '.dvitest/git/k.git'), 'rev-parse', '--verify', '-q', `refs/dvitest/${run}/head`], { encoding: 'utf8' }).trim()
+    } catch {
+      return ''
+    }
+  }
+
+  it('a plain ssh target: the setup, the history push, the sync and the run work with git and rsync only on the session PATH', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const { sys, rc } = sessionTools()
+    const home = tempDir()
+    const run = `${Date.now()}-6-plain`
+    const r = sshRequest({ run, history: true })
+    let err = ''
+    const res = await withSystemPath(sys, () => withEnv({ FAKE_HOME: home, FAKE_SSH_RC: rc }, () => sshTransport().run({ ...r, onStderr: (b: Buffer) => (err += b.toString()) })))
+    expect(err).not.toContain('not ready')
+    expect(res.code, err).toBe(0)
+    expect(pushed(home, run)).toBe(r.history!.head)
+  })
+
+  it('a plain rtest target: the setup and the history push work with git only on the session PATH, and the client runs', async () => {
+    const { rtestTransport } = await import('../src/remote/transports.js')
+    const { sys, rc } = sessionTools()
+    const home = tempDir()
+    const log = join(home, 'rtest.log')
+    const run = `${Date.now()}-6-rtest`
+    const r = sshRequest({ run, history: true, transport: 'rtest', rtest: fakeRtest() })
+    let err = ''
+    const res = await withSystemPath(sys, () =>
+      withEnv({ FAKE_HOME: home, FAKE_SSH_RC: rc, FAKE_RTEST_LOG: log, FAKE_RTEST_EXIT: '0' }, () => rtestTransport().run({ ...r, onStderr: (b: Buffer) => (err += b.toString()) })),
+    )
+    expect(err).not.toContain('not ready')
+    expect(res.code, err).toBe(0)
+    expect(pushed(home, run)).toBe(r.history!.head)
+    expect(readFileSync(log, 'utf8')).toContain('ARGS=-H h')
+  })
+
+  it('round 11: a Ctrl-C while the rtest client runs (it syncs and runs the run): the transport reached its launch step; CONTROL: a Ctrl-C during the history push before it: not', async () => {
+    const { rtestTransport } = await import('../src/remote/transports.js')
+    const { sys, rc } = sessionTools()
+    const once = async (hold: 'client' | 'push') => {
+      const home = tempDir()
+      const at = join(tempDir(), 'at')
+      const front = join(tempDir(), 'push-ssh')
+      writeFileSync(front, `#!/bin/bash\ncase "$*" in *receive-pack*) : > '${at}'; sleep 20 ;; esac\nexec '${FAKE_SSH}' "$@"\n`)
+      chmodSync(front, 0o755)
+      const ctl = new AbortController()
+      const r = sshRequest({ run: `${Date.now()}-11-${hold}`, history: true, transport: 'rtest', rtest: fakeRtest() })
+      if (hold === 'push') r.target.ssh = [front]
+      const watch = setInterval(() => existsSync(at) && ctl.abort(), 20)
+      try {
+        return await withSystemPath(sys, () =>
+          withEnv({ FAKE_HOME: home, FAKE_SSH_RC: rc, FAKE_RTEST_LOG: join(home, 'rtest.log'), FAKE_RTEST_EXIT: '0', ...(hold === 'client' ? { FAKE_RTEST_HOLD: at } : {}) }, () => rtestTransport().run({ ...r, signal: ctl.signal })),
+        )
+      } finally {
+        clearInterval(watch)
+      }
+    }
+    const client = await once('client')
+    expect(client.launched, `code ${client.code}`).toBe(true)
+    const push = await once('push')
+    expect(push.code).toBe(130)
+    expect(push.launched).not.toBe(true)
+  }, 60_000)
+
+  it('round 7, P3(b): a plain ssh target whose session PATH names the folder with git and rsync by a relative path (from the login folder): the setup, the push, the sync and the run work', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const { sys } = sessionTools()
+    const home = tempDir()
+    mkdirSync(join(home, 'tools'))
+    for (const n of ['git', 'rsync']) symlinkSync(execFileSync('/bin/sh', ['-c', `command -v ${n}`], { encoding: 'utf8' }).trim(), join(home, 'tools', n))
+    const rc = join(tempDir(), 'rc')
+    writeFileSync(rc, `export PATH=${JSON.stringify(`tools:${sys}`)}\n`)
+    const run = `${Date.now()}-7-relative`
+    const r = sshRequest({ run, history: true })
+    let err = ''
+    const res = await withSystemPath(sys, () => withEnv({ FAKE_HOME: home, FAKE_SSH_RC: rc }, () => sshTransport().run({ ...r, onStderr: (b: Buffer) => (err += b.toString()) })))
+    expect(err).not.toContain('not ready')
+    expect(res.code, err).toBe(0)
+    expect(pushed(home, run)).toBe(r.history!.head)
+  })
+
+  it('round 7, P2-4: a target with a wrap line whose runs folder (dir) has a space: not ready, the line names it, and nothing is sent; CONTROL: a plain path gets past it', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const once = async (dir: string) => {
+      const home = tempDir()
+      const log = join(home, 'ssh.log')
+      let err = ''
+      const res = await withEnv({ FAKE_HOME: home, FAKE_SSH_LOG: log }, () => sshTransport().run({ ...sshRequest({ run: `${Date.now()}-7-dir`, wrap: ['sandbox-run'], dir }), onStderr: (b: Buffer) => (err += b.toString()) }))
+      return { code: res.code, err, calls: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+    }
+    const spaced = await once('dv runs')
+    expect(spaced.code, spaced.err).toBe(125)
+    expect(spaced.err).toContain('target not ready: the runs folder (dir) "dv runs" is not a plain path')
+    expect(spaced.calls).not.toContain('rsync --server')
+    const plain = await once('dv-runs-2')
+    expect(plain.err).not.toContain('is not a plain path')
+    expect(plain.calls).toContain('rsync --server')
+  })
+
+  it('round 8, P2-4: a target with a wrap line whose dir the set-up, rsync and the launcher could read differently (`~/runs`, `pool=runner`, a `..` part): not ready before the set-up, naming it; CONTROL: `dv-runs` and an absolute path get past it', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const once = async (dir: string | ((home: string) => string)) => {
+      const home = tempDir()
+      const log = join(home, 'ssh.log')
+      let err = ''
+      const d = typeof dir === 'string' ? dir : dir(home)
+      const res = await withEnv({ FAKE_HOME: home, FAKE_SSH_LOG: log }, () => sshTransport().run({ ...sshRequest({ run: `${Date.now()}-8-dir`, wrap: ['sandbox-run'], dir: d }), onStderr: (b: Buffer) => (err += b.toString()) }))
+      return { code: res.code, err, calls: existsSync(log) ? readFileSync(log, 'utf8') : '' }
+    }
+    for (const d of ['~/runs', 'pool=runner', 'runs/../elsewhere']) {
+      const r = await once(d)
+      expect(r.code, `${d}: ${r.err}`).toBe(125)
+      expect(r.err).toContain(`target not ready: the runs folder (dir) ${JSON.stringify(d)} is not a plain path`)
+      expect(r.calls, `${d}: nothing ran on the target`).toBe('')
+    }
+    for (const d of ['dv-runs', (home: string) => join(home, 'abs-runs')]) {
+      const r = await once(d)
+      expect(r.err).not.toContain('is not a plain path')
+      expect(r.calls).toContain('rsync --server')
+    }
+  })
+
+  it("CONTROL: a target with a wrap line on the same host is not ready, and the line names git and rsync as not in the system's folders", async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const { sys, rc } = sessionTools()
+    const home = tempDir()
+    const log = join(home, 'ssh.log')
+    const run = `${Date.now()}-6-wrap`
+    const r = sshRequest({ run, history: true, wrap: ['sandbox-run'] })
+    let err = ''
+    const res = await withSystemPath(sys, () => withEnv({ FAKE_HOME: home, FAKE_SSH_RC: rc, FAKE_SSH_LOG: log }, () => sshTransport().run({ ...r, onStderr: (b: Buffer) => (err += b.toString()) })))
+    expect(res.code, err).toBe(125)
+    expect(err).toMatch(/target not ready: .*git, rsync: not in the system's folders/)
+    // it stops at the setup: nothing is pushed or sent
+    expect(pushed(home, run)).toBe('')
+    expect(readFileSync(log, 'utf8')).not.toContain('rsync --server')
+  })
+})
+
+/** Run `fn` with the ssh construction's system PATH set to `path` (a shim folder first). */
+async function withSystemPath<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  const old = sshSeams.systemPath
+  sshSeams.systemPath = path
+  try {
+    return await fn()
+  } finally {
+    sshSeams.systemPath = old
+  }
+}

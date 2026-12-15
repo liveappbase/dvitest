@@ -13,7 +13,7 @@
 import { accessSync, chmodSync, constants, mkdirSync, writeFileSync } from 'node:fs'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { admit, readAdmits } from '../src/queue/index.js'
-import { tempDir } from './support/fixture.js'
+import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { holder, kill, killChildren, sleep, slotFile, waiter, waitFor } from './support/queue.js'
 import { tidyQueueDir } from './support/tidy.js'
 
@@ -23,6 +23,7 @@ afterEach(killChildren)
 afterAll(() => {
   for (const d of made.splice(0)) tidyQueueDir(d)
 })
+afterAll(cleanupFixtures)
 
 const slots = (q: string): string => slotFile(q, '')
 

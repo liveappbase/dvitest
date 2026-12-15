@@ -32,6 +32,9 @@
 import { isAbsolute, posix } from 'node:path'
 import type { RemoteOptions, Target } from './types.js'
 
+/** The most leaseMaxMin may be: a day. */
+const LEASE_CAP_MIN = 1440
+
 export const BASE_ENV: readonly string[] = ['TZ', 'LANG', 'LC_ALL', 'NO_COLOR', 'FORCE_COLOR', 'TERM']
 /** The variables std-env (4.3) reads to name a CI provider; any one set makes its `isCI` true (a
  *  few make it false: they name a provider that is not CI). A census pins this list to the installed
@@ -54,7 +57,7 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const TARGET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const TRANSPORTS = new Set(['rtest', 'ssh'])
 /** Every key a target may have; another one is a typo or an option of a newer dvitest. */
-export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'preferFiles', 'paused']
+export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'preferFiles', 'slot', 'wrap', 'paused']
 const TARGET_KEY = new Set(TARGET_KEYS)
 
 const fail = (what: string): never => {
@@ -133,6 +136,24 @@ function inside(p: string, dir: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !posix.isAbsolute(rel))
 }
 
+const SLOT_KEYS = ['socket', 'cpus', 'memoryMiB']
+
+/** A target's `slot` problem, or null: an object of an absolute socket path (no control character)
+ *  and integer cpus and memoryMiB of 1 or more, and no other key. */
+function slotProblem(s: unknown): string | null {
+  if (s === null || typeof s !== 'object' || Array.isArray(s)) return 'slot must be an object of socket, cpus and memoryMiB'
+  const o = s as Record<string, unknown>
+  const unknown = Object.keys(o).find((k) => !SLOT_KEYS.includes(k))
+  if (unknown !== undefined) return `slot: unknown key "${unknown}" (a slot has: ${SLOT_KEYS.join(', ')})`
+  const sock = o.socket
+  if (typeof sock !== 'string' || !sock.startsWith('/') || [...sock].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f)) return 'slot.socket must be an absolute path'
+  for (const k of ['cpus', 'memoryMiB'] as const) {
+    const n = o[k]
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1) return `slot.${k} must be an integer of 1 or more, not ${JSON.stringify(n) ?? String(n)}`
+  }
+  return null
+}
+
 /** Throws a config error for options that cannot work; names, never values. */
 export function checkRemoteOptions(o: RemoteOptions): void {
   if (o.route !== undefined && o.route !== 'manual' && o.route !== 'auto' && o.route !== 'local') {
@@ -167,6 +188,12 @@ export function checkRemoteOptions(o: RemoteOptions): void {
   for (const k of ['traitsFor', 'localOnly', 'neverLocal'] as const) {
     if (o[k] !== undefined && typeof o[k] !== 'function') fail(`${k} must be a function of the run's test files`)
   }
+  for (const k of ['leaseMaxMin', 'neverLocalMaxMin'] as const) {
+    const v: unknown = o[k]
+    if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v) || v <= 0)) fail(`${k} must be a number of minutes above 0, not ${JSON.stringify(v) ?? String(v)}`)
+  }
+  // a lease bound of over a day is a typo, and its timer would overflow
+  if (typeof o.leaseMaxMin === 'number' && o.leaseMaxMin > LEASE_CAP_MIN) fail(`leaseMaxMin must be a number of minutes above 0, at most ${LEASE_CAP_MIN}, not ${o.leaseMaxMin}`)
   const seen = new Set<string>()
   for (const t of o.targets ?? []) {
     if (typeof t?.name !== 'string' || !TARGET_NAME.test(t.name)) fail(`a target needs a name of letters, digits, dot, dash or underscore`)
@@ -179,6 +206,13 @@ export function checkRemoteOptions(o: RemoteOptions): void {
       if (n !== undefined && (typeof n !== 'number' || !Number.isInteger(n) || n < 1)) fail(`target "${t.name}": ${k} must be an integer of 1 or more, not ${JSON.stringify(n) ?? String(n)}`)
     }
     if (t.paused !== undefined && typeof t.paused !== 'boolean') fail(`target "${t.name}": paused must be true or false`)
+    if (t.slot !== undefined) {
+      const why = slotProblem(t.slot)
+      if (why !== null) fail(`target "${t.name}": ${why}`)
+    }
+    // FAILS CLOSED: the install and the tests of a slot run go through the target owner's sandbox line
+    if (t.slot !== undefined && (t.wrap === undefined || (Array.isArray(t.wrap) && t.wrap.length === 0))) fail(`target "${t.name}": a slot target needs a wrap line (the sandbox its install and tests run in)`)
+    if (t.wrap !== undefined && (!Array.isArray(t.wrap) || t.wrap.length === 0 || t.wrap.some((w) => typeof w !== 'string' || w === ''))) fail(`target "${t.name}": wrap must be a list of words, none empty`)
     // EACH KEY ITS TYPE: a value of another type is read wrong later (a string's includes() matches
     // a part of a trait) or throws out of the route
     if (t.traits != null && !isWords(t.traits)) fail(`target "${t.name}": traits must be a list of words`)

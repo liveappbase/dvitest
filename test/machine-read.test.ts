@@ -31,7 +31,7 @@ const TWO = JSON.stringify({
 
 describe('REMOTE_FEATURES', () => {
   it('names the remote options this dvitest has', () => {
-    expect(REMOTE_FEATURES).toEqual(['machineTargets', 'maxFiles', 'traitsFor', 'localOnly', 'pathPrepend', 'targetEnv', 'preferFiles', 'neverLocal'])
+    expect(REMOTE_FEATURES).toEqual(['machineTargets', 'maxFiles', 'traitsFor', 'localOnly', 'pathPrepend', 'targetEnv', 'preferFiles', 'neverLocal', 'slot', 'wrap', 'leaseMaxMin', 'neverLocalMaxMin'])
   })
 })
 

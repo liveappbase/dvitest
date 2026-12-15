@@ -50,9 +50,38 @@ export interface Target {
    *  maxFiles, traits, localOnly), the target is not parked, and this machine has no run in flight
    *  on it. Else the usual order. The first such target in order wins. The manual route ignores it. */
   preferFiles?: number
+  /** A CI RUNNER HOST that shares ONE slot pool with CI jobs through a slot broker (README, "The
+   *  slot broker protocol"): `socket` is the broker's Unix socket on the target, `cpus` and
+   *  `memoryMiB` the size of one slot there (the run's scope gets that size, and maxWorkers = cpus
+   *  unless the run asks fewer). Without it a target is used as before. */
+  slot?: SlotSpec
+  /** The target owner's sandbox line (a program and its words, such as a bwrap command line), put in
+   *  front of the install and of the tests on the target; never in front of dvitest's own slot
+   *  helpers. dvitest makes no sandbox itself. The line is ENTERED from `/` (the script on the
+   *  target leaves the tree first); the wrapped command then starts in the folder the run started
+   *  in (its place in the tree), with `T` (the top of the tree), `O` (the run's result folder) and
+   *  `TMPDIR` in its environment. Bind only what the README's whitelist names. */
+  wrap?: string[]
   /** A paused target is in no run's pool: an auto run never goes to it, and a DVITEST_TARGET run
    *  that names it stays here with one line. */
   paused?: boolean
+}
+
+/** One slot of a target that shares its slot pool with CI (Target.slot). */
+export interface SlotSpec {
+  /** The slot broker's Unix socket on the target: an absolute path. */
+  socket: string
+  /** The cpus of one slot (an integer >= 1): the scope's CPUQuota, and the run's maxWorkers. */
+  cpus: number
+  /** The memory of one slot in MiB (an integer >= 1): the scope's MemoryMax. */
+  memoryMiB: number
+}
+
+/** What neverLocal may return for the whole-suite estimate: its reason, and the run's cpu time in
+ *  seconds (the sum of its files' times). */
+export interface NeverLocalAnswer {
+  reason: string
+  cpuSeconds?: number
 }
 
 /** Where a run goes. */
@@ -104,8 +133,15 @@ export interface RemoteOptions {
    *  nothing. With a reason the run goes to a target or fails: it never takes a local slot (in the
    *  route, in the wait for a parked target, or at the wait's bound), and a run no target takes
    *  fails its start with one line. Asked for a run that could leave (like traitsFor and localOnly);
-   *  a throw fails the start. */
-  neverLocal?: (files: readonly string[]) => string | null | undefined | Promise<string | null | undefined>
+   *  a throw fails the start. `{ reason, cpuSeconds }` adds the run's cpu time, for the whole-suite
+   *  estimate on a slot target (neverLocalMaxMin); a plain reason has no estimate. */
+  neverLocal?: (files: readonly string[]) => string | NeverLocalAnswer | null | undefined | Promise<string | NeverLocalAnswer | null | undefined>
+  /** A run that never runs here does not go to a slot target whose estimate (neverLocal's
+   *  cpuSeconds / the slot's cpus + the target's setup) is over this many minutes. Default 60. */
+  neverLocalMaxMin?: number
+  /** The longest a run may hold a target's slot, in minutes: at this bound the run on the target is
+   *  stopped and is "not run". Default 90. */
+  leaseMaxMin?: number
 }
 
 /** One run on a target, as a transport gets it. */
@@ -147,12 +183,21 @@ export interface TransportResult {
   code: number
   /** The target's stdout: a tar of the result folder, and nothing else. */
   stdout: Buffer
+  /** The transport reached its LAUNCH STEP (after the push and the sync it started the run's command on the
+   *  target, or handed it to rtest): from here a stop has something to end there, the install too. */
+  launched?: boolean
 }
 
 /** How a run gets to a target and back. */
 export interface Transport {
   readonly name: string
+  /** After a Ctrl-C (the run's input closed), the far side ends the run within this many seconds;
+   *  absent when the transport cannot say. Nothing is waited for: the line says so (start.ts). */
+  readonly stopWithinS?: number
   /** Resolves when the target answers; rejects when it does not, or after `answerMs`. */
   probe(target: Target, o: { answerMs: number; signal: AbortSignal }): Promise<void>
   run(r: TransportRun): Promise<TransportResult>
+  /** A target with a `slot`: ask its slot broker for its `state` (one line), and resolve with the
+   *  answer line; reject when there is none. A transport without it never sends a slot target a run. */
+  slotState?(target: Target, o: { socket: string; answerMs: number; signal: AbortSignal }): Promise<string>
 }

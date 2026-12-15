@@ -51,9 +51,10 @@
 // config adds its SendEnv after. With the variables not there, there is nothing to send. What a run
 // on the target gets is the script's own allowlist (config.ts), set there.
 //
-// CTRL-C: the run's signal makes the transport stop the run on the target and wait for it: rtest
-// closes the session's stdin and the server stops the run's process group; the ssh transport's
-// wrapper does the same when its stdin closes.
+// CTRL-C: the run's signal closes the session's stdin, which is what tells the far side to stop
+// (rtest's server; the ssh transport's launcher, which then gives the run's process group TERM, and
+// KILL `stopWithinS` later), and the child gets TERM at once, KILL 2 s later. This side waits for
+// nothing more: no answer comes back, and the line says only what was done (start.ts).
 //
 // THE HISTORY: the run's snapshot (sendcheck.ts: the scanned tree on top of the remote branch's own
 // history, never HEAD) and the default branch's remote ref are pushed with `git push` over the
@@ -71,7 +72,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
-import { shellQuote } from './script.js'
+import { SYSTEM_PATH, shellQuote, stateProbe } from './script.js'
 import { scanOutbound } from './sendcheck.js'
 import { OWN_CONFIG, ownEnv, USER_GIT, USER_GIT_ENV, userConfigEnv, userEnv } from './store.js'
 import type { Target, Transport, TransportResult, TransportRun } from './types.js'
@@ -165,6 +166,8 @@ function scanStart(what: string, cmd: string, args: readonly string[], o: { cwd?
   const own = Object.entries(o.env ?? {}).filter(([k]) => !CHILD_ENV.includes(k))
   const parts: [string, string][] = [
     [`${what} command line`, [cmd, ...args].join('\n')],
+    // the script inside the one ssh construction, as it runs (it travels encoded)
+    [`${what} command line`, args.map(sshScriptOf).filter((x): x is string => x !== null).join('\n')],
     ['script sent on stdin', o.input?.toString('latin1') ?? ''],
     [`${what} working folder`, o.cwd ?? ''],
     [`${what} environment`, own.map(([, v]) => v ?? '').join('\n')],
@@ -207,20 +210,49 @@ function exec(
       if (o.onStderr) o.onStderr(c)
       else err += c.toString('utf8')
     })
+    // A STOP: stdin closes (the far side's cue), the child gets TERM, and KILL 2 s later. A child that
+    // exits after a stop (killed or by itself) may leave its pipes held by what it started: it counts
+    // as ended at its exit, half a second for its last bytes
+    let asked = false
+    let exited: [number | null, NodeJS.Signals | null] | null = null
+    let hard: ReturnType<typeof setTimeout> | undefined
+    let drain: ReturnType<typeof setTimeout> | undefined
+    let done = false
+    const finish = (code: number | null, sig: NodeJS.Signals | null) => {
+      if (done) return
+      done = true
+      o.signal?.removeEventListener('abort', stop)
+      clearTimeout(hard)
+      clearTimeout(drain)
+      resolve({ code: code ?? (sig === 'SIGKILL' ? 137 : 143), stdout: Buffer.concat(out), stderr: err })
+    }
+    const drainAfterExit = () => {
+      if (exited === null || drain !== undefined) return
+      const [code, sig] = exited
+      drain = setTimeout(() => {
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        finish(code, sig)
+      }, 500)
+    }
     const stop = () => {
       // closing stdin is what tells the far side to stop; then the child itself
       child.stdin?.end()
+      asked = true
+      if (exited !== null) return drainAfterExit()
       child.kill('SIGTERM')
+      hard = setTimeout(() => child.kill('SIGKILL'), 2000)
     }
     if (o.signal?.aborted) stop()
     o.signal?.addEventListener('abort', stop, { once: true })
     child.on('error', (e) => {
       err += String(e)
     })
-    child.on('close', (code, sig) => {
-      o.signal?.removeEventListener('abort', stop)
-      resolve({ code: code ?? (sig === 'SIGKILL' ? 137 : 143), stdout: Buffer.concat(out), stderr: err })
+    child.on('exit', (code, sig) => {
+      exited = [code, sig]
+      if (asked) drainAfterExit()
     })
+    child.on('close', (code, sig) => finish(code, sig))
   })
 }
 
@@ -233,10 +265,23 @@ async function sshProbe(t: Target, o: { answerMs: number; signal: AbortSignal })
   if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || `ssh exited with ${r.code}`)
 }
 
+/** A slot target's broker state (slot.ts): the state client, run on the target over ssh by the
+ *  probe (script.ts stateProbe), with the target's own PATH when its env sets one, and node kept out
+ *  of the folder of the runs (ssh) and the git cache. The answer line, or a rejection with why. */
+async function sshSlotState(t: Target, o: { socket: string; answerMs: number; signal: AbortSignal }): Promise<string> {
+  const [cmd, ...pre] = sshLine(t, o.answerMs)
+  const roots = t.transport === 'rtest' ? [t.gitDir ?? RTEST_GIT_ROOT] : [t.dir ?? SSH_RUNS, t.gitDir ?? SSH_GIT_ROOT]
+  const probe = stateProbe({ ...(t.env?.PATH === undefined ? {} : { path: t.env.PATH }), roots, socket: o.socket, ms: o.answerMs })
+  const r = await exec('ssh', cmd!, [...pre, t.host!, sshCommand(probe, walled(t))], { signal: o.signal })
+  if (o.signal.aborted) throw new Error('stopped')
+  if (r.code !== 0) throw new Error(r.stderr.trim().split('\n').pop() || `ssh exited with ${r.code}`)
+  return r.stdout.toString('utf8')
+}
+
 /** One command on the target over ssh; its stderr is kept for the reason line. */
 function sshRun(r: TransportRun, script: string): Promise<Done> {
   const [cmd, ...pre] = sshLine(r.target, r.answerMs)
-  return exec('ssh', cmd!, [...pre, r.target.host!, `bash -c ${shellQuote(script)}`], { signal: r.signal })
+  return exec('ssh', cmd!, [...pre, r.target.host!, sshCommand(script, walled(r.target))], { signal: r.signal })
 }
 
 const notReady = (r: TransportRun, why: string, code = 125): TransportResult => {
@@ -248,14 +293,93 @@ const notReady = (r: TransportRun, why: string, code = 125): TransportResult => 
  *  layout file, or an older one) may hold commits that were never scanned, and is rebuilt. */
 export const HISTORY_LAYOUT = '3'
 
+/** The system's folders the one ssh construction sets as PATH. Only this package's tests change it
+ *  (a cell puts a folder of its own first); it is no setting. */
+export const sshSeams = { systemPath: SYSTEM_PATH, stopGraceS: 15 }
+
+/** A WALLED target, one with a wrap line (every slot target has one; a slot target counts as walled even without, so a
+ *  target the config check did not see fails closed): its programs outside the wrap come only from the system's folders.
+ *  One that is not walled keeps the login session's PATH, as it always did. */
+const walled = (t: Target): boolean => t.wrap !== undefined || t.slot !== undefined
+
+/** THE ONE SHAPE OF EVERY COMMAND dvitest gives ssh (the state probe, the history setup, the push's
+ *  receive-pack, the run's launcher; rsync's far side on a walled target): `/bin/sh -c '<prelude>'
+ *  dvitest-sh`, ONE quoted word that fish and tcsh read as a POSIX shell does (no newline, no
+ *  backslash before a quote or a backslash, nothing outside the quotes but words). The prelude keeps
+ *  the session's PATH as DVT_SESSION_PATH. On a WALLED target (`walled`) it also goes to `/`, unsets
+ *  BASH_ENV and ENV and sets PATH to the system's folders, and bash runs with `--noprofile --norc`; on
+ *  any other target nothing else changes from 0.2.6 (the login folder, the session's PATH, a relative
+ *  entry of it read from there, its bash and git). Then bash runs `script`; words after it (git's
+ *  path) are its `$1`... The script travels as octal escapes for `printf`: the characters a
+ *  shell or a login shell could read otherwise never appear. */
+export function sshCommand(script: string, walled: boolean): string {
+  const run = `exec bash${walled ? ' --noprofile --norc' : ''} -c "$(printf "${printfOctal(script)}")" dvitest "$@"`
+  if (!walled) return `/bin/sh -c 'DVT_SESSION_PATH=$PATH; export DVT_SESSION_PATH; ${run}' dvitest-sh`
+  return `/bin/sh -c 'cd / || exit 125; unset BASH_ENV ENV; DVT_SESSION_PATH=$PATH; export DVT_SESSION_PATH; PATH=${sshSeams.systemPath}; export PATH; ${run}' dvitest-sh`
+}
+
+/** `s` for a `printf` format in double quotes: letters, digits and ` _.,:/=+@-` as they are (never
+ *  the first character), every other byte as `\NNN`. */
+function printfOctal(s: string): string {
+  const b = Buffer.from(s, 'utf8')
+  let out = ''
+  for (let i = 0; i < b.length; i++) {
+    const ch = String.fromCharCode(b[i]!)
+    out += i > 0 && /[A-Za-z0-9 _.,:/=+@-]/.test(ch) ? ch : `\\${b[i]!.toString(8).padStart(3, '0')}`
+  }
+  return out
+}
+
+/** The script inside an sshCommand line, or null. */
+export function sshScriptOf(line: string): string | null {
+  const m = /printf "((?:\\[0-7]{3}|[A-Za-z0-9 _.,:/=+@-])*)"/.exec(line)
+  if (m === null) return null
+  return Buffer.from(m[1]!.replace(/\\([0-7]{3})|([^\\])/g, (_x, o: string | undefined, c: string | undefined) => (o !== undefined ? String.fromCharCode(parseInt(o, 8)) : c!)), 'latin1').toString('utf8')
+}
+
+/** RUN FOLDERS GO by `rm -rf` alone: rm follows no link and changes no mode, so nothing outside the
+ *  folder changes (on one file system where `rm` can say so). What a run left that rm cannot remove (a
+ *  folder of mode 000, a read-only folder) stays, and one line names the folder; the janitor tries rm
+ *  again on a later run. */
+const RM_RUN = `rmrun() { [ -e "$1" ] || [ -L "$1" ] || return 0; local x=; if rm --one-file-system -rf -- /nonexistent-dvitest-rm 2>/dev/null; then x=--one-file-system; elif rm -x -rf -- /nonexistent-dvitest-rm 2>/dev/null; then x=-x; fi; rm -rf $x -- "$1" 2>/dev/null; { [ -e "$1" ] || [ -L "$1" ]; } || return 0; echo "dvitest: the run folder $1 could not be removed" >&2; return 1; }`
+
+/** THE PID FILE of a run folder (`<folder>.pid`, the launcher's pid), written whole: a reader sees
+ *  the old file or the new one, never a part. */
+const PID_WRITE = 'echo $$ > "$D.pid.$$" && mv -f "$D.pid.$$" "$D.pid"'
+
+/** The line `rmrun` says. */
+const RM_RUN_SAYS = 'dvitest: the run folder '
+
+/** THE TARGET'S GIT, outside any wrap (the cache's set-up, and receive-pack for the push): no hook
+ *  and no fsmonitor of the cache runs, and no system or global config is read. */
+const TARGET_GIT = 'GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c core.fsmonitor=false'
+
+/** The push's receive-pack on a target (its ssh command line holds this text), walled or not: the one
+ *  ssh construction; git adds the repository's path (`$1`; under HOME when it is relative). */
+export const targetReceivePack = (walled: boolean): string => sshCommand(`case $1 in /*) ;; *) set -- "$HOME/$1" ;; esac; ${TARGET_GIT} receive-pack "$1"`, walled)
+
+/** RSYNC'S FAR SIDE ON A WALLED TARGET: a launcher the setup (the one ssh construction) writes into
+ *  the folder of the runs, which rsync's `--rsync-path` names as ONE plain word. Not the construction
+ *  itself: openrsync splits `--rsync-path` into words as a shell would (its quotes are lost), GNU
+ *  rsync does not; a plain path reads the same to both, and to every login shell. It does what the
+ *  construction does: no BASH_ENV or ENV, the system's folders as PATH, rsync's paths relative to
+ *  HOME. A target that is not walled runs the session's `rsync`, as before. */
+const RSYNC_LAUNCHER = '.dvitest-rsync'
+const rsyncBody = (): string => `cd "$HOME" || exit 125; unset BASH_ENV ENV; PATH=${sshSeams.systemPath}; export PATH; exec rsync "$@"`
+
+/** The start of the line the setup says when a walled target's system folders lack a program. */
+const NO_SYSTEM_TOOL = 'dvitest-no-system-tool: '
+
 /** What a push from the store never does, whatever a config says: follow tags, sign, send push
  *  options, or push submodules. */
 const PUSH_CONFIG = ['-c', 'push.followTags=false', '-c', 'push.gpgSign=false', '-c', 'push.pushOption=', '-c', 'push.recurseSubmodules=no']
 
 /** Make the bare repository on the target (first use; rebuilt when its layout is older) and push
- *  the run's snapshot and the default branch. */
-async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResult | null> {
+ *  the run's snapshot and the default branch. `tools`: the programs the transport runs on the target
+ *  outside the wrap; a walled target that lacks one in its system's folders is not ready, by name. */
+async function pushHistory(r: TransportRun, tools: string[], prepare = ''): Promise<TransportResult | null> {
   const t = r.target
+  const check = walled(t) ? `m=; for p in ${tools.join(' ')}; do command -v "$p" >/dev/null 2>&1 || m="$m, $p"; done; [ -z "$m" ] || { echo "${NO_SYSTEM_TOOL}\${m#, }" >&2; exit 125; }; ` : ''
   const g = shellQuote(r.gitDir)
   // THE OBJECT FORMAT of the history (a sha256 checkout pushes sha256 objects): the repository on
   // the target is made in it, and one of the other format is made again
@@ -263,26 +387,30 @@ async function pushHistory(r: TransportRun, prepare = ''): Promise<TransportResu
   const made = await sshRun(
     r,
     [
-      `${prepare}G=${g}; case $G in /*) ;; *) G="$HOME/$G" ;; esac`,
+      `${check}${prepare}G=${g}; case $G in /*) ;; *) G="$HOME/$G" ;; esac`,
       // an older layout: its objects may hold what no scan read; a bare repository only
       `if [ -f "$G/HEAD" ] && [ -d "$G/objects" ] && [ "$(cat "$G/dvitest-layout" 2>/dev/null)" != ${HISTORY_LAYOUT} ]; then rm -rf "$G" || exit 125; fi`,
       // the other object format (an old git that cannot say counts as sha1)
       ...(r.history === null
         ? []
-        : [`if [ -d "$G/objects" ] && [ "$(git --git-dir="$G" rev-parse --show-object-format 2>/dev/null)" ${sha256 ? '!=' : '='} sha256 ]; then rm -rf "$G" || exit 125; fi`]),
+        : [`if [ -d "$G/objects" ] && [ "$(${TARGET_GIT} --git-dir="$G" rev-parse --show-object-format 2>/dev/null)" ${sha256 ? '!=' : '='} sha256 ]; then rm -rf "$G" || exit 125; fi`]),
       // the layout file first: a run that comes at the same time never sees a repository without it
       // PRIVATE, whatever the umask: the folders up to it 0700, and `--shared=0600` makes every
       // folder a later push adds 0700 too
-      `[ -d "$G/objects" ] || ( umask 077 && mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && git init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$G" )`,
+      `[ -d "$G/objects" ] || ( umask 077 && mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && ${TARGET_GIT} init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$G" )`,
     ].join('; '),
   )
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
+  // what the janitor could not remove is said
+  for (const l of made.stderr.split('\n')) if (l.startsWith(RM_RUN_SAYS)) r.onStderr(Buffer.from(`${l}\n`))
+  const lacks = made.stderr.split('\n').find((l) => l.startsWith(NO_SYSTEM_TOOL))
+  if (lacks !== undefined) return notReady(r, `${lacks.slice(NO_SYSTEM_TOOL.length)}: not in the system's folders (a target with a wrap line takes them only from there)`)
   if (made.code !== 0) return notReady(r, `the target could not make the run folder or keep the history (${made.stderr.trim().split('\n').pop() ?? made.code})`, made.code === 255 ? 255 : 125)
   if (r.history === null) return null
   const refs = [`+${r.history.head}:refs/dvitest/${r.run}/head`, ...(r.history.base === null ? [] : [`+${r.history.base.sha}:refs/dvitest/${r.run}/base`])]
   // FROM THE STORE, never the user's repository; nothing of the user's config decides what goes
   const env = ownEnv({ GIT_SSH_COMMAND: sshLine(t, r.answerMs).map(shellQuote).join(' ') }, childEnv())
-  const pushed = await exec('git push', 'git', ['--git-dir', r.history.repo, ...OWN_CONFIG, ...PUSH_CONFIG, 'push', '-q', '--no-verify', '--no-follow-tags', '--no-signed', `${t.host!}:${r.gitDir}`, ...refs], {
+  const pushed = await exec('git push', 'git', ['--git-dir', r.history.repo, ...OWN_CONFIG, ...PUSH_CONFIG, 'push', '-q', '--no-verify', '--no-follow-tags', '--no-signed', `--receive-pack=${targetReceivePack(walled(t))}`, `${t.host!}:${r.gitDir}`, ...refs], {
     env,
     signal: r.signal,
   })
@@ -295,6 +423,7 @@ export function rtestTransport(): Transport {
   return {
     name: 'rtest',
     probe: sshProbe,
+    slotState: sshSlotState,
     async run(r) {
       const t = r.target
       // rtest sends the folder that holds the staged tree (and nothing else): its run folder then
@@ -369,7 +498,7 @@ async function rtestWith(r: TransportRun, root: string, env: NodeJS.ProcessEnv):
     const list = ignored.length <= 3 ? ignored.join(', ') : `${ignored.slice(0, 3).join(', ')} and ${ignored.length - 3} more`
     return notReady(r, `rtest's git ignores a sent file in the staged copy (an ignore file that is not sent un-ignores it here), so rtest would leave it out: ${list}. Track that ignore file, or run here`)
   }
-  const early = await pushHistory(r)
+  const early = await pushHistory(r, ['git'])
   if (early !== null) return early
   // rtest sends the folder it is given (the staged list), and runs the script from the same
   // place in it as the folder it is started from
@@ -377,9 +506,18 @@ async function rtestWith(r: TransportRun, root: string, env: NodeJS.ProcessEnv):
   mkdirSync(cwd, { recursive: true })
   // the client keeps the session's stdin open while it runs: no TTY, so the server stops the
   // run when it closes (a Ctrl-C here)
+  // THE LAUNCH STEP: the run is handed to rtest (unless a Ctrl-C came first)
+  const launched = !r.signal.aborted
   const res = await exec('rtest', t.rtest ?? 'rtest', ['-H', t.host!, '-C', root, '--', r.script], { cwd, env, signal: r.signal, onStderr: r.onStderr, keepStdin: true })
-  return { code: res.code, stdout: res.stdout }
+  return { code: res.code, stdout: res.stdout, ...(launched ? { launched } : {}) }
 }
+
+/** A runs folder a walled target's set-up, rsync (`--rsync-path`, one word to every rsync and remote
+ *  shell) and launcher all read the same: absolute, or relative to HOME, of letters, digits and
+ *  _ . / , : + @ - (not starting with one of , : + @ -), with no `..` part. No `~`, `=`, `$`, space or
+ *  quote: a shell could expand or split it. */
+const PLAIN_DIR = /^\/?[A-Za-z0-9_.][A-Za-z0-9_./,:+@-]*$/
+const plainDir = (d: string): boolean => PLAIN_DIR.test(d) && !d.split('/').includes('..')
 
 /** The file that marks the default ssh runs folder as dvitest's (sshTransport). */
 const OWN_MARK = '.dvitest-runs'
@@ -388,10 +526,14 @@ export function sshTransport(): Transport {
   return {
     name: 'ssh',
     probe: sshProbe,
+    slotState: sshSlotState,
     async run(r) {
       const t = r.target
-      const base = t.dir ?? 'dv-runs'
+      const base = t.dir ?? SSH_RUNS
       const rel = r.cwd === r.top ? '.' : relative(r.top, r.cwd)
+      // A WALLED TARGET'S rsync gets the runs folder in `--rsync-path`, which one rsync splits into words
+      // as a shell would and the other does not: only a plain path reads the same to both
+      if (walled(t) && !plainDir(base)) return notReady(r, `the runs folder (dir) ${JSON.stringify(base)} is not a plain path: on a target with a wrap line it is an absolute path, or one relative to the home folder, of letters, digits and _ . / , : + @ - with no .. part`)
       // the runs folder, and THE JANITOR: a run folder whose run is gone goes (its pid is dead; or
       // it has no pid and its run id is over an hour old: the connection was lost after the sync)
       const prepare = [
@@ -411,20 +553,26 @@ export function sshTransport(): Transport {
         // the runs folder is private, whatever the umask (one an older dvitest made is closed again)
         `( umask 077 && mkdir -p "$R" ) && chmod 700 "$R" || exit 125`,
         ...(t.dir === undefined ? [`: > "$R/${OWN_MARK}" || exit 125`] : []),
+        ...(walled(t) ? [`( umask 077 && printf '%s\\n' '#!/bin/sh' ${shellQuote(rsyncBody())} > "$R/${RSYNC_LAUNCHER}.$$" && chmod 700 "$R/${RSYNC_LAUNCHER}.$$" && mv -f "$R/${RSYNC_LAUNCHER}.$$" "$R/${RSYNC_LAUNCHER}" ) || exit 125`] : []),
         'old=$(( $(date +%s) - 3600 ))',
-        `for d in "$R"/*; do [ -d "$d" ] || continue; if [ -e "$d.pid" ]; then pid=$(cat "$d.pid" 2>/dev/null); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then continue; fi; else s=\${d##*/}; s=\${s%%-*}; case $s in ''|*[!0-9]*) continue ;; esac; [ "$((s / 1000))" -lt "$old" ] || continue; fi; rm -rf "$d" "$d.pid" "$d.sh"; done`,
-        `for p in "$R"/*.pid; do [ -e "$p" ] || continue; [ -d "\${p%.pid}" ] && continue; pid=$(cat "$p" 2>/dev/null); if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$p" "\${p%.pid}.sh"; fi; done`,
+        RM_RUN,
+        // a run folder goes when its launcher is dead (its pid file names it); with no pid, or one that cannot be read,
+        // when its run id is over an hour old (the connection was lost after the sync)
+        `for d in "$R"/*; do [ -d "$d" ] || continue; pid=; [ -e "$d.pid" ] && pid=$(cat "$d.pid" 2>/dev/null); case $pid in ''|0*|*[!0-9]*) pid= ;; esac; if [ -n "$pid" ]; then kill -0 "$pid" 2>/dev/null && continue; else s=\${d##*/}; s=\${s%%-*}; case $s in ''|*[!0-9]*) continue ;; esac; [ "$((s / 1000))" -lt "$old" ] || continue; fi; rmrun "$d"; rm -f "$d.pid" "$d.sh"; done`,
+        `for p in "$R"/*.pid; do [ -e "$p" ] || continue; [ -d "\${p%.pid}" ] && continue; pid=$(cat "$p" 2>/dev/null); case $pid in ''|0*|*[!0-9]*) pid= ;; esac; if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$p" "\${p%.pid}.sh"; fi; done`,
+        // a launcher's temp pid file (PID_WRITE: `<folder>.pid.<its pid>`) goes once that pid is dead
+        `for p in "$R"/*.pid.*; do [ -f "$p" ] || continue; pid=\${p##*.pid.}; case $pid in ''|0*|*[!0-9]*) continue ;; esac; kill -0 "$pid" 2>/dev/null || rm -f "$p"; done`,
         // THE RUN FOLDER, private: the tree goes in it under the top's own name, and the run's
         // TMPDIR beside it (script.ts); both go with it at the end
         `( umask 077 && mkdir -p "$R"/${shellQuote(r.run)} ) || exit 125; `,
       ].join('; ')
-      const early = await pushHistory(r, prepare)
+      const early = await pushHistory(r, ['git', 'rsync'], prepare)
       if (early !== null) return early
       const [cmd, ...pre] = sshLine(t, r.answerMs)
       // EXACTLY THE STAGED LIST: the folder holds it and nothing else; a link stays a link (no -L)
       const name = basename(r.send.dir)
       const dest = `${t.host!}:${base}/${r.run}/${name}/`
-      const sync = await exec('rsync', 'rsync', ['-rlpt', '--delete', '-e', [cmd!, ...pre].map(shellQuote).join(' '), `${r.send.dir}/`, dest], { signal: r.signal })
+      const sync = await exec('rsync', 'rsync', ['-rlpt', '--delete', '-e', [cmd!, ...pre].map(shellQuote).join(' '), ...(walled(t) ? [`--rsync-path=${base}/${RSYNC_LAUNCHER}`] : []), `${r.send.dir}/`, dest], { signal: r.signal })
       if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }
       if (sync.code !== 0) return notReady(r, `the tree could not be sent (${sync.stderr.trim().split('\n').pop() ?? sync.code})`, 255)
       // the wrapper: the script arrives on stdin, into a file only the user can read; the run in
@@ -434,14 +582,17 @@ export function sshTransport(): Transport {
         `R=${shellQuote(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac`,
         `D="$R"/${shellQuote(r.run)}`,
         `[ -d "$D"/${shellQuote(name)} ] || { echo 'dvitest: target not ready: the tree did not arrive' >&2; exit 125; }`,
-        'echo $$ > "$D.pid"',
-        `child=''; watcher=''`,
-        `cleanup() { [ -n "$watcher" ] && kill "$watcher" 2>/dev/null; [ -n "$child" ] && kill -TERM -- "-$child" 2>/dev/null; rm -rf "$D" "$D.pid" "$D.sh"; }`,
+        // A CLOSED CONNECTION never cuts the clean-up short: SIGPIPE is ignored here (the run gets the default)
+        LAUNCH_PIPE,
+        PID_WRITE,
+        LAUNCH_VARS,
+        RM_RUN,
+        launchStop(),
+        `cleanup() { [ -n "$watcher" ] && kill "$watcher" 2>/dev/null; stopgroup; rmrun "$D"; rm -f "$D.pid" "$D.sh"; }`,
         'trap cleanup EXIT',
         `trap 'exit 130' INT TERM HUP`,
         // the script: its length in bytes, a newline, then the script
-        'IFS= read -r n || exit 125',
-        `case $n in ''|*[!0-9]*) exit 125 ;; esac`,
+        LAUNCH_HEAD,
         'mask=$(umask); umask 077; head -c "$n" > "$D.sh"; umask "$mask"',
         `[ "$(( $(wc -c < "$D.sh") ))" = "$n" ] || { echo 'dvitest: target not ready: the run script did not arrive' >&2; exit 125; }`,
         // the session's stdin, kept for the watcher: a background job without job control reads
@@ -451,20 +602,96 @@ export function sshTransport(): Transport {
         // job control only while the run starts, so it gets a process group of its own; off again
         // at once, so bash prints no job lines
         'set -m',
-        'bash "$D.sh" </dev/null &',
+        // A PLAIN RUN keeps the session's PATH (its bash too), as before: nothing of it is walled
+        // (the run gets no handle on the session's input: fd 4 is the watcher's alone)
+        '( trap - PIPE; exec env PATH="$DVT_SESSION_PATH" bash "$D.sh" ) </dev/null 4<&- &',
         'child=$!',
         'set +m',
-        `{ cat >/dev/null; kill -TERM -- "-$child" 2>/dev/null; } <&4 &`,
+        LAUNCH_WATCH,
         'watcher=$!',
         'wait "$child"; rc=$?',
         'exit "$rc"',
       ].join('\n')
       const input = Buffer.concat([Buffer.from(`${Buffer.byteLength(r.script)}\n`), Buffer.from(r.script)])
-      const res = await exec('ssh', cmd!, [...pre, t.host!, `bash -c ${shellQuote(wrapper)}`], { signal: r.signal, onStderr: r.onStderr, keepStdin: true, input })
-      return { code: res.code, stdout: res.stdout }
+      const remote = sshCommand(walled(t) ? wrapLauncher(base, r.run, name, rel) : wrapper, walled(t))
+      // THE LAUNCH STEP: the launcher starts on the target (unless a Ctrl-C came first)
+      const launched = !r.signal.aborted
+      const res = await exec('ssh', cmd!, [...pre, t.host!, remote], { signal: r.signal, onStderr: r.onStderr, keepStdin: true, input })
+      return { code: res.code, stdout: res.stdout, ...(launched ? { launched } : {}) }
+    },
+    get stopWithinS() {
+      return sshSeams.stopGraceS
     },
   }
 }
+
+/** The variables the run script of a WRAPPED target gets from the session (the launcher starts it
+ *  with nothing else): who and where the user is, the language, the temp folder, and the user's
+ *  runtime folder and bus (systemd's `--user`). The session's PATH comes as DVT_SESSION_PATH. */
+const LAUNCH_ENV = ['HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']
+
+/** THE LAUNCHER OF A WRAPPED TARGET's run (ssh): the script the one ssh construction runs. Nothing of the session steers a
+ *  program it starts: its bash and every helper come from the system's folders (the session's PATH
+ *  is kept only as DVT_SESSION_PATH, for the script's own checks), no BASH_ENV or ENV is read, and
+ *  the script runs in `/` with only LAUNCH_ENV (its one argument is the folder the run starts in).
+ *  The script is kept in a private LAUNCH FOLDER outside the folder of the runs (`/run/user/<uid>`
+ *  when it can write there, else the temp folder), which the script's wall check proves hidden in
+ *  the wrap: bash reads it while the run goes on, so nothing the run can write may hold it. The
+ *  launch folder, the run folder and its pid file go at the end, as the plain launcher's do. */
+function wrapLauncher(base: string, run: string, name: string, rel: string): string {
+  const q = shellQuote
+  const wrapper = [
+    `R=${q(base)}; case $R in /*) ;; *) R="$HOME/$R" ;; esac`,
+    `D="$R"/${q(run)}`,
+    `[ -d "$D"/${q(name)} ] || { echo 'dvitest: target not ready: the tree did not arrive' >&2; exit 125; }`,
+    LAUNCH_PIPE,
+    PID_WRITE,
+    LAUNCH_VARS,
+    "L=''",
+    RM_RUN,
+    launchStop(),
+    `cleanup() { [ -n "$watcher" ] && kill "$watcher" 2>/dev/null; stopgroup; rmrun "$D"; rm -f "$D.pid"; [ -n "$L" ] && rm -rf "$L"; }`,
+    'trap cleanup EXIT',
+    `trap 'exit 130' INT TERM HUP`,
+    'B=$(command -v bash) && case $B in /*) ;; *) false ;; esac || { echo "dvitest: target not ready: bash is not in the system\'s folders" >&2; exit 125; }',
+    'LR=/run/user/$UID; { [ -d "$LR" ] && [ -w "$LR" ]; } || LR=${TMPDIR:-/tmp}',
+    `L=$(umask 077 && mktemp -d "$LR/dvitest-launch.XXXXXX") || { L=''; echo 'dvitest: target not ready: cannot make the launch folder' >&2; exit 125; }`,
+    // the script: its length in bytes, a newline, then the script
+    LAUNCH_HEAD,
+    'head -c "$n" > "$L/run.sh"',
+    `[ "$(( $(wc -c < "$L/run.sh") ))" = "$n" ] || { echo 'dvitest: target not ready: the run script did not arrive' >&2; exit 125; }`,
+    `keep=(); for v in ${LAUNCH_ENV.join(' ')}; do [ -n "\${!v+x}" ] && keep+=("$v=\${!v}"); done`,
+    'exec 4<&0',
+    'cd / || exit 125',
+    'set -m',
+    // the run gets no handle on the session's input (fd 4 is the watcher's alone)
+    `( trap - PIPE; exec /usr/bin/env -i "\${keep[@]}" DVT_SESSION_PATH="$DVT_SESSION_PATH" DVT_LAUNCH="$L" PATH=${q(SYSTEM_PATH)} "$B" --noprofile --norc "$L/run.sh" "$D"/${q(name)}/${q(rel)} ) </dev/null 4<&- &`,
+    'child=$!',
+    'set +m',
+    LAUNCH_WATCH,
+    'watcher=$!',
+    'wait "$child"; rc=$?',
+    'exit "$rc"',
+  ].join('\n')
+  // the one ssh construction runs it: the session's PATH is kept aside, BASH_ENV and ENV are not read
+  return wrapper
+}
+
+/** THE LAUNCHERS' SHARED LINES. SIGPIPE is ignored for the launcher's whole life (a closed connection
+ *  never cuts its clean-up short); its run gets the default back (`trap - PIPE` in the subshell that
+ *  execs it). */
+const LAUNCH_PIPE = "trap '' PIPE"
+/** Every variable the launchers read, set before anything else (none comes from the session). */
+const LAUNCH_VARS = `child=''; watcher=''`
+/** The first line on stdin: the script's length in bytes. */
+const LAUNCH_HEAD = `IFS= read -r n || exit 125; case $n in ''|*[!0-9]*) exit 125 ;; esac`
+/** THE STOP of the run's process group (`stopgroup`): TERM, then KILL once `sshSeams.stopGraceS` have
+ *  passed with the group not yet empty. On a slot target the run's script stops its scope on the TERM
+ *  (systemd KILLs what is left in it after 10 s, within this bound). */
+const launchStop = (): string =>
+  `stopgroup() { [ -n "$child" ] || return 0; kill -TERM -- "-$child" 2>/dev/null || return 0; local i=0; while [ "$i" -lt ${Math.round(sshSeams.stopGraceS * 10)} ]; do kill -0 -- "-$child" 2>/dev/null || return 0; sleep 0.1; i=$((i + 1)); done; kill -KILL -- "-$child" 2>/dev/null; return 0; }`
+/** The watcher: the end of the session's stdin (a Ctrl-C there, a lost connection) stops the run's group. */
+const LAUNCH_WATCH = `{ cat >/dev/null; stopgroup; } <&4 &`
 
 /** THE REHEARSAL of a built-in transport's run of `r`, before its first start: the probe and the
  *  run, with every start scanned (`exec`) and none made, so a part that looks like a credential is
@@ -492,8 +719,14 @@ export function transportFor(t: Target): Transport {
   return t.transport === 'rtest' ? rtestTransport() : sshTransport()
 }
 
+/** The ssh transport's default runs folder (under HOME), and the folders the git caches are in by
+ *  default: under HOME on an ssh target, and rtest's cache folder. */
+const SSH_RUNS = 'dv-runs'
+const SSH_GIT_ROOT = '.dvitest/git'
+const RTEST_GIT_ROOT = '/work/caches/dvitest/git'
+
 /** Where the history of project `key` lives on target `t`. */
 export function defaultGitDir(t: Target, key: string): string {
   if (t.gitDir !== undefined) return t.gitDir
-  return t.transport === 'rtest' ? `/work/caches/dvitest/git/${key}.git` : `.dvitest/git/${key}.git`
+  return `${t.transport === 'rtest' ? RTEST_GIT_ROOT : SSH_GIT_ROOT}/${key}.git`
 }

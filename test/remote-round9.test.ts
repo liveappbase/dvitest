@@ -15,6 +15,8 @@
 // - C, EVERY SSH LINE: the probe, the history push (GIT_SSH_COMMAND), rsync's `-e`, the run, and
 //   rtest's own (RTEST_SSH) each carry ForwardAgent=no and ClearAllForwardings=yes before the
 //   user's own words. CONTROL: each of those calls was seen.
+// - ROUND 6: every ssh line (the probe, the set-up, the push, rsync, the run) works under a login
+//   shell that is not POSIX (test/support/strict-shell.sh).
 // - D, RTEST'S OWN GIT: rtest asks git which files of the folder it sends are ignored, and leaves
 //   them out (and deletes them from its mirror). Its git reads the user's config files as the send
 //   list did (GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME): an untracked file the send list holds is not
@@ -24,8 +26,9 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { sentLinks, specPath } from '../src/remote/shape.js'
+import { targetReceivePack } from '../src/remote/transports.js'
 import type { TransportRun } from '../src/remote/types.js'
-import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
+import { fakeRtest, fakeSsh, strictShell, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { freshRemote, git, outsideRoot, runRemote } from './support/remote.js'
 
@@ -230,7 +233,7 @@ describe('round 9, C: no agent and no forwarding on EVERY ssh line', () => {
     const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean)
     // CONTROL: every kind of call was seen
     expect(calls.some((c) => c.endsWith(' h true')), 'the probe').toBe(true)
-    expect(calls.some((c) => c.includes('git-receive-pack')), 'the history push').toBe(true)
+    expect(calls.some((c) => c.includes(targetReceivePack(false))), 'the history push').toBe(true)
     expect(calls.some((c) => c.includes('rsync --server')), "rsync's").toBe(true)
     expect(calls.some((c) => c.includes('trap cleanup EXIT')), 'the run').toBe(true)
     for (const c of calls) before(c, '-p 2222')
@@ -245,7 +248,7 @@ describe('round 9, C: no agent and no forwarding on EVERY ssh line', () => {
       await rtestTransport().run(request({ transport: 'rtest', ssh: [fakeSsh(), '-p', '2222'], rtest: fakeRtest() }))
     })
     const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean)
-    expect(calls.some((c) => c.includes('git-receive-pack')), 'the history push').toBe(true)
+    expect(calls.some((c) => c.includes(targetReceivePack(false))), 'the history push').toBe(true)
     const rtestSsh = readFileSync(rlog, 'utf8').split('\n').filter((l) => l.startsWith('RTEST_SSH='))
     expect(rtestSsh).toHaveLength(1)
     for (const c of [...calls, ...rtestSsh]) before(c, '-p 2222')
@@ -296,5 +299,24 @@ describe("round 9, D: rtest's own git reads the user's config files", () => {
       await rtestTransport().run({ ...r, send: { dir: stageCopy(top, ['extra.txt', 'notes.txt']), files: ['extra.txt', 'notes.txt'] } })
     })
     expect(ignored(rlog)).toEqual([''])
+  })
+})
+
+describe('round 6, P3(a): every ssh line works under a login shell that is not POSIX', () => {
+  it('the ssh transport, with a history: the probe, the setup, the push, rsync and the run', async () => {
+    const { sshTransport } = await import('../src/remote/transports.js')
+    const home = tempDir()
+    const log = join(home, 'ssh.log')
+    const r = request({ transport: 'ssh', ssh: [fakeSsh()] })
+    let err = ''
+    r.onStderr = (b: Buffer) => void (err += b.toString())
+    const res = await withFakeEnv({ FAKE_HOME: home, FAKE_SSH_LOG: log, FAKE_SSH_SHELL: strictShell() }, async () => {
+      await sshTransport().probe(r.target, { answerMs: 30_000, signal: new AbortController().signal })
+      return sshTransport().run(r)
+    })
+    expect(res.code, err).toBe(0)
+    const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean)
+    expect(calls.some((c) => c.includes(targetReceivePack(false))), 'the history push').toBe(true)
+    expect(calls.some((c) => c.includes('rsync --server') || c.includes('--server')), "rsync's").toBe(true)
   })
 })

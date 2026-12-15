@@ -1,6 +1,6 @@
 // Pins THE HISTORY PUSH NEVER READS THE USER'S REPOSITORY (review round 3), at function level: the
 // real send check and the real ssh transport, over a fake ssh that runs the far side here
-// (test/support/fake-ssh.sh), so `git push` really packs and `git-receive-pack` really receives.
+// (test/support/fake-ssh.sh), so `git push` really packs and `git receive-pack` really receives.
 // The history goes from a repository dvitest owns (in its cache folder), never from the user's:
 // - (1) an annotated tag that is not pushed, on a commit of the remote branch, with
 //   `push.followTags=true` in the user's GLOBAL and REPOSITORY config: the target's history has no
@@ -15,18 +15,25 @@
 // - THE USER'S `.git` GETS NOTHING: no new file and no ref from the send check and the push (also
 //   with `core.splitIndex=true`, which would put a `sharedindex.*` file there). CONTROL: a plain
 //   `git add` in the same repository does add files there (the listing sees a change).
+// - THE TARGET'S RECEIVE HOOKS NEVER RUN (round 3): every receive hook planted in the target's git
+//   cache, then a second send over ssh and over rtest -> no hook marker (CONTROL: a plain push to that
+//   cache runs every hook); every git call of the transport on the target, and its receive-pack, has
+//   hooks and fsmonitor off and no system or global config, from ONE construction (the string is
+//   spelled once in the source). The second send must succeed, with its own snapshot on the target,
+//   before the hooks' silence counts.
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { prepareSend } from '../src/remote/sendcheck.js'
 import type { TransportRun } from '../src/remote/types.js'
-import { fakeSsh, withFakeEnv } from './support/fake-tools.js'
+import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 
 afterAll(cleanupFixtures)
 
 const FAKE_SSH = fakeSsh()
+const FAKE_RTEST = fakeRtest()
 const id = () => Math.random().toString(16).slice(2, 10)
 const CANARY = () => ['gh', 'p_', `Tg9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0${id().slice(0, 6)}`].join('')
 const TAGGER = 'private-person@corp.example'
@@ -82,18 +89,25 @@ function globalConfig(lines: string): string {
 const GIT_DIR_ON_TARGET = '.dvitest/git/k.git'
 
 /** The send check and the ssh transport's run, as `start` makes them; the far side is FAKE_HOME. */
-async function sendOnce(dir: string, remote: string, env: Record<string, string> = {}): Promise<{ code: number; home: string; stderr: string; target: string }> {
-  const home = tempDir()
+async function sendOnce(dir: string, remote: string, env: Record<string, string> = {}, o: { home?: string; transport?: 'ssh' | 'rtest' } = {}): Promise<{ code: number; home: string; stderr: string; target: string; run: string; head: string }> {
+  const home = o.home ?? tempDir()
   const cache = tempDir()
   let stderr = ''
-  const code = await withEnv({ FAKE_HOME: home, ...env }, async () => {
-    const set = prepareSend(dir, remote, tempDir(), cache)
+  const run = `${Date.now()}-1-${id()}`
+  let head = ''
+  const code = await withEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: join(home, 'rtest.log'), ...env }, async () => {
+    // the staged copy in a folder of its own: rtest's git lists what is ignored in the folder that holds it,
+    // never the temp root other cells write into at the same time
+    const stage = join(tempDir(), 'stage')
+    mkdirSync(stage)
+    const set = prepareSend(dir, remote, stage, cache)
     expect(set.findings).toEqual([])
     expect(set.snapshot).toMatch(/^[0-9a-f]{40,64}$/)
-    const { sshTransport } = await import('../src/remote/transports.js')
+    head = set.snapshot!
+    const { rtestTransport, sshTransport } = await import('../src/remote/transports.js')
     const r = {
-      target: { name: 'box', transport: 'ssh', host: 'h', ssh: [FAKE_SSH] },
-      run: `${Date.now()}-1-${id()}`,
+      target: o.transport === 'rtest' ? { name: 'box', transport: 'rtest', host: 'h', ssh: [FAKE_SSH], rtest: FAKE_RTEST } : { name: 'box', transport: 'ssh', host: 'h', ssh: [FAKE_SSH] },
+      run,
       top: dir,
       cwd: dir,
       script: 'true',
@@ -106,9 +120,9 @@ async function sendOnce(dir: string, remote: string, env: Record<string, string>
       answerMs: 30_000,
       send: { dir: set.dir, files: set.files },
     } as unknown as TransportRun
-    return (await sshTransport().run(r)).code
+    return (await (o.transport === 'rtest' ? rtestTransport() : sshTransport()).run(r)).code
   })
-  return { code, home, stderr, target: join(home, GIT_DIR_ON_TARGET) }
+  return { code, home, stderr, target: join(home, GIT_DIR_ON_TARGET), run, head }
 }
 
 /** Every object of the repository `g`, reachable or not, as text. */
@@ -231,5 +245,58 @@ describe('round 3, P1: the history push does not read the user repository', () =
     // CONTROL: the listing sees what git writes there
     git(dir, 'add', 'a.txt')
     expect(gitState(dir).files).not.toEqual(before.files)
+  })
+})
+
+/** The hooks a push runs in the repository it pushes to. */
+const RECEIVE_HOOKS = ['pre-receive', 'update', 'post-receive', 'post-update', 'reference-transaction']
+
+/** Each of RECEIVE_HOOKS in the bare repository `g`, writing its name to `marks` when it runs. */
+function plantHooks(g: string, marks: string): void {
+  mkdirSync(join(g, 'hooks'), { recursive: true })
+  for (const h of RECEIVE_HOOKS) {
+    writeFileSync(join(g, 'hooks', h), `#!/bin/sh\ncat >/dev/null 2>&1\necho ran >> '${join(marks, h)}'\n`)
+    chmodSync(join(g, 'hooks', h), 0o755)
+  }
+}
+
+describe("round 3, P1-B: the push runs no hook of the target's git cache", () => {
+  for (const transport of ['ssh', 'rtest'] as const) {
+    it(`${transport}: a cache with every receive hook planted: no hook runs on the next run's push`, async () => {
+      const { dir, remote } = repo()
+      const first = await sendOnce(dir, remote, { GIT_CONFIG_GLOBAL: '/dev/null' }, { transport })
+      expect(existsSync(join(first.target, 'objects')), first.stderr).toBe(true)
+      const marks = tempDir()
+      plantHooks(first.target, marks)
+      writeFileSync(join(dir, 'a.txt'), `again ${id()}\n`)
+      const second = await sendOnce(dir, remote, { GIT_CONFIG_GLOBAL: '/dev/null' }, { transport, home: first.home })
+      // THE SECOND PUSH WORKED, with a snapshot of its own: only then does a silent hook mean anything
+      expect(second.stderr).not.toContain('the history push failed')
+      expect(second.head).not.toBe(first.head)
+      const pushed = execFileSync('git', ['--git-dir', first.target, 'rev-parse', `refs/dvitest/${second.run}/head`], { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } }).trim()
+      expect(pushed).toBe(second.head)
+      expect(readdirSync(marks)).toEqual([])
+    })
+  }
+  it('CONTROL: a plain push into the same cache runs them', async () => {
+    const { dir, remote } = repo()
+    const first = await sendOnce(dir, remote, { GIT_CONFIG_GLOBAL: '/dev/null' })
+    const marks = tempDir()
+    plantHooks(first.target, marks)
+    execFileSync('git', ['-C', dir, 'push', '-q', '--no-verify', first.target, 'HEAD:refs/heads/x'], { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } })
+    expect(readdirSync(marks).sort()).toEqual([...RECEIVE_HOOKS].sort())
+  })
+  it("the transport's git on the target: ONE construction, with hooks and fsmonitor off and no system or global config, in every call and in receive-pack", async () => {
+    const src = readFileSync(join(import.meta.dirname, '..', 'src', 'remote', 'transports.ts'), 'utf8')
+    expect(/^const TARGET_GIT = '([^']*)'$/m.exec(src)?.[1]).toBe('GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c core.fsmonitor=false')
+    expect(src.split('GIT_CONFIG_NOSYSTEM=1').length - 1, 'one spelling in the file').toBe(1)
+    const body = src.slice(src.indexOf('async function pushHistory('), src.indexOf('export function rtestTransport('))
+    expect(body.match(/\bgit (?:--git-dir|init|-c)/g) ?? [], 'no git of its own').toEqual([])
+    expect(body).toContain('${TARGET_GIT} --git-dir')
+    expect(body).toContain('${TARGET_GIT} init')
+    // (round 6: inside the one ssh construction, the repository's path its `$1`; walled or not, by the target)
+    expect(src).toContain('export const targetReceivePack = (walled: boolean): string => sshCommand(')
+    expect(src).toContain('${TARGET_GIT} receive-pack "$1"`, walled)')
+    expect(body).toContain('`--receive-pack=${targetReceivePack(walled(t))}`')
   })
 })
