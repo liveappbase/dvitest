@@ -99,6 +99,7 @@ import { freshE2E, INSTALL, runE2E, startE2E, writeE2EConfig, type E2ERun, type 
 import { git } from './support/remote.js'
 import { startTarget, targetImage, wanted, type E2ETarget, type Kind } from './support/targets.js'
 import { parkKey } from '../src/remote/health.js'
+import { targetReceivePack } from '../src/remote/transports.js'
 import type { Target } from '../src/remote/types.js'
 
 // the folder modes are measured under the umask most machines have
@@ -593,7 +594,7 @@ it('is quiet', async () => {
         expect(c).toContain('ConnectTimeout=9')
       }
       // the history push went through it too
-      expect(calls.some((c) => c.includes('git-receive-pack'))).toBe(true)
+      expect(calls.some((c) => c.includes(targetReceivePack(false)))).toBe(true)
       // rtest's own sync and run went through it too
       if (kind === 'rtest') {
         expect(calls.some((c) => c.includes('rtest-sync'))).toBe(true)
@@ -829,7 +830,7 @@ it('sees the diff as it is here', () => {
 
     // each ssh path before the start: the target freezes just before that ssh starts, through a
     // shared connection made first; the run moves here within the bound
-    const paths: [string, string][] = [['the history push', 'git-receive-pack'], kind === 'rtest' ? ['rtest\'s sync', 'rtest-sync'] : ['the rsync', 'rsync --server']]
+    const paths: [string, string][] = [['the history push', targetReceivePack(false)], kind === 'rtest' ? ['rtest\'s sync', 'rtest-sync'] : ['the rsync', 'rsync --server']]
     for (const [what, pattern] of paths) {
       it(`round 2, P1-C: ${what}, through a shared connection, to a target that froze: the run moves here within the bound`, async () => {
         const master = sharedMaster()
@@ -837,15 +838,20 @@ it('sees the diff as it is here', () => {
         const want = join(here, 'want')
         const paused = join(here, 'paused')
         const wrapper = join(here, 'pausessh')
+        // the pattern is matched as it is (a quoted expansion in a case pattern): the receive-pack line
+        // has quotes, `$` and backslashes of its own
+        const patternFile = join(here, 'pattern')
+        writeFileSync(patternFile, pattern)
         writeFileSync(
           wrapper,
-          `#!/bin/sh\ncase "$*" in *'${pattern}'*) if [ ! -e '${want}' ]; then : > '${want}'; i=0; while [ ! -e '${paused}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; fi ;; esac\nexec ssh "$@"\n`,
+          `#!/bin/sh\npat=$(cat '${patternFile}')\ncase "$*" in *"$pat"*) if [ ! -e '${want}' ]; then : > '${want}'; i=0; while [ ! -e '${paused}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; fi ;; esac\nexec ssh "$@"\n`,
         )
         chmodSync(wrapper, 0o755)
         const dir = fresh({ opts: { health: { answerMs: 6_000 } }, target: { ssh: [wrapper, ...master.ssh.slice(1)] } })
         const s = startE2E(dir, GREEN, {}, 90_000)
         try {
-          await until(() => existsSync(want), 120_000, `${pattern} was called`)
+          // within the cell's own time, so a pattern that never matches fails here, saying so
+          await until(() => existsSync(want), 60_000, `${what} was called (its ssh line has: ${pattern})`)
           t.pause!()
           writeFileSync(paused, '')
           const t0 = Date.now()

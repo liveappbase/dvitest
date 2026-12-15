@@ -282,7 +282,10 @@ project whose dvitest() has no targets comes first: give each project the same
 - A run that fits a target, has no free local slot and finds no healthy target (each one parked)
   waits, and one line says so. While it waits it looks again every 15 s (`health: {
   rerouteEveryMs }`): a local slot that frees is kept for the run, and a target that is no longer
-  parked takes it (one line says so). When both happen at once, the local slot wins. The run holds
+  parked takes it (one line says so). When both happen at once, the local slot wins. What one look
+  asks of the targets (their policy, their broker's state) is cut at one such interval, the local
+  slot is looked at again when it ends, and the next look comes one interval after it: a silent
+  broker is never asked back to back, and never holds back a local slot that frees. The run holds
   no local slot while it is sent. The wait shows as the queue's does: a "still waiting" line every
   `queue.heartbeatMs`, and an entry in `dvitest status` (and `status --json`) whose label ends in
   "(waits for a local slot or a target)", gone as soon as the wait ends. Ctrl-C ends the wait
@@ -348,6 +351,9 @@ project whose dvitest() has no targets comes first: give each project the same
   `DVITEST_LOCAL=1` is a person's escape: the run runs here, and one line says so,
   `dvitest: this run runs here despite neverLocal (<reason>), because DVITEST_LOCAL=1` (or, when
   `neverLocal` throws, a line that names the failure).
+  `neverLocal` may also return `{ reason, cpuSeconds }`, the run's cpu time in seconds (the sum of
+  its files' times), for the whole-suite estimate on a slot target (below, "A target that shares
+  its slots with CI"). A plain reason has no estimate.
 - THE ORDER, under `auto`: first the run is fitted to the targets (paused, `maxFiles`, the traits,
   `localOnly`); a run that fits none stays here, quietly (a `localOnly` reason, and a trait this
   machine lacks, are said). Then `preferFiles`: a big run goes to a quiet preferred target. Then the
@@ -397,9 +403,9 @@ Each field has one home:
 
 | field | home | why |
 |---|---|---|
-| `name`, `transport`, `host`, `ssh`, `rtest`, `traits`, `dir`, `gitDir`, `history`, `maxFiles`, `preferFiles`, `paused` | machine file | facts of the machine, and of this computer's access to it |
+| `name`, `transport`, `host`, `ssh`, `rtest`, `traits`, `dir`, `gitDir`, `history`, `maxFiles`, `preferFiles`, `slot`, `wrap`, `paused` | machine file | facts of the machine, and of this computer's access to it |
 | a target's `env` (fixed values) | machine file | a value that is the machine's own (rare) |
-| `install`, `requires`, `env` (names copied from here), `localOnly`, `neverLocal`, `traitsFor` | project config | how the project runs anywhere |
+| `install`, `requires`, `env` (names copied from here), `localOnly`, `neverLocal`, `neverLocalMaxMin`, `leaseMaxMin`, `traitsFor` | project config | how the project runs anywhere |
 | `targetEnv` (fixed values) | project config | a project value for every target |
 | `pathPrepend` (folders) | project config | `~/<folder>` is under the target's HOME, `<folder>` under the top of the sent tree |
 
@@ -417,7 +423,7 @@ which loads no vitest.
 
 `REMOTE_FEATURES` (from the main export) names the remote options this dvitest has
 (`machineTargets`, `maxFiles`, `traitsFor`, `localOnly`, `pathPrepend`, `targetEnv`, `preferFiles`,
-`neverLocal`), so a config
+`neverLocal`, `slot`, `wrap`, `leaseMaxMin`, `neverLocalMaxMin`), so a config
 can use one only when the installed dvitest has it. `readResolved(plugin)` is the supported read of
 what a `dvitest()` resolved: its route, each target's `name`, `maxFiles`, `paused` and `from`
 (`project` or `machine`), the machine file, and whether `install`, `traitsFor` and `localOnly` are
@@ -730,6 +736,213 @@ after dvitest() that changes which files run.
 If a vitest version ran the run here although the plugin redirected it into the merge, the row
 says `redirectFailed: true` and one line says so.
 
+### A target that shares its slots with CI
+
+A target can be a CI runner host whose slots CI jobs and dvitest runs share: ONE slot pool per
+host, through a **slot broker**, a program on the target that listens on a Unix socket and speaks
+the protocol below. The target says so with `slot`:
+
+```json
+{ "name": "box", "transport": "ssh", "host": "runner@build.example", "traits": ["linux", "x64"],
+  "slot": { "socket": "/run/example/broker.sock", "cpus": 8, "memoryMiB": 12288 },
+  "wrap": ["/usr/bin/bwrap", "--unshare-pid", "--proc", "/proc", "--die-with-parent", "--new-session", "..."] }
+```
+
+`socket` is the broker's socket on the target (an absolute path), `cpus` and `memoryMiB` the size
+of one slot there (integers of 1 or more). They are checked like `maxFiles`, in the project config
+and in the machine file. A target without `slot` is used as before. The target needs `node` on the
+PATH of a plain ssh command (or in its `env`'s `PATH`), and systemd's user instance
+(`systemd-run --user`, `systemctl --user`, found in the system's folders:
+`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`). The host's session bus and user
+manager must use path sockets (the default on systemd hosts); the sandbox shares the network, so a
+control socket in the abstract namespace is reachable from inside.
+
+- THE SANDBOX LINE, `wrap` (a list of words: a program and its arguments, none empty; in the
+  project config or the machine file): the target owner's sandbox, such as a `bwrap` command line.
+  dvitest makes no sandbox itself; the target owner writes the line. A slot target needs one: with
+  no `wrap` (or an empty one) the config refuses the target, naming it, and its script never runs
+  the project plain. A `wrap` works on a target without `slot` too. In a word, `{run}` is the run's
+  folder on the target (the folder the tree is in, an absolute path; one word however it is spelled).
+  The line's program is a path, or a name found in the system's folders above.
+- THE RULE: OUTSIDE the wrap line, the script on the target does only this:
+  - it finds its programs: each in the system's folders above, but `node` (the claim helper), which
+    comes from the target's PATH (its `env` PATH, else the session's). Each is run by the path it was
+    found at (a version manager's shim or a multi-call program reads its name), and the target is
+    not ready when its real path is in the run's folder, the folder of the runs, the git cache or the
+    state folder; a PATH with an empty or relative entry, or a folder in any of these (as spelled,
+    or as its real path), makes the target not ready too. The script leaves the run's tree at once: every program it runs outside
+    the line runs in `/` (a version manager's shim reads its working folder: `.tool-versions`,
+    `package.json`), and only the `requires` check, the install and the tests, inside the line,
+    start in the folder the run started in. The wall check's proof is 16 random bytes read with the
+    system's `head` and `od`;
+  - on an ssh target, the launcher starts the script in `/` with only the session's `HOME`, `USER`,
+    `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` (the
+    last two reach only `systemd-run` and `systemctl`, never a program in the wrap; the session's
+    PATH only for the script's own checks), bash and its helpers from the system's folders, and no
+    `BASH_ENV` or `ENV`. The script is kept in a private launch folder outside the folder of the runs
+    (`/run/user/<uid>` when it can write there, else the temp folder), which the wall check proves
+    hidden: bash reads it while the run goes on. It goes at the end. The script ignores SIGPIPE all
+    its life (a closed connection never ends it half-way: it still cleans up and says not ready);
+    what it starts in the wrap gets the default back;
+  - it makes its own state folder (0700, in `/run/user/<uid>` when it can write there, else the temp
+    folder) and reads and writes files only there;
+  - with history: the git cache's refs (the run's two, and refs of runs over a day old), with git's
+    hooks and fsmonitor off and no config but the cache's own. The push into the cache (from this
+    computer, over ssh) and its set-up run git the same way: `receive-pack` with hooks and fsmonitor
+    off and no system or global config, so no hook planted in the cache ever runs;
+  - on a slot target: it makes the scope, runs the claim in it, reads the scope's cgroup
+    (`cgroup.events`, `memory.events`), stops the scope and checks it is empty. Every `systemctl`
+    call is bounded (`timeout -k 5 10`).
+  EVERYTHING ELSE runs INSIDE the wrap line, with the run's env: the run's folders and its fresh
+  `.git` (from the git cache's objects; a `.git` already in the tree makes the target not ready), the
+  tree check, the `requires` check, the install, the tests, and the run's result (a tar of the
+  report, on the wrap's output, at most 256 MiB, the client's own bound for an entry). The script
+  never reads, runs or parses a file of the run's folder; the client reads that tar as untrusted
+  (above), and the script's own output is closed to every command in the wrap. The script unsets
+  `NODE_OPTIONS`, `NODE_PATH`, `BASH_ENV`, `ENV`, `CDPATH`, `GLOBIGNORE`, `LD_*` and `DYLD_*` for
+  itself, and removes its state folder on every path, a not-ready before the scope too.
+- WHAT THE LINE MUST BIND (bwrap words; `<the git cache>` is the target's `gitDir` as an absolute
+  path: by default `~/.dvitest/git/<key>.git` on an ssh target and `/work/caches/dvitest/git/<key>.git`
+  on an rtest target, `<key>` naming the project; a path with a space, a tab, a newline or a
+  backslash is not ready). THE LINE IS HOST CONFIG, WRITTEN TO A WHITELIST: bind only these:
+  `/usr`, `/etc` (read-only), the cgroup tree (read-only), a tmpfs `/tmp`, the git cache
+  (read-only), the folder `node` is installed in when it is not under `/usr` (read-only), the run
+  folder `{run}` (writable), and what your container setup needs. Bind nothing else: no part of the
+  home folder, `/run/user`, the folder of the runs or another run's folder. dvitest checks each item
+  it names below; a line that mounts something this list forbids is a misconfiguration, not a
+  dvitest defect. In detail: a pid namespace and a proc of its own, ending with dvitest's run
+  (`--unshare-pid --proc /proc --die-with-parent --new-session`); the run's folder writable and the
+  git cache READ-ONLY, every mount of it (no writable bind at or under it, and no writable view of
+  the same folder anywhere else, nor of a mount under it, such as its `objects` on another disk);
+  the folder `node` is in, as found on the PATH and as its real path, read-only; the system's
+  folders read-only; its own `/tmp`; and NOTHING of `/run/user/<uid>`, the broker's socket, the
+  folder of the runs (but `{run}`) or the home folder outside these. For example:
+
+  ```json
+  "wrap": ["/usr/bin/bwrap", "--unshare-pid", "--proc", "/proc", "--dev", "/dev", "--die-with-parent", "--new-session",
+           "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+           "--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup", "--tmpfs", "/tmp",
+           "--ro-bind", "<the git cache>", "<the git cache>", "--bind", "{run}", "{run}"]
+  ```
+
+  (and a read-only bind of the folder `node` is in, when it is not under `/usr`). The git cache is
+  SHARED by the target's runs: only the script, outside the line, writes it. Two runs at once do not
+  harm it: each writes only its own refs (`refs/dvitest/<run>/…`), git locks each ref while it
+  writes it, and a ref a run could not delete goes with the next run's pass over refs a day old.
+- THE WALL CHECK: before anything of the project runs (and, on a slot target, before the claim), a
+  small check runs THROUGH the wrap line, with the system's `sh`. On every target with a wrap, the
+  script's state folder must not be there, and with history the git cache must not be writable,
+  and in the line's mount table (`/proc/self/mountinfo`; one it cannot read fails) every mount
+  that holds it, sits at or under it, or shows the same folder elsewhere must be read-only. The
+  script also reads the mount table OUTSIDE the line first (one it cannot read is not ready): for
+  the mount that holds the git cache and each mount under it (a disk and a folder of it), no
+  writable mount in the line may show that folder of that disk, or one over or under it. The
+  folder `node` is in (as found, and its real path) must not be writable. The folder of the runs
+  must show nothing but the run's own folder (no other run's folder, no script or pid file beside
+  it; one it cannot list fails), and the launch folder the script is read from (below) must not be
+  there. On
+  a slot target also: the broker's socket must not be there, the user's runtime folder
+  (`/run/user/<uid>`) must show nothing at all (one that cannot be listed fails), and the run's own
+  cgroup folder (its path read in the scope, outside the line) must not be writable. Each directly
+  and through `/proc/<pid>/root` of any process the wrap can see; a `/proc` that cannot be listed,
+  or lists no process, fails. The check must answer with a random proof the script passes it: a
+  line that runs something else and exits 0 fails. Any of these: the target is not ready, with one
+  line naming what was reached, and nothing of the project runs. The check proves these paths are
+  out of reach at that moment; it cannot prove the line is a sandbox. The target owner's line must
+  be one, and the host's own isolation check proves it there. The check is BOUNDED (`timeout -k 5
+  60`): one that does not answer in 60 s is not ready, and no claim is sent. On a slot target
+  nothing but the read of the scope's cgroup and this check runs between the scope's start and the
+  claim (the broker refuses a claim from a scope older than 120 s), and a script stopped meanwhile
+  leaves no claim (the scope checks a file the script removes first, before and after the claim).
+- `pathPrepend` reaches only the install and the tests, through the wrap line.
+- THE ORDER on the target: the programs, the state folder, the old refs, the scope (a slot target),
+  the wall check, the claim (a slot target), and only then, in the wrap: the run's folders and its
+  history, the tree check, the `requires` check, the install, the tests and the result.
+
+- ADMISSION, here: before a run goes to the target, dvitest asks the broker `state` over the
+  target's transport (a small node client run there, as the script runs node: in `/`, with the
+  system's programs for its own use, and `node` from the target's PATH by the path it was found
+  at; a PATH with an empty or relative entry, or a folder in the folder of the runs or the git
+  cache, or a `node` whose real path is in one, runs nothing and the target is busy; on an rtest
+  target the probe checks only the git cache: the transport does not know rtest's runs folder). Waiters, no free slot, `off`, an answer that
+  cannot be read, or none: the target is busy for this run, exactly as a parked one is (another
+  target, the local queue, the wait, which asks again at each re-check, or a `neverLocal` failure).
+  Under `manual`, a busy `DVITEST_TARGET` runs here with one line. The state is a hint; the claim
+  is the decision. The route takes the targets IN ORDER and stops at the first that takes the run:
+  a later target is asked nothing (it is asked only when the ones before it fail before the run
+  starts). The `policy` is asked once for each target in a run, before anything is asked of the
+  target; a target it refuses is LEFT OUT of the route (neither free nor busy: never asked over its
+  transport, never waited for), and the run goes on to the next target; when it refuses every
+  target the run would go to, the run is refused. Slot targets next to each other in the list are
+  asked together, so several silent brokers cost one `answerMs`. A preferred target it refuses is never claimed:
+  the run goes to the other targets it fits, or waits for them when they are busy. In the wait, a
+  target it refuses (one that was parked when the route was chosen) leaves the wait; with none left
+  the run is refused at once. A policy that has not answered when the wait's bound ends, or at a
+  Ctrl-C, does not hold the wait. A run that runs here anyway (a `--changed` selection, no test
+  file) asks nothing: not the policy, not a target's state.
+- THE CLAIM, on the target: after the state folder, the rest of the run (the wall check, the claim
+  and the steps in the wrap) runs in `systemd-run --user --scope --unit dvt-<id>` with
+  `CPUQuota=<cpus x 100>%`, `MemoryMax=<memoryMiB>M`, `RuntimeMaxSec=<leaseMaxMin x 60 s>` and
+  `TimeoutStopSec=10s` (a process that ignores the stop is killed 10 s later), set when the scope
+  is made, before the claim. `<id>` is the run's id, lower-cased, other characters as dashes, cut to 56, and the
+  script's pid: the same string in the unit and the claim. After the wall check, a small helper in
+  the scope sends `claim <id>`, reads the answer and closes. `granted`: the install and the tests
+  run, with `--maxWorkers=<cpus>` unless the run asks fewer. `busy <word>`, no answer, or a failed
+  wall check: the scope is stopped at once, the target is not ready (the word is printed), and the
+  run moves on as from any target that is not ready.
+- THE LEASE IS THE SCOPE: the broker frees the slot when the scope is empty. So when the run ends,
+  on every path (its end, a failure, a stop, Ctrl-C here, a TERM to the script alone), dvitest
+  stops `dvt-<id>.scope` until its cgroup is empty (`populated 0` in `cgroup.events`, or the cgroup
+  gone; ten tries half a second apart, each systemd call bounded, then one line): a child the tests
+  leaked cannot hold the slot. A scope that cannot be shown empty (it stays populated, or systemd
+  and the cgroup cannot be read) says so in one line and PARKS the target on this computer, so no
+  new run goes there for `parkMs`; the run keeps the verdict its tests reported. Nothing stops a
+  granted run for a CI job.
+- THE LEASE BOUND, `leaseMaxMin` (a project option, default 90, at most 1440): a run that holds its
+  slot longer is treated as hung: systemd stops the scope itself (its `RuntimeMaxSec`, counted from
+  the scope's start), so the bound holds even when the script on the target is killed. Here the run
+  is "not run: held a slot past 90 min" (the real number), and it is admitted once more (the targets
+  in order again); not run twice, no target ran it, and it runs here (or a `neverLocal` run fails).
+  The same holds for a stop in the install. A report that came back whole keeps its own verdict, and
+  a test failure reported before the stop is RED even with no report (the target prints
+  `dvitest: failed <run>` when a test, a suite or a file fails, an import error too). A run that ends in time is never touched. A run whose connection was lost
+  (ssh's 255) or whose transport timed out is never admitted again: started, it is RED; not started,
+  it moves on. A result tar the client refuses supplies no mark at all.
+- MEMORY: a scope the kernel killed a process of for its memory (`oom_kill` above 0 in the scope's
+  `memory.events`, or the scope's result `oom-kill`) makes the run RED, in the install too, with one
+  line: "the run was killed for memory (the scope's result is oom-kill; its limit was N MiB)".
+- EVERY ATTEMPT reads the state first: a fallback target or a retry that reports waiters (or no free
+  slot) gets nothing sent.
+- THE WHOLE-SUITE ESTIMATE: when `neverLocal` returns `{ reason, cpuSeconds }`, each fitting slot
+  target gets an estimate, `cpuSeconds / cpus` plus its setup (the median `targetWaitS` of its runs
+  in the journal of the last 14 days, else 120 s). A target over `neverLocalMaxMin` (a project
+  option, default 60) does not take the run; with none left the start fails with the never-runs-here
+  line, which ends `run the whole suite in CI (push the branch)`. A target without `slot` has no
+  estimate and takes the run. With no `cpuSeconds` there is no bound, and one line says so.
+- NOT COVERED: what the install and the tests can do inside the wrap line is the line's job, not
+  dvitest's: for example, an install that appends to `~/.bashrc` or another dotfile is stopped only
+  by a line that keeps the home folder read-only (but for the run's own folder). The wall check
+  looks once, before the project runs.
+
+#### The slot broker protocol
+
+One request line per connection, one answer line; at most 256 bytes each, the request within 5 s
+of the connect. A `state` answer with a field twice, a field not below, or over 256 bytes is read as
+busy; a `claim` answer over 256 bytes is no answer. A Ctrl-C here ends a `state` read at once. A broker may limit how many connections are open.
+
+| request | answer |
+|---|---|
+| `state` | `in_use=N waiters=N dvitest_in_use=N limit=N` (or the four numbers in that order), or `off` |
+| `claim <id>` | `granted`, or `busy <word>` |
+
+`<id>` matches `[a-z0-9-]{1,64}`; the claim comes from a process in the scope `dvt-<id>.scope`,
+with the same id. The busy words are `full`, `ci-waiting`, `off`, `no-scope` (the claim is not from
+the run's scope), `no-limits` (the scope's cpu or memory limit is unset or above the slot), `held`
+(a lease for that id still holds a slot), `draining`, `starting` (the broker has just started and
+has not yet read CI's demand) and `unknown`; dvitest treats each the same. A granted
+lease lasts while the scope `dvt-<id>.scope` has a process: the broker frees the slot when it is
+empty, never on a timer.
+
 ### Failures
 
 - A target that does not answer within 30 s is parked for 10 minutes (`health: { answerMs,
@@ -759,13 +972,17 @@ says `redirectFailed: true` and one line says so.
 - A run whose exit code or report does not come back (no report, a report that does not parse,
   a report of another vitest version, a lost connection) is RED and names the target. A target
   that exits non-zero with a report that has no failure is RED too.
+- What comes back is read here as untrusted, never by a tar program: a result with an entry that
+  could reach outside its folder (a `..` part, a leading `/`, a link, a device or FIFO), an entry
+  over 256 MiB, or more than 4096 entries is refused whole, and the run is RED.
 - The transport's own status counts, also when a whole report came back: a lost connection (ssh's
   255; the target is parked) or a timeout is RED, and so is any other non-zero status when the
   run's own exit code is 0. A transport that fails with an error moves the run before it started,
   and makes it RED (naming the target) after.
-- The target's run folder is removed when the run ends. At the next start, the ssh transport
-  removes a run folder whose run is gone, and one that never started (the connection was lost
-  after the sync) once it is an hour old; rtest's own janitor does the same for rtest.
+- On an ssh target the run folder is removed (`rm -rf`) when the run ends. At the next start, the
+  ssh transport removes a run folder whose launcher is gone, and one with no readable pid file (the
+  connection was lost after the sync) once it is an hour old. On an rtest target the folders are
+  rtest's: dvitest does not remove them.
 - Here, the staged copy and the temp folders are removed on every path: a result, a red result,
   an error, Ctrl-C.
 - Every folder dvitest makes is private (mode 0700, whatever the umask), here and on the target:
@@ -775,8 +992,8 @@ says `redirectFailed: true` and one line says so.
   copied file keeps its own mode inside them. One made by an older dvitest is closed again, or
   made again (the history repository on a target). The queue folder is not: it may be shared on
   purpose (one budget for every run on the machine), and holds no copy of your files.
-- Ctrl-C closes the connection to the target, which then stops the run's processes there; this
-  process waits for its transport to end (not for the target to report back) and exits with 130.
+- Ctrl-C closes the run's input on the target and ends the connection; this process does not wait
+  for the target to report back, says what it did in one line, and exits with 130.
 
 ### Transports
 
@@ -791,7 +1008,48 @@ says `redirectFailed: true` and one line says so.
   uses the default only when it made it (it holds dvitest's mark) or a listing shows it empty: one that
   holds other files, one it cannot list, or a link, is not ready, and dvitest changes nothing in it. Its janitor removes
   a run folder there whose run is gone
-  in a process group of its own. The target needs bash, git, rsync, tar and Node.js.
+  in a process group of its own. A run folder goes at the end of its run, and through the janitor,
+  by `rm -rf` alone (on its own file system where `rm` can): dvitest changes no mode and follows no
+  link, so nothing outside the folder changes. What the run left that `rm` cannot remove (a folder of
+  mode 000, a read-only folder) stays, one line names the run folder, and the janitor tries again on
+  a later run. The target needs bash, git, rsync and tar, and Node.js: on the session's PATH,
+  or, for a target with a `wrap`, in the system's folders.
+- EVERY COMMAND dvitest gives ssh (the state probe, the history's set-up and push, the run's
+  launcher; on a target with a `wrap`, rsync's far side too) has one shape:
+  `/bin/sh -c '<script>' dvitest-sh`, one quoted word that a login shell reads as a POSIX shell
+  does, fish and tcsh too. On a target with a `wrap` it goes to `/` and reads no `BASH_ENV` or
+  `ENV`; on any other target it starts in the login folder with the session as before (a relative
+  PATH entry still reads from there).
+- WHERE THE PROGRAMS COME FROM: a target with no `wrap` (an ssh or an rtest target) runs bash, git,
+  rsync and the rest from the login session's PATH, as before. A target with a `wrap` (every slot
+  target has one) runs them only from the system's folders (`/usr/local/sbin`, `/usr/local/bin`,
+  `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`); the session's PATH is used there only to find `node`.
+  When git or rsync is not in those folders, the target is not ready, and the line names them. Its
+  rsync's far side is a small launcher the set-up writes into the folder of the runs
+  (`.dvitest-rsync`): one rsync splits `--rsync-path` into words, the other does not, and a plain
+  path reads the same to both. So on such a target `dir` must be a plain path that the set-up, rsync
+  and the launcher all read the same: an absolute path, or one relative to the home folder, of
+  letters, digits and `_ . / , : + @ -` (not starting with `, : + @ -`), with no `..` part. One with
+  `~`, `=`, a space or a quote is not ready before anything is set up, and the line names it.
+- A CTRL-C closes the run's input, and ssh gets TERM (KILL 2 s later; once it has ended, half a
+  second more for its last bytes). On the target the launcher then gives the run's process group
+  TERM, and KILL 15 s later if anything of it is left (on a slot target the run's script stops its
+  scope, which systemd ends within 10 s); then it removes the run folder. The run gets no handle on
+  that input. No answer is waited for: once the run started there, the line says `dvitest: stopped
+  here; the server ends the run on target "<name>" within 15 s` (on an rtest target, that its server
+  was asked to end the run); before the launch (during the history push, or an ssh target's sync),
+  that nothing had started there. The install counts as started. On an rtest target the launch is the
+  hand-off to the rtest client, which does the sync itself: from then on the server was asked to end
+  the run. The
+  launcher ignores SIGPIPE, so a closed connection never cuts its clean-up short; the run gets the
+  default.
+- WHAT THE INSTALL AND THE TESTS GET: on a wrapped ssh target, the session's `HOME`, `USER`,
+  `LOGNAME`, `LANG`, `LC_ALL` and `TMPDIR` (never its bus), the target's `env`, `T`, `O`, `P`,
+  `TMPDIR` (the run's own temp folder), `G` (with history), the run's PATH and, for the tests,
+  `DVITEST_ROLE`, `DVITEST_RUN` and `DVITEST_MODULES`; on a slot target also the script's own names,
+  which hold only paths and ids (`R`, `C`, `RUN`, `SID`, `S`, `SP`, `DVT_*`). On an ssh target with
+  no `wrap`, and on rtest, as before: the environment of the target's session, with the target's
+  `env` on top.
 - An object with `probe(target, { answerMs, signal })` and `run(request)` is a transport too (see
   `Transport` in the types).
 

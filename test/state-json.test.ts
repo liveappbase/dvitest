@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { enterInFlight, tryKernelLock, type InFlightTicket, type LockAnswer } from '../src/queue/index.js'
-import { REPO, tempDir } from './support/fixture.js'
+import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 import { holder, killChildren, slotFile, waiter, waitFor } from './support/queue.js'
 import { tidyQueueDir } from './support/tidy.js'
 
@@ -30,6 +30,7 @@ afterEach(() => {
 afterAll(() => {
   for (const d of made.splice(0)) tidyQueueDir(d, ['remote'])
 })
+afterAll(cleanupFixtures)
 
 const queue = (): string => {
   const q = tempDir()

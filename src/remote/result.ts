@@ -8,8 +8,13 @@
 // another run's, and is not read), and the module list must carry the run's id: a list from another
 // run is not whole.
 //
-// THE TAR IS READ HERE, not by a tar program: only plain files named `rc`, `top`, `modules` and `blob/<name>`
-// are taken, so what a target sends can never write outside the folder it is read into.
+// THE TAR IS READ HERE, not by a tar program, AND IT IS UNTRUSTED: only plain files named `rc`, `top`,
+// `modules` and `blob/<name>` are taken, so what a target sends can never write outside the folder it
+// is read into; and a tar with an entry that could reach outside it (a `..` part, a leading `/`, a
+// link, a device or FIFO, an entry over MAX_ENTRY_BYTES, more than MAX_ENTRIES entries, an entry cut
+// off, no end-of-archive block) is refused whole, and supplies nothing: not a mark either (run.ts). A target with a wrap line builds the run's tar INSIDE the wrap and its script
+// sends it as `run.tar` in its own tar (script.ts): from that inner tar only the report and the module
+// list are taken, never `rc`, `top` or a mark.
 //
 // A RESULT THAT IS NOT WHOLE IS NEVER GREEN: no report, a report that does not parse, a report of
 // another vitest version, or no exit code each makes the result unusable, and the caller turns
@@ -47,6 +52,68 @@ function octal(buf: Buffer, off: number, len: number): number {
 
 function str(buf: Buffer, off: number, len: number): string {
   return buf.toString('utf8', off, off + len).replace(/\0.*$/s, '')
+}
+
+/** A result tar's bounds: an entry's size, and the entries of one tar. */
+export const MAX_ENTRY_BYTES = 256 * 1024 * 1024
+export const MAX_ENTRIES = 4096
+const PLAIN = new Set(['0', '\0'])
+// a PAX header, a GNU long name, a global header, a folder: no file of their own
+const META = new Set(['x', 'L', 'g', '5'])
+
+/** Why a result tar is refused (an entry that could reach outside the folder it is read into, or one
+ *  over a bound), or null. */
+export function tarProblem(tar: Buffer): string | null {
+  let off = 0
+  let n = 0
+  let longName: string | null = null
+  while (off + 512 <= tar.length) {
+    const h = tar.subarray(off, off + 512)
+    // THE END is TWO zero blocks: one alone is an archive cut off there
+    if (h.every((b) => b === 0)) {
+      const next = tar.subarray(off + 512, off + 1024)
+      return next.length === 512 && next.every((b) => b === 0) ? null : 'the archive has no end'
+    }
+    if (++n > MAX_ENTRIES) return `more than ${MAX_ENTRIES} entries`
+    const size = octal(h, 124, 12)
+    if (!Number.isFinite(size) || size < 0) return 'an entry with no size'
+    const type = String.fromCharCode(h[156]!)
+    const prefix = str(h, 345, 155)
+    const name = longName ?? (prefix === '' ? str(h, 0, 100) : `${prefix}/${str(h, 0, 100)}`)
+    longName = null
+    if (size > MAX_ENTRY_BYTES) return `an entry over ${MAX_ENTRY_BYTES / 1024 / 1024} MiB (${name})`
+    if (off + 512 + size > tar.length) return `an entry cut off (${name})`
+    const body = tar.subarray(off + 512, off + 512 + size)
+    off += 512 + Math.ceil(size / 512) * 512
+    if (type === 'x') {
+      const m = /\d+ path=([^\n]*)\n/.exec(body.toString('utf8'))
+      if (m) longName = m[1]!
+      continue
+    }
+    if (type === 'L') {
+      longName = body.toString('utf8').replace(/\0.*$/s, '')
+      continue
+    }
+    if (name.startsWith('/') || name.split('/').includes('..')) return `an entry outside the result folder (${name})`
+    if (!PLAIN.has(type) && !META.has(type)) return `an entry that is not a plain file (${name})`
+  }
+  // whole entries, then no end-of-archive block: cut off (nothing at all is no entry, not a cut)
+  return tar.length === 0 ? null : 'the archive has no end'
+}
+
+/** The files of a result: its own tar's, and from the run's own tar (`run.tar`, built inside a wrap
+ *  line) only the report and the module list. A string: why the result is refused. */
+export function resultFiles(tar: Buffer): Map<string, Buffer> | string {
+  const bad = tarProblem(tar)
+  if (bad !== null) return bad
+  const files = untar(tar)
+  const inner = files.get('run.tar')
+  if (inner === undefined) return files
+  files.delete('run.tar')
+  const why = tarProblem(inner)
+  if (why !== null) return `in the run's own tar, ${why}`
+  for (const [name, body] of untar(inner)) if (name === 'modules' || name.startsWith('blob/')) files.set(name, body)
+  return files
 }
 
 /** The plain files of a ustar archive, by name (a leading `./` dropped). */
@@ -146,7 +213,8 @@ const asJson = (s: string): string => JSON.stringify(s).slice(1, -1)
 
 /** Read the result tar into `into`; the report goes to `into/blob`, paths rewritten. */
 export function readResult(tar: Buffer, into: string, localVersion: string, localTop: string, run: string): Result {
-  const files = untar(tar)
+  const files = resultFiles(tar)
+  if (typeof files === 'string') return { ok: false, why: `the result is refused: ${files}` }
   const blobs = [...files].filter(([n]) => n === `blob/${run}.json` && BLOB_NAME.test(n.slice(5)))
   if (blobs.length === 0) return { ok: false, why: 'no test report came back' }
   const rcText = files.get('rc')?.toString('utf8').trim()

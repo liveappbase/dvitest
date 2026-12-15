@@ -777,6 +777,27 @@ interface Hooked {
 }
 
 const STARTED = Symbol.for('dvitest.startedSaid')
+const FAILED = Symbol.for('dvitest.failedSaid')
+
+/** In the target role, say once that a test failed (`dvitest: failed <run>`): a slot run the lease
+ *  bound stops after it is RED, not run again (remote/run.ts). The run can only make itself RED this
+ *  way, so the line needs no proof. */
+export function sayFailed(state: string, env: NodeJS.ProcessEnv = process.env, write: (line: string) => void = (l) => process.stderr.write(l), g: Record<symbol, unknown> = globalThis as never): void {
+  if (state !== 'failed' || env.DVITEST_ROLE !== 'target' || !env.DVITEST_RUN || g[FAILED] === true) return
+  g[FAILED] = true
+  write(`dvitest: failed ${env.DVITEST_RUN}\n`)
+}
+
+/** The target role's reporter hooks that say a failure (sayFailed): a failed test case, and a failed
+ *  module or suite (an import error, a beforeAll that throws), which no test case reports. */
+export function targetSayers(env: NodeJS.ProcessEnv = process.env, write?: (line: string) => void, g?: Record<symbol, unknown>) {
+  const say = (state: string) => sayFailed(state, env, write, g)
+  return {
+    onTestCaseResult: (tc: { result: () => { state: string } }) => say(tc.result().state),
+    onTestModuleEnd: (m: { state: () => string }) => say(m.state()),
+    onTestSuiteResult: (s: { state: () => string }) => say(s.state()),
+  }
+}
 
 /** In the target role, say once that the run started (after its admission). */
 function sayStarted(): void {
@@ -836,6 +857,7 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
           sayStarted()
         },
         onTestRunEnd: (_modules: unknown, _errors: unknown, reason?: string) => run.onTestRunEnd(reason),
+        ...targetSayers(),
       })
       if (prior === undefined) {
         // ON A TARGET: THE MODULE NET (remote/modules.ts), from this main process, when vitest

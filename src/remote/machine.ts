@@ -9,8 +9,9 @@
 //
 // THE FILE HOLDS TARGETS AND NOTHING ELSE: `{ "targets": [ ... ] }`, each target with only the keys a
 // target has (name, transport rtest or ssh, host, ssh, rtest, traits, dir, gitDir, history, env,
-// maxFiles, preferFiles, paused). How a project runs (install, requires, env names, targetEnv,
-// pathPrepend, traitsFor, localOnly, neverLocal) is the project's config.
+// maxFiles, preferFiles, slot, paused). How a project runs (install, requires, env names, targetEnv,
+// pathPrepend, traitsFor, localOnly, neverLocal, neverLocalMaxMin, leaseMaxMin) is the project's
+// config.
 //
 // A BROKEN FILE IS NO FILE, said once: bad JSON, an unknown key, a bad value, anything the config
 // check refuses, a file not owned by the user, or one others may write. The run never fails for it:

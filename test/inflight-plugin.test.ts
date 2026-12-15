@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { tempDir } from './support/fixture.js'
+import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { freshRemote, runRemote } from './support/remote.js'
 import { tidyQueueDir } from './support/tidy.js'
 
@@ -20,6 +20,7 @@ const made: string[] = []
 afterAll(() => {
   for (const d of made.splice(0).toReversed()) tidyQueueDir(d, ['remote'])
 })
+afterAll(cleanupFixtures)
 
 const GREEN = ['tests/b.test.mjs', 'tests/c.test.mjs']
 const seenIn = (f: string) => (existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])

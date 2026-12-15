@@ -19,7 +19,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { QueueRun, type RunHost } from '../src/plugin.js'
 import * as queue from '../src/queue/index.js'
 import { acquireSlot, admit, HELD_ENV, type AdmitOptions, type Slot } from '../src/queue/index.js'
-import { REPO, tempDir } from './support/fixture.js'
+import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 import { holder, killChildren } from './support/queue.js'
 import { tidyQueueDir } from './support/tidy.js'
 
@@ -32,6 +32,7 @@ afterEach(() => {
 afterAll(() => {
   for (const d of made.splice(0).reverse()) tidyQueueDir(d)
 })
+afterAll(cleanupFixtures)
 
 let savedHome: string | undefined
 beforeEach(() => {

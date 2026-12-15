@@ -185,9 +185,35 @@ export function writeConfig(dir: string, spec: ConfigSpec): void {
   writeFileSync(join(dir, 'vitest.config.mjs'), lines.join('\n') + '\n')
 }
 
-/** Remove only the temp dirs this helper created. */
+/** A stop to run before the temp dirs go (a helper's processes that write into one: the fake
+ *  systemd's monitors and scopes). */
+export function onCleanup(stop: () => void): void {
+  stops.push(stop)
+}
+const stops: (() => void)[] = []
+
+/** Remove only the temp dirs this helper created: the registered stops first, then EVERY dir, each
+ *  with a few tries (a transient ENOTEMPTY); one it could not remove stays registered for the next
+ *  call, and it throws once it has tried them all. */
 export function cleanupFixtures(): void {
-  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const stop of stops.splice(0)) {
+    try {
+      stop()
+    } catch {
+      /* gone already */
+    }
+  }
+  const failed: string[] = []
+  // a copy: a dir that goes leaves the list
+  for (const dir of created.slice()) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      created.splice(created.indexOf(dir), 1)
+    } catch (e) {
+      failed.push(`${dir} (${(e as NodeJS.ErrnoException).code ?? String(e)})`)
+    }
+  }
+  if (failed.length > 0) throw new Error(`cleanupFixtures: could not remove ${failed.join(', ')}`)
 }
 
 export type Cli = 'vitest' | 'dvitest' | 'dvitest-witness'

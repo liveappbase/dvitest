@@ -30,6 +30,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import * as config from '../src/remote/config.js'
 import { fileSetProblem } from '../src/remote/result.js'
+import { targetReceivePack } from '../src/remote/transports.js'
 import type { TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
 import { cleanupFixtures, fixtureEnv, normalize, REPO, runArgs, tempDir } from './support/fixture.js'
@@ -225,7 +226,7 @@ describe('round 7, B: every child a transport starts gets a fixed environment', 
     const calls = names(log)
     // the probe, the history (two calls), the tree and the run
     expect(calls.length).toBeGreaterThanOrEqual(5)
-    expect(readFileSync(join(home, 'ssh.log'), 'utf8')).toContain('git-receive-pack')
+    expect(readFileSync(join(home, 'ssh.log'), 'utf8')).toContain(targetReceivePack(false))
     expect(readFileSync(join(home, 'ssh.log'), 'utf8')).toContain('rsync')
     check(calls)
   })

@@ -12,7 +12,7 @@ import type { Route } from './remote/types.js'
 
 /** The remote options this dvitest has, by name: a config uses one only when its installed dvitest
  *  names it here. */
-export const REMOTE_FEATURES: readonly string[] = Object.freeze(['machineTargets', 'maxFiles', 'traitsFor', 'localOnly', 'pathPrepend', 'targetEnv', 'preferFiles', 'neverLocal'])
+export const REMOTE_FEATURES: readonly string[] = Object.freeze(['machineTargets', 'maxFiles', 'traitsFor', 'localOnly', 'pathPrepend', 'targetEnv', 'preferFiles', 'neverLocal', 'slot', 'wrap', 'leaseMaxMin', 'neverLocalMaxMin'])
 
 /** What a dvitest() resolved: its route, its targets (after the machine file), and which of the
  *  project's run options are set. */
