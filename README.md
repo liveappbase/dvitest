@@ -156,15 +156,45 @@ npx dvitest targets --json --queue-dir /path/to/queue
 `{ name, kind, state, what, holder? }`: `state` is `free`, `held` or `not-measured` (the slot
 could not be looked at, for example a FIFO at its path; never read as free), and a held slot
 has `holder: { pid, alive, since, label }` (`pid` 0 when its stamp cannot be read). `waiting` is
-`{ runs, unreadable }`. With the queue off, `slots` and `waiting` are null and `offReason` says
-why. `--queue-dir` also works without `--json`.
+`{ runs, unreadable }`. Each waiting run is `{ pid, since, what, kind, tree, files?, local?,
+targets? }`: `files` is how many test files it has, `local` whether it may run on this machine and
+`targets` the names of the targets it waits for, all as known when its wait began (a target the
+policy refuses later is still named). A run in the queue (`admit()`) may run only here:
+`local: true, targets: []`. A missing field is unknown (an older dvitest writes none, and
+`admit()` without `files` writes no `files`). `targets` holds at most 64 names of at most 255
+bytes each; a longer list is not written at all, never cut. A waiting file is at most 4096 bytes:
+when the rest does not fit, `targets` is left out and `what` is cut (it ends in `…`). With the queue off, `slots` and
+`waiting` are null and `offReason` says why. `--queue-dir` also works without `--json`.
 
 `targets --json` gives `{ schema: 1, file, problem, queue: { enabled, offReason?, dir },
-unreadable, targets }`. Each target is `{ name, transport, host, traits, maxFiles, paused,
-inFlight }`, and `inFlight` lists the runs this machine has in flight on it. With the queue off,
-`inFlight` and `unreadable` are null and the reason is in `queue.offReason`. It covers only the
-machine file's targets: a run on a target that only a project config names is in `listInFlight`,
-not in this output.
+unreadable, targets }`. Each target is `{ name, transport, host, traits, maxFiles, paused, park,
+health, inFlight }`, and `inFlight` lists the runs this machine has in flight on it. `park` is null when
+the target is not parked, `{ until }` (epoch ms) while it is, and `"unknown"` when the park file
+(in `DVITEST_CACHE_DIR`, else `$XDG_CACHE_HOME/dvitest`, else `~/.cache/dvitest`) is there but
+cannot be read or is not a JSON object: never "not parked". It reads this process's cache folder:
+a run with another `DVITEST_CACHE_DIR` parks elsewhere, and a project target with the same name as
+a machine-file target may be parked under another key. The text form says `, parked (N min
+left)` or `, parked: unknown`. `health` says whether the target could take a run when a run last tried it (a status read tries
+nothing): `{ ok: true, at }` once a run started there (a probe that answers is not enough), or `{
+ok: false, at, since, reason }` when it did not answer or could not start the run (`since`: when
+this series of failures began; `reason`: a fixed text such as `no answer in 30 s`, `not ready`,
+`the slot broker did not answer` (at any read of its state), `the slot broker's answer cannot be read`,
+`the transport failed`, `the transport timed out`, `the connection was lost`, `killed for memory
+before the run started` or `held its slot past the bound before the run started`, never the
+transport's own words, so no host or address), or `"unknown"`: no try is recorded, or the file
+(`health.json`, next to the park file, by the same key) cannot be read. "unknown" is never ok.
+Nothing is recorded for a slot broker that says busy, a read or a run that dvitest itself stopped,
+or the project's own failure: how the run went (a failed test, a bad report, a memory kill after
+the run started) or an exit before the run started that is not the transport's (a config that
+throws there). A park
+ends after 10 minutes, so a target that keeps failing is parked only part of the time; `health`
+says it is still failing. The text form says `, not answering since <time> (<reason>)` for a
+target that did not answer, and `, not usable since <time> (<reason>)` for one that answered and
+could not take the run. With the queue off, `inFlight` and `unreadable` are null and the
+reason is in `queue.offReason`. It covers only the machine file's targets: a run on a target that
+only a project config names is in `listInFlight`, not in this output. `targetStates(targets, env,
+now)` from `@liveapp/dvitest/targets` gives `{ name, paused, park, health }` for any list of targets,
+from the same file and the same keys as the route.
 
 `schema` goes up on a breaking change: refuse a schema you do not know.
 
@@ -174,6 +204,32 @@ was killed writes no `holds.jsonl` row. A run that a policy refused writes one `
 with `refused: true` and the message in `refusal`, and no `holds.jsonl` row. A watch run writes
 one `admits.jsonl` row (see above) and no `holds.jsonl` row; `dvitest status` counts watch runs
 and their time on a line of their own.
+
+A `holds.jsonl` row says how the run ended, in one object of the journal's own: `dvitest: {
+result }`, where `result` is `passed`, `failed` or `interrupted`. The slot goes back when vitest
+closes; the row is written once vitest has closed, or when the process exits if that comes first,
+so the result agrees with the final exit code: a failed coverage threshold, an unhandled error or a
+globalSetup teardown that throws is `failed`. A process killed after its slot went back and before
+the row was written writes no row, as a killed run never does.
+
+When a result is recorded:
+
+- a run ended under the slot: its end (`passed`, `failed`, or `interrupted` for a run vitest
+  cancelled, `--bail`), the worst of them when one slot is shared by several runs of one start
+  (`failed` over `interrupted` over `passed`);
+- a run still going when the slot went back: `interrupted`;
+- an exit status that is not 0, also when no run ended: a signal's (Ctrl-C in `vitest run` exits
+  130 and calls no run end) is `interrupted`; any other is `failed`, except the 1 vitest sets for
+  an interrupted run, which keeps it `interrupted`.
+
+When it is absent: no run ended under the slot, none was still going and the exit status was 0
+(the fast lane given back for a normal slot while its run goes on under the normal one; a run
+stopped before it started); a row of an older dvitest; an `admit()` caller that gave no result.
+A row with no result is unknown, never passed. A remote run's row has the same object (below). The
+name `dvitest` is the journal's own only on a row that carries the object: there an `annotate`
+field named `dvitest` is dropped; on any other row it is kept. An `annotate` field is never an
+object, so a reader takes `dvitest` as the facts when it is an object, and as the user's own value
+otherwise (the TypeScript type is that union).
 
 A vitest start holds at most one slot. Through the API or the UI's rerun button, a run can start
 while another runs or waits: a run that starts during a wait joins that wait, and a run that
@@ -217,17 +273,23 @@ watch run.
 
 The queue itself is also exported, for a tool that wants to hold a slot around other work:
 `import { admit, queueConfig } from '@liveapp/dvitest/queue'`.
-`admit()` resolves an `Admission`: the slot it holds (`slot`, `index`, `fd`), `release()`, and
+`admit()` resolves an `Admission`: the slot it holds (`slot`, `index`, `fd`), `release()` (give it
+`{ result }`, one of `passed`, `failed`, `interrupted`, when you know how your work ended: it goes
+on the hold row), `releaseSlot()` (the slot goes back now; it returns the function that writes the
+hold row, for when you learn the result later), and
 `ts`, the `ts` of the row it wrote to `admits.jsonl` (that row's `pid` is `process.pid`). `ts` is
 null when no row was written: the wait was aborted, or the journal could not be written (the
 admission is otherwise the same). `<pid>@<ts>` is not unique: two admissions by one process in the
-same millisecond have the same `ts`. The entry also exports the slot lock
+same millisecond have the same `ts`. `admit({ files })` puts the file count on the waiting file.
+The entry also exports the slot lock
 (`acquireSlot`, `slotHolders`, `FAST_SLOT`), the budget (`slotBudget`, `effectiveCpus`,
 `CEILING`), the journals (`recordAdmit`, `readAdmits`, `readHolds`, `statsReport`), the waiters
 (`listWaiters`), the remote runs in flight (`listInFlight`), `statusReport`, `queueState` (what
 `status --json` prints), and `defaultQueueDir`, the folder a plain `dvitest status` reads.
 
-`listInFlight(dir)` returns `{ runs: [{ runId, target, since, files }], unreadable }`. Each remote
+`listInFlight(dir)` returns `{ runs: [{ runId, target, since, files, tree? }], unreadable }`
+(`tree`: the folder name of the tree the run came from, never a path; absent from an older
+dvitest). Each remote
 attempt holds a kernel lock on its own file in `<queue folder>/remote/` while the transport runs
 (send, install, run), so a run that dies is not listed; the next attempt removes its file. A file
 that cannot be read is counted in `unreadable`, never dropped. With the queue off no file is
@@ -720,7 +782,19 @@ here. A run on a target never goes on to another target.
 Every remote run writes ONE row here, `remote: "<target>"`, with its file count (`specs`), your
 `annotate` fields, `resultS` (from the route decision to the result here) and `targetWaitS` (from
 the hand-off to the transport until the target prints its `started` line: the send, the install and
-the wait in the target's queue), and no hold row.
+the wait in the target's queue), and no hold row. How it ended is in `dvitest: { result,
+targetRunS }`: `result` is `passed`, `failed`, `interrupted`, or `error` for a run that is RED with
+no usable report (`remoteFailed` says why); a target exit code that is not 0 with a passed report,
+or a final exit code here that is not 0 (a coverage merge that throws after the merge), is
+`failed`, but a final exit 130 here (Ctrl-C) makes it `interrupted`; on a `redirectFailed` row it is this machine's run; a merge that never reached its end
+has none. The row is written once vitest has closed. `targetRunS` is the run's own time
+on the target: from its `started` line to its `ended` line (the target prints
+`dvitest: ended <run>` after its run gave its slot back there), both as this machine received
+them, on a monotonic clock. It is display data: the lines are on stderr, which a test can also
+write, so a fake early `ended` line is overridden by the real one, but a run that dies before it
+ends leaves the fake one standing. A transport that buffers stderr (a third-party one; the built-in
+ones stream it) gives a wrong time, and a target on an older dvitest, or one whose last line was
+lost at exit, gives none: unknown.
 Your `policy` is asked for EACH target before anything is sent to it, with `ctx.target` set. A
 target it refuses gets nothing, and the next target is asked; when every target is refused, the run
 is refused (one `refused` row), and nothing leaves. On the target, the policy is asked again, as

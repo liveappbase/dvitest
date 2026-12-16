@@ -8,12 +8,23 @@
 // - the queue off (a relative folder): `enabled: false`, the reason, and null where nothing could
 //   be measured (slots, waiting, inFlight), never an empty list;
 // - a flag it does not know, or `--queue-dir` with no folder: the usage, exit 2.
+// - S1-S4 (step 4): `targets --json` says which targets are parked (`park`), read from the park file
+//   in DVITEST_CACHE_DIR: S1 a parked target has `{ until }` in the future, the other `null`, and
+//   the text form says how long; S2 an expired park is `null`; S3 `status --json` waiting runs
+//   carry `files`, `local` and `targets`; S4 a park file that is not JSON, or cannot be read (mode
+//   000), gives `"unknown"` for every target, never `null`. CONTROL for S4: no park file: `null`.
+// - S5: `targets --json` gives each target's last health check (`health`, from the health file next
+//   to the park file): a failed one `{ ok: false, at, since, reason }`, and the text form says "not
+//   answering since"; no file: "unknown". The read starts no ssh: a fake `ssh` first on PATH is never
+//   run. S6: a target that answered but could not take the run says "not usable since" with its
+//   reason; "not answering" is only for one that did not answer.
 // Needs a build (`npm run build`): the command runs dist/.
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
-import { enterInFlight, tryKernelLock, type InFlightTicket, type LockAnswer } from '../src/queue/index.js'
+import { enterInFlight, enterWaiting, tryKernelLock, type InFlightTicket, type LockAnswer } from '../src/queue/index.js'
+import { noteHealth, parkKey } from '../src/remote/health.js'
 import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 import { holder, killChildren, slotFile, waiter, waitFor } from './support/queue.js'
 import { tidyQueueDir } from './support/tidy.js'
@@ -172,10 +183,102 @@ describe('dvitest targets --json', () => {
       queue: { enabled: true, dir: q },
       unreadable: 0,
       targets: [
-        { name: 'box', transport: 'ssh', host: 'example-host', traits: ['linux'], maxFiles: 10, paused: false, inFlight: [{ runId: 'r7', target: 'box', since: 1234, files: 3 }] },
-        { name: 'other', transport: 'rtest', host: 'example-host-2', traits: [], maxFiles: null, paused: true, inFlight: [] },
+        { name: 'box', transport: 'ssh', host: 'example-host', traits: ['linux'], maxFiles: 10, paused: false, park: null, health: 'unknown', inFlight: [{ runId: 'r7', target: 'box', since: 1234, files: 3 }] },
+        { name: 'other', transport: 'rtest', host: 'example-host-2', traits: [], maxFiles: null, paused: true, park: null, health: 'unknown', inFlight: [] },
       ],
     })
+  })
+
+  const BOX = { name: 'box', transport: 'ssh', host: 'example-host' }
+  const OTHER = { name: 'other', transport: 'rtest', host: 'example-host-2' }
+  /** A cache folder whose park file has `content` (an object is written as JSON). */
+  function cache(content: unknown, mode = 0o600): string {
+    const c = tempDir()
+    const f = join(c, 'parked.json')
+    writeFileSync(f, typeof content === 'string' ? content : JSON.stringify(content))
+    chmodSync(f, mode)
+    return c
+  }
+  const parks = (c: string) => json(['targets', '--json', '--queue-dir', queue()], { DVITEST_TARGETS_FILE: machineFile(), DVITEST_CACHE_DIR: c }).body.targets.map((t: { name: string; park: unknown }) => [t.name, t.park])
+
+  it('S1: a parked target has park { until } in the future; the other null; the text form says how long', () => {
+    const until = Date.now() + 30 * 60_000
+    const c = cache({ [parkKey(BOX as never)]: until })
+    expect(parks(c)).toEqual([['box', { until }], ['other', null]])
+    const r = cli(['targets'], { DVITEST_TARGETS_FILE: machineFile(), DVITEST_CACHE_DIR: c })
+    expect(r.stdout).toMatch(/ {2}box: .*, parked \((29|30) min left\)\n/)
+    expect(r.stdout).not.toMatch(/other: .*parked/)
+  })
+
+  it('S2: an expired park reads null', () => {
+    const c = cache({ [parkKey(BOX as never)]: Date.now() - 1000, [parkKey(OTHER as never)]: 5 })
+    expect(parks(c)).toEqual([['box', null], ['other', null]])
+  })
+
+  it('S3: status --json waiting runs carry files, local and targets', async () => {
+    const q = queue()
+    const t = enterWaiting(q, { since: 1000, what: 'a routed run', kind: 'vitest', tree: 'tree-1', files: 5, local: false, targets: ['box-a'] })
+    expect(t).not.toBeNull()
+    const h = await holder('dvitest', q, { budget: 1, label: 'a big run' })
+    const w = waiter(q, 1, false, 3_600_000, 'a queued run')
+    await waitFor(() => w.out().includes('waiting for a slot'), 10_000, 'the waiter to wait')
+    const { body } = json(['status', '--json', '--queue-dir', q])
+    t!.leave()
+    expect(h.answer.held).toBe(true)
+    expect(body.waiting.runs).toEqual([
+      expect.objectContaining({ what: 'a routed run', files: 5, local: false, targets: ['box-a'] }),
+      expect.objectContaining({ pid: w.pid, what: 'a queued run', local: true, targets: [] }),
+    ])
+    expect('files' in body.waiting.runs[1], 'the waiter gave no file count').toBe(false)
+  })
+
+  it('S4: a park file that is not JSON: every target unknown', () => {
+    expect(parks(cache('{ nope'))).toEqual([['box', 'unknown'], ['other', 'unknown']])
+    const r = cli(['targets'], { DVITEST_TARGETS_FILE: machineFile(), DVITEST_CACHE_DIR: cache('{ nope') })
+    expect(r.stdout).toMatch(/ {2}box: .*, parked: unknown\n/)
+  })
+
+  it('S4: a park file that is a JSON list: every target unknown', () => {
+    expect(parks(cache([1, 2]))).toEqual([['box', 'unknown'], ['other', 'unknown']])
+  })
+
+  it.skipIf(process.getuid?.() === 0)('S4: a park file that cannot be read (mode 000): every target unknown', () => {
+    expect(parks(cache({}, 0o000))).toEqual([['box', 'unknown'], ['other', 'unknown']])
+  })
+
+  it('CONTROL S4: no park file: every target null', () => {
+    expect(parks(tempDir())).toEqual([['box', null], ['other', null]])
+  })
+
+  it('S5: health from the health file; the text says "not answering since"; no file: unknown; no ssh is run', () => {
+    const c = tempDir()
+    noteHealth(c, parkKey(BOX as never), false, Date.UTC(2026, 0, 2, 3, 4, 5), 'no answer in 30 s')
+    const stub = tempDir()
+    const witness = join(stub, 'ran')
+    writeFileSync(join(stub, 'ssh'), `#!/bin/sh\necho x > '${witness}'\nexit 255\n`)
+    chmodSync(join(stub, 'ssh'), 0o755)
+    const env = { DVITEST_TARGETS_FILE: machineFile(), DVITEST_CACHE_DIR: c, PATH: `${stub}:${process.env.PATH}` }
+    const { body } = json(['targets', '--json', '--queue-dir', queue()], env)
+    const at = new Date(Date.UTC(2026, 0, 2, 3, 4, 5)).toISOString()
+    expect(body.targets.map((t: { name: string; health: unknown }) => [t.name, t.health])).toEqual([
+      ['box', { ok: false, at, since: at, reason: 'no answer in 30 s' }],
+      ['other', 'unknown'],
+    ])
+    const r = cli(['targets'], env)
+    expect(r.stdout).toContain(`  box: ssh to example-host`)
+    expect(r.stdout).toMatch(new RegExp(` {2}box: .*, not answering since ${at.replace(/[.]/g, '\\.')} \\(no answer in 30 s\\)\n`))
+    expect(r.stdout).not.toMatch(/other: .*not answering/)
+    expect(existsSync(witness), 'no ssh was run').toBe(false)
+    expect(json(['targets', '--json', '--queue-dir', queue()], { DVITEST_TARGETS_FILE: machineFile(), DVITEST_CACHE_DIR: tempDir() }).body.targets.map((t: { health: unknown }) => t.health)).toEqual(['unknown', 'unknown'])
+  })
+
+  it('S6: not ready says "not usable since"; no answer says "not answering since"', () => {
+    const c = tempDir()
+    noteHealth(c, parkKey(BOX as never), false, 1_000, 'not ready')
+    noteHealth(c, parkKey(OTHER as never), false, 1_000, 'no answer in 30 s')
+    const r = cli(['targets'], { DVITEST_TARGETS_FILE: machineFile(), DVITEST_CACHE_DIR: c })
+    expect(r.stdout).toMatch(/ {2}box: .*, not usable since 1970-01-01T00:00:01\.000Z \(not ready\)\n/)
+    expect(r.stdout).toMatch(/ {2}other: .*, not answering since 1970-01-01T00:00:01\.000Z \(no answer in 30 s\)\n/)
   })
 
   it('the queue off: inFlight is null, with the reason', () => {

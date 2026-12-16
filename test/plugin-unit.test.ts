@@ -16,8 +16,9 @@
 // seam is bounded: an async annotate is awaited, and an annotate or a policy that never answers
 // is cut after the seam bound, the run admitted and the error kind journaled (review P3-2).
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
-import { QueueRun, type QueuePluginOptions, type RunDeps, type RunHost, type SeamContext, type WorkerTracker } from '../src/plugin.js'
+import { QueueRun, sayEnded, type QueuePluginOptions, type RunDeps, type RunHost, type SeamContext, type WorkerTracker } from '../src/plugin.js'
 import { acquireSlot, HELD_ENV, readAdmits, readHolds, type Slot } from '../src/queue/index.js'
+import { queueConfig } from '../src/queue/config.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { probe, sleep, slotFile } from './support/queue.js'
 
@@ -356,5 +357,366 @@ describe('P3-2: the seam is bounded', () => {
     expect(row.policyError).toBeUndefined()
     expect(h.lines).toEqual([])
     h.run.close()
+  })
+})
+
+// THE RUN RESULT ON THE HOLD ROW (step 4): what the plugin gives its slot's release. A fake queue
+// module records each release's argument; its admit gives the fast lane to a small run and a
+// normal slot to a big one, and a big run's admission waits for `gate` when one is set.
+// - P1 one run that ended failed -> { result: 'failed' }; CONTROL passed.
+// - P2 worst of the runs of one hold: failed > interrupted > passed.
+// - P3 an unhandled error with reason passed -> failed; CONTROL dangerouslyIgnoreUnhandledErrors.
+// - P4 a hold in which no run ended and none was left going (the fast lane given back while its run
+//   goes on under the normal slot) -> no result.
+// - P5 THE EXIT STATUS at the last release: a passed run with exit code 1 (a coverage threshold)
+//   -> failed; 130 or another signal's code (Ctrl-C in `vitest run`: no run end) -> interrupted;
+//   CONTROL exit 0 -> passed. An interrupted run with vitest's own exit code 1 stays interrupted
+//   (P5c); with status 2 it is failed (P5d: the excuse is for 1 only).
+// - P6 THE SWAP: the fast-lane release gets the runs that ended under it, and the normal hold
+//   starts afresh.
+// - P7 UNFINISHED: a run still going at the release -> interrupted; CONTROL every run ended.
+// - W5 in the target role, `dvitest: ended <run>` comes once, AFTER the release returned, and only
+//   when `started` was said; the whole order of a close and a second close is release, ended.
+// - P8 THE ROW WAITS FOR VITEST TO HAVE CLOSED: the slot goes back at close, and the row is written
+//   once the close promise resolves, with the exit status then (a teardown that threw sets 1 after
+//   the onClose hooks): failed; CONTROL 0: passed. P8b the exit hook first: the row is written then,
+//   with its code, once.
+// - A1 the local wait gives admit() the run's file count (12, and 2 on the fast lane).
+// - P9 a remote row after a merge that passed: exit 130 (Ctrl-C) gives "interrupted", as a hold row
+//   does; CONTROL exit 1 gives "failed".
+describe('the run result given to the release (step 4)', () => {
+  type End = { result?: string } | undefined
+  /** A fake queue module: each admission's release records its argument (`undefined` for none). */
+  function fakeQueue(o: { gate?: Promise<void>; order?: string[] } = {}) {
+    const released: { slot: string; end: End }[] = []
+    const opts: Record<string, unknown>[] = []
+    const mod = {
+      admit: async (a: { small?: boolean }) => {
+        opts.push(a as Record<string, unknown>)
+        const slot = a.small === true ? 'fast' : 'normal'
+        if (slot === 'normal' && o.gate !== undefined) await o.gate
+        let freed = false
+        let done = false
+        // the slot goes back ('release' in the order), and the row is written once
+        const free = () => {
+          if (freed) return
+          freed = true
+          o.order?.push('release')
+        }
+        const write = (end?: End) => {
+          if (done) return
+          done = true
+          released.push({ slot, end })
+        }
+        return {
+          bypassed: false,
+          aborted: false,
+          waitedMs: 0,
+          slot,
+          index: slot === 'fast' ? -1 : 0,
+          fd: -1,
+          ts: null,
+          release: (end?: End) => {
+            free()
+            write(end)
+          },
+          releaseSlot: () => {
+            free()
+            return write
+          },
+        }
+      },
+    }
+    return { released, opts, loadQueue: async () => mod as never }
+  }
+
+  /** Run `fn` with process.exitCode set to `code`, and put the old value back. */
+  async function withExit(code: number | undefined, fn: () => Promise<void> | void): Promise<void> {
+    const saved = process.exitCode
+    process.exitCode = code
+    try {
+      await fn()
+    } finally {
+      process.exitCode = saved
+    }
+  }
+
+  const results = (r: { released: { slot: string; end: End }[] }) => r.released.map((x) => [x.slot, x.end?.result])
+
+  it('P1: one run that ended failed -> failed; CONTROL passed -> passed', async () => {
+    for (const reason of ['failed', 'passed']) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(0, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunEnd(reason, [])
+        h.run.close()
+      })
+      expect(results(q), reason).toEqual([['normal', reason]])
+    }
+  })
+
+  it('P2: the worst of the runs of one hold', async () => {
+    for (const [ends, worst] of [[['passed', 'failed'], 'failed'], [['failed', 'passed'], 'failed'], [['passed', 'interrupted'], 'interrupted'], [['interrupted', 'failed'], 'failed']] as const) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(0, async () => {
+        for (const reason of ends) {
+          await h.run.onTestRunStart(spec(12))
+          await h.run.onTestRunEnd(reason, [])
+        }
+        h.run.close()
+      })
+      expect(results(q), ends.join(' then ')).toEqual([['normal', worst]])
+    }
+  })
+
+  it('P3: an unhandled error with reason passed -> failed; CONTROL dangerouslyIgnoreUnhandledErrors -> passed', async () => {
+    for (const [ignore, want] of [[false, 'failed'], [true, 'passed']] as const) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      ;(h.run as unknown as { host: { config: Record<string, unknown> } }).host.config.dangerouslyIgnoreUnhandledErrors = ignore
+      await withExit(0, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunEnd('passed', [new Error('unhandled')])
+        h.run.close()
+      })
+      expect(results(q), `ignore ${ignore}`).toEqual([['normal', want]])
+    }
+  })
+
+  it('P4: the fast lane given back while its run goes on: no result for that hold', async () => {
+    let open = () => {}
+    const q = fakeQueue({ gate: new Promise<void>((r) => (open = r)) })
+    const h = harness({ loadQueue: q.loadQueue })
+    await withExit(0, async () => {
+      await h.run.onTestRunStart(spec(2))
+      const big = h.run.onTestRunStart(spec(12))
+      open()
+      await big
+      expect(results(q), 'the fast lane went back with no run ended under it').toEqual([['fast', undefined]])
+      expect(q.released[0]!.end, 'no argument at all').toBeUndefined()
+      await h.run.onTestRunEnd('passed', [])
+      await h.run.onTestRunEnd('passed', [])
+      h.run.close()
+    })
+    expect(results(q)).toEqual([['fast', undefined], ['normal', 'passed']])
+  })
+
+  it('P5: a passed run and exit code 1 (a coverage threshold) -> failed; CONTROL exit 0 -> passed', async () => {
+    for (const [code, want] of [[1, 'failed'], [0, 'passed'], [undefined, 'passed']] as const) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(undefined, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunEnd('passed', [])
+        process.exitCode = code
+        h.run.close()
+      })
+      expect(results(q), `exit ${code}`).toEqual([['normal', want]])
+    }
+  })
+
+  it('P5b: exit status 130 (Ctrl-C) or 143 (SIGTERM) at close from the exit hook -> interrupted, with or without a run end', async () => {
+    for (const code of [130, 143]) {
+      for (const ended of [false, true]) {
+        const q = fakeQueue()
+        const h = harness({ loadQueue: q.loadQueue })
+        await withExit(0, async () => {
+          await h.run.onTestRunStart(spec(12))
+          if (ended) await h.run.onTestRunEnd('passed', [])
+          h.run.close(code)
+        })
+        expect(results(q), `exit ${code}, ended ${ended}`).toEqual([['normal', 'interrupted']])
+      }
+    }
+  })
+
+  it('CONTROL P5b: exit status 0 from the exit hook, the run ended passed -> passed; 1 -> failed', async () => {
+    for (const [code, want] of [[0, 'passed'], [1, 'failed']] as const) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(undefined, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunEnd('passed', [])
+        h.run.close(code)
+      })
+      expect(results(q), `exit ${code}`).toEqual([['normal', want]])
+    }
+  })
+
+  it('P5c: an interrupted run (--bail) with the exit code 1 vitest sets for it stays interrupted; a failed one stays failed', async () => {
+    for (const [reason, want] of [['interrupted', 'interrupted'], ['failed', 'failed']] as const) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(1, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunEnd(reason, [])
+        h.run.close()
+      })
+      expect(results(q), reason).toEqual([['normal', want]])
+    }
+  })
+
+  it('P5d: the --bail excuse is for status 1 only: an interrupted run with status 2 -> failed; CONTROL status 1 -> interrupted', async () => {
+    for (const [status, want] of [[2, 'failed'], [1, 'interrupted']] as const) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(status, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunEnd('interrupted', [])
+        h.run.close()
+      })
+      expect(results(q), `status ${status}`).toEqual([['normal', want]])
+    }
+  })
+
+  it('P8: THE ROW WAITS FOR VITEST TO HAVE CLOSED: the slot goes back at close, the result is read once it has (a teardown error sets 1 after the onClose hooks)', async () => {
+    for (const [later, want] of [[1, 'failed'], [0, 'passed']] as const) {
+      const order: string[] = []
+      const q = fakeQueue({ order })
+      const h = harness({ loadQueue: q.loadQueue })
+      let closed = () => {}
+      const settled = new Promise<void>((r) => (closed = r))
+      await withExit(0, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunEnd('passed', [])
+        h.run.close(undefined, settled)
+        expect(order, 'the slot is back at close').toEqual(['release'])
+        expect(q.released, 'no row before vitest has closed').toEqual([])
+        process.exitCode = later
+        closed()
+        await settled
+        await new Promise((r) => setImmediate(r))
+      })
+      expect(results(q), `exit ${later}`).toEqual([['normal', want]])
+    }
+  })
+
+  it('P8b: the exit hook before vitest has closed: the row is written then, with the exit status, once', async () => {
+    const q = fakeQueue()
+    const h = harness({ loadQueue: q.loadQueue })
+    let closed = () => {}
+    const settled = new Promise<void>((r) => (closed = r))
+    await withExit(0, async () => {
+      await h.run.onTestRunStart(spec(12))
+      await h.run.onTestRunEnd('passed', [])
+      h.run.close(undefined, settled)
+      h.run.close(1)
+      expect(results(q)).toEqual([['normal', 'failed']])
+      closed()
+      await settled
+      await new Promise((r) => setImmediate(r))
+    })
+    expect(results(q)).toEqual([['normal', 'failed']])
+  })
+
+  it('A1: the local wait gives admit the run\'s file count (the waiting file says it)', async () => {
+    for (const n of [12, 2]) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(0, async () => {
+        await h.run.onTestRunStart(spec(n))
+        h.run.close()
+      })
+      expect(q.opts.map((o) => o.files), `${n} files`).toEqual([n])
+    }
+  })
+
+  it('P6: THE SWAP: a small run ended failed under the fast lane: the fast release gets failed, the normal hold starts afresh', async () => {
+    let open = () => {}
+    const q = fakeQueue({ gate: new Promise<void>((r) => (open = r)) })
+    const h = harness({ loadQueue: q.loadQueue })
+    await withExit(0, async () => {
+      await h.run.onTestRunStart(spec(2))
+      const big = h.run.onTestRunStart(spec(12))
+      await h.run.onTestRunEnd('failed', [])
+      open()
+      await big
+      await h.run.onTestRunEnd('passed', [])
+      h.run.close()
+    })
+    expect(results(q)).toEqual([['fast', 'failed'], ['normal', 'passed']])
+  })
+
+  it('CONTROL P6: a small run that ended passed before the swap: passed, then passed', async () => {
+    let open = () => {}
+    const q = fakeQueue({ gate: new Promise<void>((r) => (open = r)) })
+    const h = harness({ loadQueue: q.loadQueue })
+    await withExit(0, async () => {
+      await h.run.onTestRunStart(spec(2))
+      const big = h.run.onTestRunStart(spec(12))
+      await h.run.onTestRunEnd('passed', [])
+      open()
+      await big
+      await h.run.onTestRunEnd('passed', [])
+      h.run.close()
+    })
+    expect(results(q)).toEqual([['fast', 'passed'], ['normal', 'passed']])
+  })
+
+  it('P7: two runs started, one ended, exit 0: interrupted; CONTROL both ended: passed', async () => {
+    for (const [ends, want] of [[1, 'interrupted'], [2, 'passed']] as const) {
+      const q = fakeQueue()
+      const h = harness({ loadQueue: q.loadQueue })
+      await withExit(0, async () => {
+        await h.run.onTestRunStart(spec(12))
+        await h.run.onTestRunStart(spec(12))
+        for (let i = 0; i < ends; i++) await h.run.onTestRunEnd('passed', [])
+        h.run.close()
+      })
+      expect(results(q), `${ends} ended`).toEqual([['normal', want]])
+    }
+  })
+
+  it('a run that went to a target: no hold, so no release (the remote row carries its result)', async () => {
+    const q = fakeQueue()
+    const h = harness({ loadQueue: q.loadQueue })
+    h.run.markRemote({ target: 'box', resultMs: 1, rc: 0, fields: {}, cfg: null })
+    await h.run.onTestRunStart(spec(12))
+    await h.run.onTestRunEnd('passed', [])
+    h.run.close()
+    expect(q.released).toEqual([])
+  })
+
+  it('P9: a remote row after a merge that passed: exit 130 -> interrupted; CONTROL exit 1 -> failed', async () => {
+    for (const [code, want] of [[130, 'interrupted'], [1, 'failed']] as const) {
+      const h = harness()
+      const dir = tempDir()
+      h.run.markRemote({ target: 'box', resultMs: 1, rc: 0, fields: {}, cfg: queueConfig({ dir, budget: 1 }, {}) })
+      await withExit(0, async () => {
+        await h.run.onTestRunEnd('passed', [])
+        h.run.close(code)
+      })
+      expect(readAdmits(dir, 0).map((a) => a.dvitest), `exit ${code}`).toEqual([{ result: want }])
+    }
+  })
+
+  it('W5: `ended` is said after the release has returned, once, also when closed twice', async () => {
+    const order: string[] = []
+    const q = fakeQueue({ order })
+    const h = harness({ loadQueue: q.loadQueue, sayEnded: () => order.push('ended') } as Partial<RunDeps>)
+    await withExit(0, async () => {
+      await h.run.onTestRunStart(spec(12))
+      await h.run.onTestRunEnd('passed', [])
+      h.run.close()
+      h.run.close(0)
+    })
+    expect(order).toEqual(['release', 'ended'])
+  })
+
+  it('W5: sayEnded writes once, in the target role, after `started` was said; CONTROL no started, or not the target role: nothing', () => {
+    const STARTED = Symbol.for('dvitest.startedSaid')
+    const env = { DVITEST_ROLE: 'target', DVITEST_RUN: 'r9' }
+    const out: string[] = []
+    const g: Record<symbol, unknown> = { [STARTED]: true }
+    sayEnded(env, (l) => out.push(l), g)
+    sayEnded(env, (l) => out.push(l), g)
+    expect(out).toEqual(['dvitest: ended r9\n'])
+    const none: string[] = []
+    sayEnded(env, (l) => none.push(l), {})
+    sayEnded({ DVITEST_RUN: 'r9' }, (l) => none.push(l), { [STARTED]: true })
+    sayEnded({ DVITEST_ROLE: 'target' }, (l) => none.push(l), { [STARTED]: true })
+    expect(none).toEqual([])
   })
 })

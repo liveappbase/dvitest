@@ -12,6 +12,16 @@
 // FIRST and only then renamed into place. A temporary file is removed only when its lock is free
 // AND it is older than a minute.
 //
+// WHERE THE RUN MAY GO, AS KNOWN AT THE WAIT'S START: its file count (`files`), whether it may run on
+// this machine (`local`) and the targets it waits for (`targets`). The file is written once, so a
+// change during the wait (a target the policy refuses later) is not in it. ONE BOUND for the writer
+// and the reader: at most TARGETS_MAX names, each at most NAME_MAX_BYTES in UTF-8, in a label of at
+// most LABEL_MAX bytes (the read size). A writer whose list breaks a bound writes NO `targets` (never
+// a cut list, which would claim fewer targets than there are); a reader drops a field that is not
+// of its type and keeps the waiter. A missing field is unknown: an older dvitest writes none. A
+// `what` that would take the label past LABEL_MAX is cut (after `targets` is dropped), so the
+// waiter is still listed.
+//
 // It NEVER FAILS A RUN: every failure here answers null or lists less.
 import { lstatSync, mkdirSync, readSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -21,6 +31,8 @@ import { probeKernelLock, tryKernelLock } from './kernel-lock.js'
 export const WAITING_DIR = 'waiting'
 const TEMP_MAX_AGE_MS = 60_000
 const LABEL_MAX = 4096
+const TARGETS_MAX = 64
+const NAME_MAX_BYTES = 255
 
 export interface Waiter {
   pid: number
@@ -29,6 +41,33 @@ export interface Waiter {
   what: string
   kind: string
   tree: string
+  /** How many test files the run has. */
+  files?: number
+  /** Whether the run may run on this machine. */
+  local?: boolean
+  /** The targets the run waits for (names), at the wait's start. */
+  targets?: string[]
+}
+
+/** A list of target names inside the bounds, or null. */
+const boundedTargets = (v: unknown): string[] | null =>
+  Array.isArray(v) && v.length <= TARGETS_MAX && v.every((x) => typeof x === 'string' && Buffer.byteLength(x, 'utf8') <= NAME_MAX_BYTES) ? (v as string[]) : null
+
+/** The label's text, ALWAYS within LABEL_MAX bytes when the rest allows: the waiter's fields with
+ *  `targets` when everything fits; else without `targets`, and `what` cut (marked `…`) until it fits. */
+function labelText(w: Waiter): string {
+  const head = (what: string) => ({ pid: w.pid, since: w.since, what, kind: w.kind, tree: w.tree, ...(w.files === undefined ? {} : { files: w.files }), ...(w.local === undefined ? {} : { local: w.local }) })
+  const fits = (text: string) => Buffer.byteLength(text, 'utf8') <= LABEL_MAX
+  const kept = boundedTargets(w.targets)
+  if (kept !== null) {
+    const text = `${JSON.stringify({ ...head(w.what), targets: kept })}\n`
+    if (fits(text)) return text
+  }
+  const chars = Array.from(w.what)
+  for (let keep = chars.length; ; keep = Math.floor((keep * 3) / 4)) {
+    const text = `${JSON.stringify(head(keep === chars.length ? w.what : `${chars.slice(0, keep).join('')}…`))}\n`
+    if (fits(text) || keep === 0) return text
+  }
 }
 
 export interface WaiterTicket {
@@ -55,7 +94,7 @@ export function enterWaiting(dir: string, w: Omit<Waiter, 'pid'>): WaiterTicket 
   const a = tryKernelLock(temp, { create: true, mode: 0o600 })
   if (a.kind !== 'held') return null
   try {
-    writeSync(a.fd, `${JSON.stringify({ pid: process.pid, since: w.since, what: w.what, kind: w.kind, tree: w.tree })}\n`, 0)
+    writeSync(a.fd, labelText({ ...w, pid: process.pid }), 0)
     renameSync(temp, final)
   } catch {
     try {
@@ -147,12 +186,16 @@ function parseLabel(raw: string): Waiter | null {
     const v = JSON.parse(raw) as Partial<Waiter> | null
     if (v === null || typeof v !== 'object') return null
     if (typeof v.pid !== 'number' || typeof v.since !== 'number') return null
+    const targets = boundedTargets(v.targets)
     return {
       pid: v.pid,
       since: v.since,
       what: typeof v.what === 'string' ? v.what : '',
       kind: typeof v.kind === 'string' ? v.kind : '',
       tree: typeof v.tree === 'string' ? v.tree : '',
+      ...(Number.isSafeInteger(v.files) && v.files! >= 0 ? { files: v.files } : {}),
+      ...(typeof v.local === 'boolean' ? { local: v.local } : {}),
+      ...(targets === null ? {} : { targets }),
     }
   } catch {
     return null

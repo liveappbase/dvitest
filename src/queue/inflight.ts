@@ -9,6 +9,10 @@
 // (waiters.ts), the file is locked under a temporary name FIRST and only then renamed into place,
 // so the next attempt may sweep every file whose lock is free. The reader never writes.
 //
+// THE TREE: the run's folder NAME (never a path), as the remote row names it. A reader keeps a tree
+// only as a string of at most 255 characters with no `/`; a missing tree is unknown (an older dvitest
+// writes none). The file is written once: a start mark that comes later is not in it.
+//
 // IT NEVER CHANGES A RUN: every failure here answers null or lists less, and is never thrown.
 import { lstatSync, mkdirSync, readSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -26,7 +30,12 @@ export interface InFlight {
   since: number
   /** How many test files the run sends. */
   files: number
+  /** The tree the run came from: a folder NAME, never a path. */
+  tree?: string
 }
+
+/** A tree name a reader keeps: a string of at most 255 characters with no `/`. */
+const treeOk = (v: unknown): v is string => typeof v === 'string' && v.length <= 255 && !v.includes('/')
 
 export interface InFlightTicket {
   /** Remove the file, then drop the lock. It may be called twice. */
@@ -52,7 +61,7 @@ export function enterInFlight(dir: string, f: InFlight): InFlightTicket | null {
   const a = tryKernelLock(temp, { create: true, mode: 0o600 })
   if (a.kind !== 'held') return null
   try {
-    writeSync(a.fd, `${JSON.stringify({ runId: f.runId, target: f.target, since: f.since, files: f.files })}\n`, 0)
+    writeSync(a.fd, `${JSON.stringify({ runId: f.runId, target: f.target, since: f.since, files: f.files, ...(f.tree === undefined ? {} : { tree: f.tree }) })}\n`, 0)
     renameSync(temp, final)
   } catch {
     try {
@@ -144,7 +153,7 @@ function parseLabel(raw: string): InFlight | null {
     const v = JSON.parse(raw) as Partial<InFlight> | null
     if (v === null || typeof v !== 'object') return null
     if (typeof v.runId !== 'string' || typeof v.target !== 'string' || typeof v.since !== 'number' || typeof v.files !== 'number') return null
-    return { runId: v.runId, target: v.target, since: v.since, files: v.files }
+    return { runId: v.runId, target: v.target, since: v.since, files: v.files, ...(treeOk(v.tree) ? { tree: v.tree } : {}) }
   } catch {
     return null
   }

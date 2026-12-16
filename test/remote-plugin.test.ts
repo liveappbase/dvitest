@@ -30,6 +30,16 @@
 // - cell 12b, AUTO: with every local slot held the run goes away; CONTROL: with one free it stays
 //   here and the transport is never called.
 // - cell 14: a mutant in the fixture's test is RED on the target; reverted, GREEN.
+// - X1-X6 (step 4): the one remote row says how the run ended, in `dvitest`: X1 a whole green run is
+//   `passed`, with `targetRunS` (the run's own time on the target, from its `started` line to its
+//   `ended` line) above 0 and below `resultS`; X2 the fixture's failing test is `failed`; X3 a
+//   garbled report is `error`, with `remoteFailed`; X4 exit code 1 with a green report is `failed`;
+//   X5 a run vitest also ran here (`redirectFailed`) carries this machine's result. X1 and X2 are
+//   each other's control, X1 is X4's. X6 the attempt in flight names the run's tree (the folder
+//   name). X7 the coverage provider's merge hook throws after the merge's end: exit 1 and ONE remote
+//   row, "failed"; CONTROL: the same provider, its merge fine: exit 0, "passed".
+// - HX the route keeps its check of the target next to the park file (health.json): a probe that
+//   fails records `ok: false` with a fixed reason; a later run whose probe answers records `ok: true`.
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
@@ -401,5 +411,105 @@ describe('cell 14: a mutant on the target', () => {
     const green = await runRemote(dir, { args: GREEN })
     expect(green.code, green.output).toBe(0)
     expect(transportCalls(dir)).toEqual(['probe t1', 'run t1', 'probe t1', 'run t1'])
+  })
+})
+
+/** On this machine only, coverage with a custom provider whose merge hook throws when DVT_COV_MERGE
+ *  is `throw` (vitest calls it after the merge's run end, and exits 1 when it throws). */
+const COVERAGE_MERGE = `{ name: 'coverage-merge', configureVitest({ vitest }) {
+    if (process.env.DVITEST_ROLE === 'target') return
+    vitest.config.coverage = { ...vitest.config.coverage, enabled: true, provider: 'custom', customProviderModule: vitest.config.root + '/out.cov-provider.mjs' }
+  } },`
+const COVERAGE_PROVIDER = `export default {
+  getProvider() {
+    let options
+    return {
+      name: 'merge-witness',
+      initialize(ctx) { options = ctx.config.coverage },
+      resolveOptions() { return options },
+      clean() {},
+      onAfterSuiteRun() {},
+      generateCoverage() { return {} },
+      reportCoverage() {},
+      mergeReports() { if (process.env.DVT_COV_MERGE === 'throw') throw new Error('the coverage merge failed') },
+    }
+  },
+}
+`
+
+describe('X1-X6: the remote row says how the run ended', () => {
+  const row = (r: { admits: any[] }) => r.admits.find((a) => a.remote === 't1')
+
+  it('X1: a whole green run: passed, with the run time on the target above 0 and below resultS', async () => {
+    const r = await runRemote(freshRemote(), { args: GREEN })
+    expect(r.code, r.output).toBe(0)
+    const a = row(r)
+    expect(a.dvitest.result).toBe('passed')
+    expect(a.dvitest.targetRunS).toBeGreaterThan(0)
+    expect(a.dvitest.targetRunS).toBeLessThan(a.resultS)
+    expect(Object.keys(a.dvitest).sort()).toEqual(['result', 'targetRunS'])
+  })
+
+  it('X2: the failing test of the fixture: failed', async () => {
+    const r = await runRemote(freshRemote(), { args: ['tests/a.test.mjs'] })
+    expect(r.code).toBe(1)
+    expect(row(r).dvitest).toMatchObject({ result: 'failed', targetRunS: expect.any(Number) })
+  })
+
+  it('X3: a garbled report: error, with remoteFailed', async () => {
+    const r = await runRemote(freshRemote(), { args: GREEN, env: { DVT_FAKE_T1: 'garble' } })
+    expect(r.code).not.toBe(0)
+    const a = row(r)
+    expect(a.dvitest.result).toBe('error')
+    expect(typeof a.remoteFailed).toBe('string')
+  })
+
+  it('X7: the coverage merge hook throws after the merge ended: exit 1, one remote row "failed"; CONTROL merge fine: "passed"', async () => {
+    for (const [mode, code, want] of [['throw', 1, 'failed'], ['ok', 0, 'passed']] as const) {
+      const dir = freshRemote({ plugins: COVERAGE_MERGE })
+      writeFileSync(join(dir, 'out.cov-provider.mjs'), COVERAGE_PROVIDER)
+      const r = await runRemote(dir, { args: GREEN, env: { DVT_COV_MERGE: mode } })
+      expect(r.code, r.output).toBe(code)
+      if (mode === 'throw') expect(r.output).toContain('the coverage merge failed')
+      const rows = r.admits.filter((a) => a.remote === 't1')
+      expect(rows, mode).toHaveLength(1)
+      expect(rows[0].dvitest.result, mode).toBe(want)
+    }
+  })
+
+  it('HX: a failed check is kept in health.json next to the park file; a later good check clears it', async () => {
+    const dir = freshRemote()
+    const file = join(dir, 'target-cache', 'health.json')
+    const entries = () => Object.values(JSON.parse(readFileSync(file, 'utf8')) as Record<string, { ok: boolean; reason?: string }>)
+    const bad = await runRemote(dir, { args: GREEN, env: { DVT_FAKE_T1: 'refuse' } })
+    expect(bad.calls).toEqual(['probe t1'])
+    expect(entries()).toEqual([expect.objectContaining({ ok: false, reason: 'the check failed' })])
+    writeFileSync(join(dir, 'target-cache', 'parked.json'), '{}\n')
+    const good = await runRemote(dir, { args: GREEN })
+    expect(good.code, good.output).toBe(0)
+    expect(entries()).toEqual([expect.objectContaining({ ok: true })])
+  })
+
+  it('X4: exit code 1 with a green report: failed', async () => {
+    const r = await runRemote(freshRemote(), { args: GREEN, env: { DVT_FAKE_T1: 'rc1-green' } })
+    expect(r.code).not.toBe(0)
+    const a = row(r)
+    expect(a.remoteFailed).toBeUndefined()
+    expect(a.dvitest.result).toBe('failed')
+  })
+
+  it("X5: a run vitest also ran here (redirectFailed): this machine's result", async () => {
+    const r = await runRemote(freshRemote({ unredirect: true }), { args: GREEN })
+    expect(r.code, r.output).toBe(0)
+    expect(row(r)).toMatchObject({ redirectFailed: true, dvitest: { result: 'passed' } })
+  })
+
+  it("X6: the attempt in flight names the run's tree, the folder name", async () => {
+    const dir = freshRemote()
+    const out = join(dir, 'out.inflight')
+    const r = await runRemote(dir, { args: GREEN, env: { DVT_FAKE_INFLIGHT: JSON.stringify({ out, dirs: { here: join(dir, 'queue') } }) } })
+    expect(r.code, r.output).toBe(0)
+    const seen = read(out).split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    expect(seen).toEqual([{ here: { runs: [expect.objectContaining({ target: 't1', tree: basename(dir) })], unreadable: 0 } }])
   })
 })

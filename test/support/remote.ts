@@ -38,6 +38,8 @@ export interface RemoteSpec {
   seam?: boolean
   /** Add a plugin that undoes the redirect into the merge, as a vitest that ignored it would. */
   unredirect?: boolean
+  /** Source of more plugins, put after dvitest's (each followed by a comma). */
+  plugins?: string
 }
 
 export const git = (dir: string, ...a: string[]): string =>
@@ -72,7 +74,7 @@ import { localTransport } from ${url('local-transport.mjs')}
 import { seam } from ${url('seam.mjs')}
 const t = (name) => ({ name, transport: localTransport(), ...${target} })
 export default defineConfig({
-  plugins: [witnessPlugin({ ...${JSON.stringify(spec.opts ?? {})}${spec.seam ? ', ...seam' : ''}, targets: [${names}] }), ${unredirect}],
+  plugins: [witnessPlugin({ ...${JSON.stringify(spec.opts ?? {})}${spec.seam ? ', ...seam' : ''}, targets: [${names}] }), ${unredirect}${spec.plugins ?? ''}],
   test: { ...base },
 })
 `,

@@ -16,7 +16,10 @@
 //
 // WHEN IT RELEASES. At `vitest.onClose` (or at process exit): onTestRunEnd comes before the global
 // teardown and before the workers have exited, so a release there would let the next run in while
-// this one still uses the machine.
+// this one still uses the machine. The slot goes back there; its hold row (and a remote run's row)
+// is written once vitest has closed, or at the exit hook if that comes first, because vitest sets
+// the exit status after its onClose hooks (a teardown that threw) and after a merge's end (a coverage
+// merge that threw). A process killed in between frees its slot and writes no row.
 //
 // THE HOLDER is the vitest main process: the lock lives as long as it does, and its death (a
 // Ctrl-C, a SIGKILL) frees the slot at once.
@@ -72,14 +75,28 @@
 // writes ONE row, `remote: <target>`, when the merge ends; the merge end also checks that vitest
 // did merge (no globalSetup ran, no worker started), and says so when it did not. In the target
 // role (DVITEST_ROLE=target), the run prints `dvitest: started <run>` once it is admitted: the
-// sending side moves a run to another target only before that line.
+// sending side moves a run to another target only before that line; and `dvitest: ended <run>` once
+// at close, AFTER its slot was given back, so the sending side can time the run there.
+//
+// HOW THE RUN ENDED goes on the hold row (`dvitest.result`, given to the slot's release). PER HOLD:
+// the worst of the runs that ended while the slot was held (failed > interrupted > passed; an
+// unhandled error is a failure unless the config ignores them). The fast lane given back at the swap
+// to a normal slot takes the runs that ended under it (none: no result), and the normal hold starts
+// afresh; the count of runs started and not ended carries over. At the LAST release (close) a run
+// still going is `interrupted`, and the exit status is folded in, because vitest sets it after the
+// run's end (a failed coverage threshold): 130 or another signal's code (Ctrl-C in `vitest run`
+// exits with no run end at all) is `interrupted`, any other non-zero status `failed`, except the 1
+// vitest itself sets for an interrupted run (status 1 only). A remote run's row gets the merge's
+// result the same way (a target exit code that is not 0 with a passed report, or a final exit
+// status that is not 0, is `failed`).
+import { constants as osConstants } from 'node:os'
 import type { TestSpecification } from 'vitest/node'
 import type { Admission } from './queue/admit.js'
 import type { Slot } from './queue/lock.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
 import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
-import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields } from './queue/record.js'
+import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields, type RunResult } from './queue/record.js'
 import { checkRemoteOptions } from './remote/config.js'
 import { writeModules } from './remote/modules.js'
 import { routeStart } from './remote/start.js'
@@ -154,7 +171,7 @@ export interface WorkerTracker {
 }
 
 export interface RunHost {
-  config: { watch: boolean }
+  config: { watch: boolean; dangerouslyIgnoreUnhandledErrors?: boolean }
 }
 
 export type QueueModule = typeof import('./queue/index.js')
@@ -170,6 +187,8 @@ export interface RunDeps {
   seamMs: number
   /** The admission's clock. */
   now: () => number
+  /** In the target role, says `dvitest: ended <run>` (sayEnded); called at close, after the release. */
+  sayEnded: () => void
 }
 
 const TRACKER = Symbol.for('dvitest.workers')
@@ -293,12 +312,33 @@ export interface RemoteMark {
   rc: number
   /** The route rule that sent the run (preferFiles, neverLocal), for the row. */
   routedBy?: string
+  /** The run's own time on the target, from its `started` line to its `ended` line (run.ts). */
+  runMs?: number
   fields: Fields
   cfg: QueueConfig | null
   written: boolean
+  /** The merge's end, once seen (or at close, with no reason): what the row's result is read from. */
+  end?: { reason?: string; errors?: readonly unknown[]; redirectFailed: boolean }
 }
 
 const WATCH_LINE = `dvitest: watch mode is not queued — each run gets at most ${FAST_WORKERS} workers`
+
+/** How a run of this machine ended (`error` is a remote run's only). */
+type Ended = Exclude<RunResult, 'error'>
+const RANK: Record<Ended, number> = { passed: 0, interrupted: 1, failed: 2 }
+/** The worse of two results (failed > interrupted > passed); null is none. */
+const worse = (a: Ended | null, b: Ended | null): Ended | null => (a === null ? b : b === null ? a : RANK[b] > RANK[a] ? b : a)
+
+/** An exit status as a number: an unset one is 0, one that is not a number is 1 (a failure). */
+function exitStatus(code: unknown): number {
+  if (code === undefined || code === null) return 0
+  const n = Number(code)
+  return Number.isInteger(n) ? n : 1
+}
+
+const SIGNALS = new Set<number>(Object.values(osConstants.signals))
+/** 128 + a signal's number: the status of a run a signal stopped (Ctrl-C: 130). */
+const bySignal = (n: number): boolean => n > 128 && SIGNALS.has(n - 128)
 
 /** The admission of one START of a vitest instance: its runs, and its watch runs. */
 export class QueueRun {
@@ -332,6 +372,10 @@ export class QueueRun {
   /** When the route began this run's wait: the first admission counts its wait from there. */
   private since: number | null = null
   private readonly closing = new AbortController()
+  /** Runs of this start that started (run mode, past the policy) and have not ended. */
+  private runsOpen = 0
+  /** The worst end of the runs that ended while the current slot was held. */
+  private holdWorst: Ended | null = null
 
   constructor(
     private readonly host: RunHost,
@@ -345,6 +389,7 @@ export class QueueRun {
       loadQueue: deps.loadQueue ?? (() => import('./queue/index.js')),
       seamMs: deps.seamMs ?? SEAM_MS,
       now: deps.now ?? Date.now,
+      sayEnded: deps.sayEnded ?? (() => sayEnded()),
     }
     this.startedBase = this.deps.tracker.started
   }
@@ -395,6 +440,8 @@ export class QueueRun {
     // queue module and the nested-run check, so no setting gets a run past a refusal
     await this.decide(specs, ctx, fields)
     if (this.closed) return
+    // the run goes on: it ends in onTestRunEnd (a run still going at the release is unfinished)
+    this.runsOpen += 1
     // a nested cap holds no slot, so no release undoes it: a run that holds no slot starts from
     // the projects' own worker counts
     if (this.held === null) this.uncap()
@@ -518,12 +565,13 @@ export class QueueRun {
    * The end of a remote run's merge. THE REDIRECT IS CHECKED: in a merge no globalSetup runs and no
    * worker starts; if either happened, vitest ran the run here (it ignored the redirect), and the
    * row and one line say so. A target that exited non-zero with a report that has no failure is RED.
+   * The row is written later (writeRemote), when the exit status is final.
    */
-  private finishRemote(reason?: string): void {
+  private endRemote(reason?: string, errors?: readonly unknown[]): void {
     const m = this.remote
-    if (m === null || m.written) return
-    m.written = true
+    if (m === null || m.end !== undefined) return
     const redirectFailed = this.deps.globalSetupRan() || this.deps.tracker.started > this.startedBase
+    m.end = { ...(reason === undefined ? {} : { reason }), ...(errors === undefined ? {} : { errors }), redirectFailed }
     if (redirectFailed) {
       this.deps.out(
         `dvitest: the remote result was not used — vitest ran this run here as well (no slot was taken here). The result above is this machine's. Please report it with your vitest version.`,
@@ -532,9 +580,36 @@ export class QueueRun {
       process.exitCode = 1
       this.deps.out(`dvitest: target "${m.target}" exited with code ${m.rc}, but its report has no failure — the run is RED`)
     }
-    if (m.cfg?.enabled === true) {
-      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }) }, ...(m.routedBy === undefined ? {} : { routedBy: m.routedBy }), fields: m.fields })
+  }
+
+  /** The remote run's ONE row, with how it ended: the merge's end (on a redirectFailed row, this
+   *  machine's run), made `failed` by a target exit code that is not 0 with a passed report or by a
+   *  final exit status that is not 0 (a coverage merge that threw after the end), `interrupted` by a
+   *  signal's status (Ctrl-C); none when the merge never reached its end. */
+  private writeRemote(code: number | undefined): void {
+    const m = this.remote
+    if (m === null || m.written) return
+    m.written = true
+    this.endRemote()
+    const end = m.end!
+    let result: Ended | null = null
+    if (end.reason !== undefined) {
+      result = this.endOf(end.reason, end.errors)
+      const status = exitStatus(code ?? process.exitCode)
+      // a signal's status (Ctrl-C: 130) is interrupted, as on a hold row; any other is failed
+      if (result === 'passed') result = !end.redirectFailed && m.rc !== 0 ? 'failed' : status === 0 ? 'passed' : bySignal(status) ? 'interrupted' : 'failed'
     }
+    if (m.cfg?.enabled === true) {
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed: end.redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }), ...(result === null ? {} : { result }), ...(m.runMs === undefined ? {} : { runMs: m.runMs }) }, ...(m.routedBy === undefined ? {} : { routedBy: m.routedBy }), fields: m.fields })
+    }
+  }
+
+  /** How one run ended: vitest's reason, made `failed` by an unhandled error (unless the config
+   *  ignores them); null for a reason it does not know. */
+  private endOf(reason: string | undefined, errors: readonly unknown[] | undefined): Ended | null {
+    const r: Ended | null = reason === 'passed' || reason === 'failed' || reason === 'interrupted' ? reason : null
+    const unhandled = (errors?.length ?? 0) > 0 && this.host.config.dangerouslyIgnoreUnhandledErrors !== true
+    return unhandled ? worse(r, 'failed') : r
   }
 
   /** A watch run: capped, unqueued, journaled at its end, and never asked to the policy. */
@@ -683,6 +758,7 @@ export class QueueRun {
       pollMs: cfg.pollMs,
       ...(cfg.statusCommand === undefined ? {} : { statusCommand: cfg.statusCommand }),
       small: ctx.small,
+      files: ctx.files,
       fields,
       label: `vitest ${process.argv.slice(2).join(' ')}`.trim(),
       onLine: (l) => this.deps.out(l),
@@ -695,13 +771,17 @@ export class QueueRun {
       return
     }
     const fast = this.held
+    // THE RESULT IS PER HOLD: the runs that ended so far belong to the slot held until now
+    const ended = this.holdWorst
+    this.holdWorst = null
     this.held = a
     if (a.slot !== 'fast') this.uncap()
     // the workers, and any run they start, see that a slot is held for them, and which kind
     holders().add(this)
     setMarker()
-    // a run that is not small has its normal slot: the fast lane goes back now
-    if (fast !== null) fast.release()
+    // a run that is not small has its normal slot: the fast lane goes back now, with the runs that
+    // ended under it (a run still going goes on under the normal slot)
+    if (fast !== null) fast.release(ended === null ? undefined : { result: ended })
   }
 
   /** The kind of slot this QueueRun holds; null when none. */
@@ -727,11 +807,17 @@ export class QueueRun {
     this.capped.clear()
   }
 
-  async onTestRunEnd(reason?: string): Promise<void> {
-    if (this.remote !== null) return this.finishRemote(reason)
-    // run mode: nothing here; the slot goes back at close, after the teardown and the workers
+  async onTestRunEnd(reason?: string, errors?: readonly unknown[]): Promise<void> {
+    if (this.remote !== null) return this.endRemote(reason, errors)
     const r = this.watchRuns.shift()
-    if (r === undefined) return
+    if (r === undefined) {
+      // run mode: the slot goes back at close, after the teardown and the workers; the run's end
+      // is counted, and folded into the hold's result
+      if (this.host.config.watch === true) return
+      this.runsOpen = Math.max(0, this.runsOpen - 1)
+      this.holdWorst = worse(this.holdWorst, this.endOf(reason, errors))
+      return
+    }
     const end = Date.now()
     // a run that started while another ran waited for that one's end: time it from there
     const from = Math.max(r.at, this.lastWatchEnd)
@@ -739,32 +825,79 @@ export class QueueRun {
     if (r.cfg?.enabled === true) recordWatch(r.cfg.dir, r.cfg.budget, r.inherited ? 'vitest:inherited' : 'vitest', r.at, end - from, r.fields)
   }
 
-  /** The end of this start: the wait in flight is aborted, and the slot given back. */
-  close(): void {
+  /**
+   * The end of this start: the wait in flight is aborted, and the slot given back at once. THE ROWS
+   * WAIT FOR THE FINAL EXIT STATUS: vitest sets it after its onClose hooks (a globalSetup teardown
+   * that throws) or after the merge's end (a coverage merge that throws), so the hold row and the
+   * remote row are written when `settled` resolves (vitest has closed), or at once when the exit hook
+   * closes with `code`, or when there is nothing to wait for. A second close (the exit hook after
+   * onClose) writes what still waits, with its code, and does nothing else.
+   */
+  close(code?: number, settled?: PromiseLike<unknown>): void {
+    if (this.closed) return this.settle(code)
     // a merge that never reached its end (it threw) still writes its row
-    this.finishRemote()
+    this.endRemote()
     this.closed = true
     this.closing.abort()
     this.pending?.ctl.abort()
     this.dropKept()
-    this.release()
+    const hold = this.release()
+    this.unwritten = (c) => {
+      this.unwritten = null
+      hold?.(c)
+      this.writeRemote(c)
+    }
+    // ON A TARGET: the run ended there once its slot is back (the sending side times it)
+    this.deps.sayEnded()
+    if (code !== undefined || typeof settled?.then !== 'function') return this.settle(code)
+    settled.then(
+      () => this.settle(undefined),
+      () => this.settle(undefined),
+    )
   }
 
-  private release(): void {
+  /** The rows that still wait (close), written with the exit status `code` (else process.exitCode). */
+  private unwritten: ((code: number | undefined) => void) | null = null
+  private settle(code: number | undefined): void {
+    this.unwritten?.(code)
+  }
+
+  /** The hold's result at its last release: its runs' worst, a run still going, the exit status. */
+  private lastResult(code: number | undefined): Ended | null {
+    let r = this.holdWorst
+    if (this.runsOpen > 0) r = worse(r, 'interrupted')
+    const status = exitStatus(code ?? process.exitCode)
+    if (status !== 0) {
+      if (bySignal(status)) r = worse(r, 'interrupted')
+      // vitest sets 1 for an interrupted run (--bail): that 1 does not make the run a failure
+      else if (!(status === 1 && this.holdWorst === 'interrupted')) r = worse(r, 'failed')
+    }
+    return r
+  }
+
+  /** Gives the slot back now; returns the hold row's writer, which takes the final exit status. */
+  private release(): ((code: number | undefined) => void) | null {
     const held = this.held
-    if (held === null) return
+    if (held === null) return null
     this.held = null
     this.uncap()
     holders().delete(this)
     // the marker goes with the last holder of this process, and follows what the others hold
     setMarker()
-    held.release()
+    const write = held.releaseSlot()
+    return (code) => {
+      const result = this.lastResult(code)
+      write(result === null ? undefined : { result })
+    }
   }
 }
 
 interface VitestLike extends RunHost {
   config: { watch: boolean; reporters: unknown[] }
   onClose: (fn: () => void) => void
+  /** Inside an onClose hook: the close in progress (vitest caches it), which ends once the exit
+   *  status of the teardown is set. */
+  close: () => Promise<void>
 }
 
 /** What the plugin added to one vitest instance: the config of the start it hooked, and its run. */
@@ -778,6 +911,7 @@ interface Hooked {
 
 const STARTED = Symbol.for('dvitest.startedSaid')
 const FAILED = Symbol.for('dvitest.failedSaid')
+const ENDED = Symbol.for('dvitest.endedSaid')
 
 /** In the target role, say once that a test failed (`dvitest: failed <run>`): a slot run the lease
  *  bound stops after it is RED, not run again (remote/run.ts). The run can only make itself RED this
@@ -797,6 +931,14 @@ export function targetSayers(env: NodeJS.ProcessEnv = process.env, write?: (line
     onTestModuleEnd: (m: { state: () => string }) => say(m.state()),
     onTestSuiteResult: (s: { state: () => string }) => say(s.state()),
   }
+}
+
+/** In the target role, say once that the run ended, after its slot was given back (QueueRun.close):
+ *  only after `started` was said. Display only: the sending side times the run with it (remote/run.ts). */
+export function sayEnded(env: NodeJS.ProcessEnv = process.env, write: (line: string) => void = (l) => process.stderr.write(l), g: Record<symbol, unknown> = globalThis as never): void {
+  if (env.DVITEST_ROLE !== 'target' || !env.DVITEST_RUN || g[STARTED] !== true || g[ENDED] === true) return
+  g[ENDED] = true
+  write(`dvitest: ended ${env.DVITEST_RUN}\n`)
 }
 
 /** In the target role, say once that the run started (after its admission). */
@@ -856,7 +998,7 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
           // sending side reads this line: before it, a failure may move the run; after it, never.
           sayStarted()
         },
-        onTestRunEnd: (_modules: unknown, _errors: unknown, reason?: string) => run.onTestRunEnd(reason),
+        onTestRunEnd: (_modules: unknown, errors: unknown, reason?: string) => run.onTestRunEnd(reason, Array.isArray(errors) ? errors : []),
         ...targetSayers(),
       })
       if (prior === undefined) {
@@ -873,8 +1015,9 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
             }
           })
         }
-        vitest.onClose(() => hooked.get(vitest)?.run.close())
-        process.once('exit', () => hooked.get(vitest)?.run.close())
+        // the onClose hooks run only inside vitest.close(), so close() here answers that same close
+        vitest.onClose(() => hooked.get(vitest)?.run.close(undefined, vitest.close()))
+        process.once('exit', (code) => hooked.get(vitest)?.run.close(code))
       }
       if (opts.neverLocal !== undefined) neverAsked().add(vitest.config)
       if ((opts.targets?.length ?? 0) > 0) {

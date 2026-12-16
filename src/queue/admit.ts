@@ -29,7 +29,7 @@ import { loadavg } from 'node:os'
 import { resolve } from 'node:path'
 import { DEFAULT_MAX_WAIT_MS, DIR_ENV, defaultQueueDir } from './config.js'
 import { acquireSlot, FAST_SLOT, type Slot, type SlotKind } from './lock.js'
-import { extraFields, recordAdmit, recordHold, treeName, type Fields } from './record.js'
+import { extraFields, recordAdmit, recordHold, runFacts, treeName, withFacts, type Fields, type RunResult } from './record.js'
 import { enterWaiting, type WaiterTicket } from './waiters.js'
 
 export interface AdmitOptions {
@@ -48,6 +48,8 @@ export interface AdmitOptions {
   label?: string
   /** A small run: it may take the fast lane. */
   small?: boolean
+  /** How many test files the run has, for the waiting file (`dvitest status`). Absent: unknown. */
+  files?: number
   /**
    * The command the waiting lines name to show the queue. Default: `dvitest status` when `dir` is
    * the default folder, else that command with DVITEST_QUEUE_DIR set to `dir`, quoted for a shell.
@@ -92,8 +94,15 @@ export interface Admission {
   /**
    * Gives the slot back, then writes ONE hold row. The slot goes first: a slow or failing write
    * must never keep a slot that every waiter is behind. A second call writes no second row.
+   * `result`, when the caller knows how its run ended, goes on the hold row (`dvitest.result`).
    */
-  release: () => void
+  release: (end?: { result?: RunResult }) => void
+  /**
+   * Gives the slot back NOW, and returns the function that writes the hold row (once, shared with
+   * `release`): for a caller that learns how its work ended only after the slot must be free. The
+   * row's time and `heldS` are those of the slot's return.
+   */
+  releaseSlot: () => (end?: { result?: RunResult }) => void
 }
 
 const POLL_MS = 1000
@@ -180,7 +189,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
     }
   }
   const say = (line: string): void => guarded(() => opts.onLine(line), undefined)
-  const aborted = (): Admission => ({ bypassed: false, aborted: true, waitedMs: now() - started, slot: null, index: -1, fd: -1, ts: null, release: () => {} })
+  const aborted = (): Admission => ({ bypassed: false, aborted: true, waitedMs: now() - started, slot: null, index: -1, fd: -1, ts: null, release: () => {}, releaseSlot: () => () => {} })
 
   // THE LAST WORD ON AN ABORT comes after every callback that can still abort, and before the
   // row. Returns the row's time when it was written; the hold row joins on its `ts`.
@@ -205,7 +214,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
     say(`dvitest: admission bypassed (${cause}) — running unqueued${fix === undefined ? '' : `. ${fix}`}`)
     const row = journal(true, waitedMs, null)
     if (row === null) return aborted()
-    return { bypassed: true, aborted: false, waitedMs, slot: null, index: -1, fd: -1, ts: row.written ? row.ts : null, release: () => {} }
+    return { bypassed: true, aborted: false, waitedMs, slot: null, index: -1, fd: -1, ts: row.written ? row.ts : null, release: () => {}, releaseSlot: () => () => {} }
   }
 
   let announced = false
@@ -247,7 +256,8 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
         say('dvitest: waiting for a slot — all slots busy, waited 0s')
         announced = true
         lastBeat = now()
-        ticket = enterWaiting(opts.dir, { since: started, what: label, kind, tree })
+        // admit() gives a local slot or none: a run that waits here may run only on this machine
+        ticket = enterWaiting(opts.dir, { since: started, what: label, kind, tree, ...(Number.isSafeInteger(opts.files) && opts.files! >= 0 ? { files: opts.files } : {}), local: true, targets: [] })
       } else if (now() - lastBeat >= opts.heartbeatMs) {
         say(`dvitest: still waiting — all slots busy, waited ${secs(waited)}`)
         // the promise is CONDITIONAL: it is false when the overflow slot is held too
@@ -302,18 +312,13 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   }
   const admitted = journaled
   let heldRowWritten = false
-  return {
-    bypassed: false,
-    aborted: false,
-    waitedMs,
-    slot: kindOf,
-    index: won.index,
-    fd: won.fd,
-    ts: admitted.written ? admitted.ts : null,
-    release: () => {
-      won.release()
-      if (heldRowWritten) return
-      heldRowWritten = true
+  /** The slot goes back first: a slow or failing write must never keep a slot every waiter is behind. */
+  // THE HOLD ENDS AT THE FIRST UNLOCK: a later release writes the row with that time
+  let unlocked: { at: number; load1: number } | null = null
+  const releaseSlot = (): ((end?: { result?: RunResult }) => void) => {
+    won.release()
+    if (unlocked === null) {
+      // the clock first: the load sample is not part of the hold
       const at = now()
       let load1 = Number.NaN
       try {
@@ -321,6 +326,12 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
       } catch {
         /* NaN */
       }
+      unlocked = { at, load1 }
+    }
+    const { at, load1 } = unlocked
+    return (end?: { result?: RunResult }) => {
+      if (heldRowWritten) return
+      heldRowWritten = true
       recordHold(opts.dir, {
         ts: new Date(at).toISOString(),
         admitted: admitted.ts,
@@ -330,8 +341,19 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
         pid: process.pid,
         load1,
         slot: kindOf,
-        ...extra,
+        ...withFacts(extra, runFacts({ result: end?.result })),
       })
-    },
+    }
+  }
+  return {
+    bypassed: false,
+    aborted: false,
+    waitedMs,
+    slot: kindOf,
+    index: won.index,
+    fd: won.fd,
+    ts: admitted.written ? admitted.ts : null,
+    release: (end?: { result?: RunResult }) => releaseSlot()(end),
+    releaseSlot,
   }
 }

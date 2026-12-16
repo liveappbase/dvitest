@@ -11,8 +11,15 @@ import fsx from 'fs-native-extensions'
 // process sees it held. It appends "<held|free|absent> <epoch ms>" to DVT_TEARDOWN. Before that it
 // checks that such a look can give both answers here: a file it locks on one descriptor reads
 // "held" on a second one, and "free" once unlocked ("probe-ok" or "probe-broken").
+//
+// DVT_TEARDOWN_THROW=1: its teardown throws (vitest makes the exit code 1 after its onClose hooks).
 export default function () {
   if (process.env.DVT_GS_TS) appendFileSync(process.env.DVT_GS_TS, `${Date.now()}\n`)
+  if (process.env.DVT_TEARDOWN_THROW === '1') {
+    return () => {
+      throw new Error('the teardown failed')
+    }
+  }
   const out = process.env.DVT_TEARDOWN
   if (!out) return
   return async () => {
