@@ -10,7 +10,7 @@
 //   the normal path; CONTROL: the normal path lists the attempt.
 // Needs a build (`npm run build`): the fixture runs dist/.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { freshRemote, runRemote } from './support/remote.js'
@@ -40,7 +40,7 @@ describe('the queue folder the run uses is the one that lists it', () => {
     expect(r.calls).toEqual(['probe t1', 'run t1'])
     expect(seenIn(out)).toEqual([
       {
-        x: { runs: [{ runId: expect.any(String), target: 't1', since: expect.any(Number), files: 2 }], unreadable: 0 },
+        x: { runs: [{ runId: expect.any(String), target: 't1', since: expect.any(Number), files: 2, tree: basename(dir) }], unreadable: 0 },
         dflt: { runs: [], unreadable: 0 },
       },
     ])

@@ -64,6 +64,13 @@
 //   refused, no state read; CONTROL [A no slot admits, B slot busy] -> sent to A, B asked nothing.
 // - ROUND 8: a local slot that frees while the broker's (free) answer is on its way wins: the local slot, nothing sent.
 //   ROUND 9: the same with a clock that stands still across the read (it moves only in the wait's sleeps).
+// - RH1-RH4 (step 4, health): every state read records through the one classifier, seeded with ok:
+//   RH1 a broker that does not answer at the route's read is a failure ("the slot broker did not
+//   answer"), and a second such start moves `at` and keeps `since`; RH2 an answer that cannot be read
+//   is a failure with its own reason; RH3 busy leaves health as it was; RH4 reads in the wait that the wait itself
+//   cut (its re-check interval) leave it as it was; RH5 free at the route, then an answer that cannot
+//   be read at the read before the attempt replaces a seeded ok; RH6 a wait read that is not cut
+//   and gets an answer that cannot be read replaces a seeded ok.
 import { execFile } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -73,7 +80,7 @@ import { QueueRun } from '../src/plugin.js'
 import { checkRemoteOptions } from '../src/remote/config.js'
 import { readMachineFile } from '../src/remote/machine.js'
 import { chooseRoute, type RouteDeps, type RunShape } from '../src/remote/route.js'
-import { park, parkKey } from '../src/remote/health.js'
+import { noteHealth, park, parkKey, targetStates } from '../src/remote/health.js'
 import { parseSlotState, SLOT_STATE_CLIENT, slotBusy } from '../src/remote/slot.js'
 import { routeStart, type RouteSeams } from '../src/remote/start.js'
 import { sshTransport } from '../src/remote/transports.js'
@@ -848,6 +855,109 @@ describe('routeStart end to end: the state is read over the transport', () => {
       expect(b.requests, 'no state read').toEqual([])
       expect(s.probes, 'no probe').toEqual([])
       expect(s.sent, 'no run').toEqual([])
+    } finally {
+      s.run.close()
+    }
+  }, 20_000)
+  const BOX = { name: 'box', transport: { name: 'fake' } } as Target
+  const healthNow = () => targetStates([BOX], process.env)[0]!.health
+  const seedOk = () => noteHealth(process.env.DVITEST_CACHE_DIR!, parkKey(BOX), true, 1_000)
+  it('RH1: a broker that does not answer at the route\'s read: a failure; a second start moves at and keeps since', async () => {
+    b.answers.state = '(hang)'
+    const s = setup()
+    seedOk()
+    process.env.DVITEST_TARGET = 'box'
+    try {
+      await s.start()
+      const first = healthNow()
+      expect(first).toMatchObject({ ok: false, reason: 'the slot broker did not answer' })
+      await new Promise((r) => setTimeout(r, 20))
+      await s.start()
+      const second = healthNow() as { at: string; since: string }
+      expect(second.since).toBe((first as { since: string }).since)
+      expect(second.at > (first as { at: string }).at).toBe(true)
+      expect(s.sent).toEqual([])
+    } finally {
+      s.run.close()
+    }
+  }, 20_000)
+  it('RH2: an answer that cannot be read: a failure with its own reason', async () => {
+    b.answers.state = 'what'
+    const s = setup()
+    seedOk()
+    process.env.DVITEST_TARGET = 'box'
+    try {
+      await s.start()
+      expect(healthNow()).toMatchObject({ ok: false, reason: "the slot broker's answer cannot be read" })
+    } finally {
+      s.run.close()
+    }
+  })
+  it('RH3: busy leaves health as it was', async () => {
+    b.answers.state = 'in_use=1 waiters=1 dvitest_in_use=0 limit=3'
+    const s = setup()
+    seedOk()
+    process.env.DVITEST_TARGET = 'box'
+    try {
+      await s.start()
+      expect(b.requests.length).toBeGreaterThan(0)
+      expect(healthNow()).toEqual({ ok: true, at: new Date(1_000).toISOString() })
+    } finally {
+      s.run.close()
+    }
+  })
+  /** From the `n`th state request on, the broker answers `line`. */
+  const fromRequest = (n: number, line: string) => {
+    const push = b.requests.push.bind(b.requests)
+    b.requests.push = (...x) => {
+      const k = push(...x)
+      if (k >= n) b.answers.state = line
+      return k
+    }
+  }
+  it('RH5: free at the route, then an answer that cannot be read before the attempt: the seeded ok is replaced', async () => {
+    const s = setup()
+    seedOk()
+    process.env.DVITEST_TARGET = 'box'
+    fromRequest(2, 'state v2 in_use=1')
+    try {
+      await s.start()
+      expect(b.requests.map((r) => r.line)).toEqual(['state', 'state'])
+      expect(s.sent).toEqual([])
+      expect(healthNow()).toMatchObject({ ok: false, reason: "the slot broker's answer cannot be read" })
+    } finally {
+      s.run.close()
+    }
+  })
+  it('RH6: a wait read that is not cut and gets an answer that cannot be read: the seeded ok is replaced', async () => {
+    b.answers.state = 'error what'
+    const s = setup({ route: 'auto', neverLocal: () => 'the whole suite', queue: { dir: join(tempDir(), 'q'), budget: 1, pollMs: 50, maxWaitMs: 1500, heartbeatMs: 60_000 }, health: { answerMs: 200, rerouteEveryMs: 300 } } as Partial<RemoteOptions>)
+    seedOk()
+    park(process.env.DVITEST_CACHE_DIR!, parkKey(BOX), Date.now() + 300)
+    try {
+      await s.start().then(
+        () => null,
+        (x: Error) => x,
+      )
+      expect(b.requests.length, 'the wait read the broker').toBeGreaterThanOrEqual(1)
+      expect(s.sent).toEqual([])
+      expect(healthNow()).toMatchObject({ ok: false, reason: "the slot broker's answer cannot be read" })
+    } finally {
+      s.run.close()
+    }
+  }, 20_000)
+  it('RH4: reads in the wait that the wait cut at its interval leave health as it was', async () => {
+    b.answers.state = '(hang)'
+    const s = setup({ route: 'auto', neverLocal: () => 'the whole suite', queue: { dir: join(tempDir(), 'q'), budget: 1, pollMs: 50, maxWaitMs: 2000, heartbeatMs: 60_000 }, health: { answerMs: 1000, rerouteEveryMs: 300 } } as Partial<RemoteOptions>)
+    seedOk()
+    park(process.env.DVITEST_CACHE_DIR!, parkKey(BOX), Date.now() + 300)
+    try {
+      await s.start().then(
+        () => null,
+        (x: Error) => x,
+      )
+      expect(b.requests.length, 'the wait read the broker').toBeGreaterThanOrEqual(2)
+      expect(healthNow()).toEqual({ ok: true, at: new Date(1_000).toISOString() })
     } finally {
       s.run.close()
     }

@@ -35,6 +35,7 @@
 // Everything it writes stays under the run's folder: the tree's `.dvitest-run`, and the run's TMPDIR
 // beside the tree (`TMP_NAME`), a fresh folder that goes with the run folder.
 
+import { BROKER_SAYS, REASON } from './health.js'
 import { MAX_ENTRY_BYTES } from './result.js'
 import { SLOT_CLAIM, SLOT_OOM, SLOT_OVER_TIME, SLOT_STATE_CLIENT, SLOT_UNSTOPPED, slotWorkers } from './slot.js'
 
@@ -645,7 +646,9 @@ function wrapScript(p: ScriptParts, wrapWords: readonly string[]): string {
       '[ -f "$S/go" ] || exit 125',
       `a=$("$DVT_NODE" -e ${q(SLOT_CLAIM)} ${q(slot.socket)} "$SID" </dev/null)`,
       '[ -f "$S/go" ] || exit 125',
-      'case $a in granted) ;; busy*) notready "the slot broker says $a" ;; *) notready "the slot broker did not answer (${a#error })" ;; esac',
+      // the words run.ts reads: busy is only busy; no answer (the client's own `error ...`) and an
+      // answer that cannot be read are failures of the target
+      `case $a in granted) ;; busy*) notready "${BROKER_SAYS} $a" ;; error*) notready "${REASON.brokerSilent} (\${a#error })" ;; *) notready "${REASON.brokerUnreadable} ($a)" ;; esac`,
       ...steps,
       'oomcheck',
       'exit "$rc"',

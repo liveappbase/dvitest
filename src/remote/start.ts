@@ -33,13 +33,13 @@ import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
 import type { Slot } from '../queue/lock.js'
 import { DEFAULT_MAX_WAIT_MS, queueConfig, type QueueConfig } from '../queue/config.js'
-import { readAdmits, recordAdmit } from '../queue/record.js'
+import { readAdmits, recordAdmit, treeName } from '../queue/record.js'
 import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
-import { ANSWER_MS, cacheDir, park, parkedUntil, parkKey } from './health.js'
+import { ANSWER_MS, cacheDir, park, parkedUntil, parkKey, recordHealth, type CheckOutcome } from './health.js'
 import { chooseRoute, nowhereLine, type RunShape } from './route.js'
-import { remoteRun, type Asked } from './run.js'
-import { LEASE_MAX_MIN, slotBusy } from './slot.js'
+import { BROKER_SILENT, remoteRun, type Asked } from './run.js'
+import { LEASE_MAX_MIN, slotAnswer } from './slot.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanOutbound, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
 import { declaredPackages, installCode, linkedPackages, linksMoved, realPath, sentLinks, supportedShape, unlockedManifests } from './shape.js'
@@ -463,10 +463,17 @@ function within<T>(p: Promise<T>, signal: AbortSignal, ms: number): Promise<T | 
 
 /** A slot target's broker state, through its transport (`slotState`), bounded by `answerMs`: why
  *  the target is busy for this run, or null when it may be claimed. A target with no slot: null. */
-async function askSlot(t: Target, answerMs: number, outer?: AbortSignal): Promise<string | null> {
+async function askSlot(t: Target, answerMs: number, outer?: AbortSignal, o: { note?: (c: CheckOutcome) => void; cut?: boolean } = {}): Promise<string | null> {
   if (t.slot === undefined) return null
+  // EVERY READ reports its outcome for the target's health (health.ts healthOf); `cut`: the bound
+  // is the caller's own (the wait's interval), so a read that reaches it was stopped by us
+  const note = (answer: Extract<CheckOutcome, { kind: 'broker-read' }>['answer']) => o.note?.({ kind: 'broker-read', answer })
   const tr = transportFor(t)
-  if (tr.slotState === undefined) return `its transport (${tr.name}) cannot ask a slot broker`
+  if (tr.slotState === undefined) {
+    note('cannot-ask')
+    return `its transport (${tr.name}) cannot ask a slot broker`
+  }
+  let timedOut = false
   const ctl = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   const onAbort = () => ctl.abort()
@@ -475,15 +482,19 @@ async function askSlot(t: Target, answerMs: number, outer?: AbortSignal): Promis
     const line = await Promise.race([
       tr.slotState(t, { socket: t.slot.socket, answerMs, signal: ctl.signal }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`no answer in ${Math.round(answerMs / 1000)} s`)), answerMs)
+        timer = setTimeout(() => ((timedOut = true), reject(new Error(`no answer in ${Math.round(answerMs / 1000)} s`))), answerMs)
         // a close ends the ask at once
         if (outer?.aborted) reject(new Error('stopped'))
         ctl.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
       }),
     ])
-    return slotBusy(line)
+    const a = slotAnswer(line)
+    note(a.state)
+    return a.state === 'free' ? null : a.why
   } catch (e) {
-    return `the slot broker did not answer (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`
+    // stopped by us (a close, a Ctrl-C, the wait's own interval), or no answer from the broker
+    note(outer?.aborted === true || (timedOut && o.cut === true) ? 'stopped' : 'silent')
+    return `${BROKER_SILENT} (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`
   } finally {
     clearTimeout(timer)
     outer?.removeEventListener('abort', onAbort)
@@ -547,6 +558,8 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
   }
   const now = seams.now ?? Date.now
   const isParked = (name: string) => parkedUntil(cache, keyOf(name), now()) !== null
+  // THE TARGET'S HEALTH: every check's outcome, through the one classifier (health.ts)
+  const healthNote = (name: string) => (o: CheckOutcome) => recordHealth(cache, keyOf(name), o, Date.now())
   let specs: TestSpecification[] | null = null
   // THE FILTERS come from this process's own command line, through vitest's public parser; vitest's
   // internal `_cliFilters` is only printed (and is the fallback when the line cannot be parsed)
@@ -595,7 +608,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
   const asked = new Map<string, Promise<string | null>>()
   const admitOnce = (t: Target) => {
     let p = asked.get(t.name)
-    if (p === undefined) asked.set(t.name, (p = askSlot(t, answerMs)))
+    if (p === undefined) asked.set(t.name, (p = askSlot(t, answerMs, undefined, { note: healthNote(t.name) })))
     return p
   }
   let choice
@@ -733,13 +746,18 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
     // THE SEND CHECK FIRST: a run it would keep here does not wait for a target
     run.keepHere(choice.stay)
     const before = await glob()
-    if ((await presend(choice.fit, before)) === null) return 'here'
+    const checked = await presend(choice.fit, before)
+    if (checked === null) return 'here'
     // the bound counts from here: the send check is not part of the wait
     const since = now()
     const fast = await small()
     const label = `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120)
     const real: Take = () => trySlot(opts, fast)
     const forWhat = choice.fitsHere === false ? 'a target' : 'a local slot or a target'
+    // WHERE IT MAY GO, at the wait's start, for its waiting file: the files it would send (after
+    // --shard), this machine when it may run here, and the targets it fits (a refused one is not
+    // among them)
+    const where = { files: checked.expected.length, local: choice.fitsHere !== false, targets: choice.fit.map((t) => t.name) }
     const waited = await waitForSlotOrTarget({
       fit: choice.fit,
       local: choice.fitsHere !== false,
@@ -755,7 +773,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
         if (w.dir === null) return null
         try {
           const q = await import('../queue/index.js')
-          return q.enterWaiting(w.dir, { since, what: `${label} (waits for ${forWhat})`, kind: 'vitest', tree: q.treeName(process.cwd()) })
+          return q.enterWaiting(w.dir, { since, what: `${label} (waits for ${forWhat})`, kind: 'vitest', tree: q.treeName(process.cwd()), ...where })
         } catch {
           return null
         }
@@ -774,7 +792,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       },
       admit: async (t, signal, ms) => {
         if (signal.aborted || ms <= 0) return 'stopped'
-        return askSlot(t, Math.min(answerMs, ms), signal)
+        return askSlot(t, Math.min(answerMs, ms), signal, { note: healthNote(t.name), cut: ms < answerMs })
       },
     })
     // EVERY TARGET IT WAITED FOR WAS REFUSED: the run is refused (it does not run here instead)
@@ -983,6 +1001,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
           into,
           script: (t: Target) => scripts.get(t.name)!,
           queueDir: cfg?.enabled === true ? cfg.dir : null,
+          ...treeOf(),
         },
         {
           out: say,
@@ -991,7 +1010,8 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
           transportFor,
           isParked,
           park: (name, until) => park(cache, keyOf(name), until),
-          admit: (t, signal) => askSlot(t, answerMs, signal),
+          health: (name, o) => healthNote(name)(o),
+          admit: (t, signal) => askSlot(t, answerMs, signal, { note: healthNote(t.name) }),
           now: Date.now,
           signal: ctl.signal,
         },
@@ -1017,13 +1037,13 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
         return 'gone'
       }
       case 'red':
-        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, waitedMs: routeWaitMs, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }) }, ...(routedBy === undefined ? {} : { routedBy }), fields: outcome.fields })
+        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, waitedMs: routeWaitMs, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, result: 'error', ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), ...(outcome.runMs === undefined ? {} : { runMs: outcome.runMs }) }, ...(routedBy === undefined ? {} : { routedBy }), fields: outcome.fields })
         throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
       case 'merged': {
         keepInto = true
         const cleanup = () => rmSync(into, { recursive: true, force: true })
         vitest.config.mergeReports = outcome.blobDir
-        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, routeWaitMs, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), ...(routedBy === undefined ? {} : { routedBy }), rc: outcome.rc, fields: outcome.fields, cfg })
+        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, routeWaitMs, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), ...(outcome.runMs === undefined ? {} : { runMs: outcome.runMs }), ...(routedBy === undefined ? {} : { routedBy }), rc: outcome.rc, fields: outcome.fields, cfg })
         vitest.onClose(cleanup)
         process.once('exit', cleanup)
         return 'gone'
@@ -1035,6 +1055,15 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
     stage.close()
     if (!keepInto) rmSync(into, { recursive: true, force: true })
     if (after !== null) after()
+  }
+}
+
+/** The run's tree (a folder name) for its in-flight file; none when the folder cannot be read. */
+function treeOf(): { tree?: string } {
+  try {
+    return { tree: treeName(process.cwd()) }
+  } catch {
+    return {}
   }
 }
 

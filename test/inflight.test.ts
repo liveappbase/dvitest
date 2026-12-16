@@ -10,6 +10,9 @@
 // - CTRL-C WHILE THE FILE IS MADE (it is imported at the point of use, so that takes a turn): the
 //   run ends `stopped`, the transport is never called, and the ticket is left once. CONTROL: no
 //   Ctrl-C, the transport runs once and the ticket is left once.
+// - I1 (step 4) a live attempt names its TREE (a folder name, from the run's input); I2 a label whose
+//   tree has a `/`, is not a string, or is longer than 255 characters loses the tree and keeps the
+//   attempt. CONTROL: the live-attempt cell above (no tree given: none listed).
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
@@ -227,5 +230,42 @@ describe('Ctrl-C while the in-flight file is made', () => {
     expect(r).toMatchObject({ kind: 'merged', target: 'a' })
     expect(n.runs).toBe(1)
     expect(n.leaves).toBe(1)
+  })
+})
+
+describe('I1/I2: the tree of an attempt in flight', () => {
+  it('I1: a live attempt lists the tree it was given', async () => {
+    const q = queue()
+    const seen: Seen[] = []
+    const r = await remoteRun({ ...input([A], q), tree: 'tree-1' }, rdeps(fake({ a: 'ok' }, [q], seen, intact())))
+    expect(r.kind).toBe('merged')
+    expect(seen).toEqual([{ target: 'a', list: { runs: [{ runId: 'r1', target: 'a', since: 1000, files: 0, tree: 'tree-1' }], unreadable: 0 } }])
+  })
+
+  for (const [what, tree] of [['a/b', 'a/b'], ['a number', 7], ['256 characters', 'x'.repeat(256)]] as const) {
+    it(`I2: a tree that is ${what}: the tree is dropped, the attempt kept`, () => {
+      const q = queue()
+      mkdirSync(join(q, 'remote'))
+      const f = join(q, 'remote', 'r3.a.json')
+      writeFileSync(f, `${JSON.stringify({ runId: 'r3', target: 'a', since: 5, files: 2, tree })}\n`)
+      const h = tryKernelLock(f, { create: false })
+      expect(h.kind).toBe('held')
+      held.push(h as Extract<LockAnswer, { kind: 'held' }>)
+      expect(listInFlight(q)).toEqual({ runs: [{ runId: 'r3', target: 'a', since: 5, files: 2 }], unreadable: 0 })
+      held.splice(0).forEach((x) => x.release())
+      unlinkSync(f)
+    })
+  }
+
+  it('CONTROL I2: a tree of 255 characters with no / is kept', () => {
+    const q = queue()
+    mkdirSync(join(q, 'remote'))
+    const f = join(q, 'remote', 'r4.a.json')
+    writeFileSync(f, `${JSON.stringify({ runId: 'r4', target: 'a', since: 5, files: 2, tree: 'y'.repeat(255) })}\n`)
+    const h = tryKernelLock(f, { create: false })
+    held.push(h as Extract<LockAnswer, { kind: 'held' }>)
+    expect(listInFlight(q).runs[0]!.tree).toBe('y'.repeat(255))
+    held.splice(0).forEach((x) => x.release())
+    unlinkSync(f)
   })
 })

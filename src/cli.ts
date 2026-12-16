@@ -29,6 +29,7 @@ import type { CliOptions, PoolOptions, PoolRunnerInitializer, PoolWorker } from 
 import { dvitest, POOL_NAME, type DvitestWorker } from './index.js'
 import { queuePlugin } from './plugin.js'
 import { CHILD_ENV } from './queue/config.js'
+import { notAnswering, targetStates } from './remote/health.js'
 import { readMachineFile } from './remote/machine.js'
 
 export interface CliDeps {
@@ -199,13 +200,17 @@ async function status(argv: string[]): Promise<void> {
   process.stdout.write(`${q.statusReport(cfg.dir, cfg.budget)}\n`)
 }
 
-/** `dvitest targets`: this computer's machine file (remote/machine.ts) and each target in it. Exit
- *  1 when the file is there and not used. `--json`: the same, with what this machine has in
- *  flight on each target (queue/inflight.ts); `inFlight` is null when the queue is off. */
+/** `dvitest targets`: this computer's machine file (remote/machine.ts) and each target in it, and
+ *  whether it is parked (remote/health.ts: `park` null, `{ until }`, or "unknown" when the park file
+ *  cannot be read) and its last health check (`health`: the check a run made, or "unknown"; a read
+ *  makes none). Exit 1 when the file is there and not used. `--json`: the same, with what this
+ *  machine has in flight on each target (queue/inflight.ts); `inFlight` is null when the queue is
+ *  off. */
 async function targets(argv: string[]): Promise<void> {
   const flags = stateFlags(argv)
   if (flags === null || (!flags.json && flags.queueDir !== undefined)) return usage()
   const f = readMachineFile(process.env)
+  const states = targetStates(f.targets, process.env)
   if (flags.json) {
     const q = await import('./queue/index.js')
     const cfg = q.queueConfig(flags.queueDir === undefined ? {} : { dir: flags.queueDir }, process.env)
@@ -216,13 +221,15 @@ async function targets(argv: string[]): Promise<void> {
       problem: f.problem,
       queue: cfg.enabled ? { enabled: true, dir: cfg.dir } : { enabled: false, offReason: cfg.offReason, dir: cfg.dir },
       unreadable: flying === null ? null : flying.unreadable,
-      targets: f.targets.map((t) => ({
+      targets: f.targets.map((t, i) => ({
         name: t.name,
         transport: String(t.transport),
         host: t.host ?? null,
         traits: t.traits ?? [],
         maxFiles: t.maxFiles ?? null,
         paused: t.paused === true,
+        park: states[i]!.park,
+        health: states[i]!.health,
         inFlight: flying === null ? null : flying.runs.filter((r) => r.target === t.name),
       })),
     }
@@ -241,10 +248,15 @@ async function targets(argv: string[]): Promise<void> {
   }
   if (f.targets.length === 0 && !existsSync(f.path)) return out(`machine file: ${f.path} (not there: no machine targets)`)
   out(`machine file: ${f.path}`)
-  for (const t of f.targets) {
+  f.targets.forEach((t, i) => {
     const traits = (t.traits ?? []).length > 0 ? `traits ${(t.traits ?? []).join(', ')}` : 'no traits'
-    out(`  ${t.name}: ${String(t.transport)} to ${t.host ?? '?'}, ${traits}, maxFiles ${t.maxFiles ?? 'any'}${t.paused === true ? ', paused' : ''}`)
-  }
+    const p = states[i]!.park
+    const parked = p === null ? '' : p === 'unknown' ? ', parked: unknown' : `, parked (${Math.max(1, Math.ceil((p.until - Date.now()) / 60_000))} min left)`
+    const h = states[i]!.health
+    // "not answering" only when it did not answer; one that answered and could not take a run is "not usable"
+    const health = h === 'unknown' || h.ok ? '' : `, ${notAnswering(h.reason) ? 'not answering' : 'not usable'} since ${h.since}${h.reason === undefined ? '' : ` (${h.reason})`}`
+    out(`  ${t.name}: ${String(t.transport)} to ${t.host ?? '?'}, ${traits}, maxFiles ${t.maxFiles ?? 'any'}${t.paused === true ? ', paused' : ''}${parked}${health}`)
+  })
 }
 
 export async function runCli(argv: string[], deps: CliDeps = { pool: dvitest }): Promise<void> {

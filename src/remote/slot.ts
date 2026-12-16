@@ -50,16 +50,25 @@ export function parseSlotState(line: string): SlotState | 'off' | null {
   return got as SlotState
 }
 
+/** A broker's state answer, read: free (a claim may be made), busy, none, or one that cannot be
+ *  read, with why (for the line). */
+export type SlotAnswer = { state: 'free' } | { state: 'busy' | 'silent' | 'unreadable'; why: string }
+
+export function slotAnswer(answer: string | null): SlotAnswer {
+  if (answer === null) return { state: 'silent', why: 'the slot broker did not answer' }
+  const s = parseSlotState(answer)
+  if (s === 'off') return { state: 'busy', why: 'the slot broker takes no dvitest run now (off)' }
+  if (s === null) return { state: 'unreadable', why: `the slot broker's answer cannot be read (${JSON.stringify(answer.trim().slice(0, 40))})` }
+  if (s.waiters > 0) return { state: 'busy', why: `${s.waiters} CI job${s.waiters === 1 ? '' : 's'} wait${s.waiters === 1 ? 's' : ''} for a slot` }
+  if (s.inUse >= s.limit) return { state: 'busy', why: `every slot is in use (${s.inUse} of ${s.limit})` }
+  return { state: 'free' }
+}
+
 /** Why a slot target is busy for this run, from its broker's answer (null: there was none), or null
  *  when a claim may be made. */
 export function slotBusy(answer: string | null): string | null {
-  if (answer === null) return 'the slot broker did not answer'
-  const s = parseSlotState(answer)
-  if (s === 'off') return 'the slot broker takes no dvitest run now (off)'
-  if (s === null) return `the slot broker's answer cannot be read (${JSON.stringify(answer.trim().slice(0, 40))})`
-  if (s.waiters > 0) return `${s.waiters} CI job${s.waiters === 1 ? '' : 's'} wait${s.waiters === 1 ? 's' : ''} for a slot`
-  if (s.inUse >= s.limit) return `every slot is in use (${s.inUse} of ${s.limit})`
-  return null
+  const a = slotAnswer(answer)
+  return a.state === 'free' ? null : a.why
 }
 
 /** THE STATE CLIENT, node code run on the target as `node -e SLOT_STATE_CLIENT <socket> <ms>`

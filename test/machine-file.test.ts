@@ -19,6 +19,9 @@
 //   names the file and why (also when asked twice).
 // - THE `./targets` EXPORT reads the file with NO vitest import: in a child where `vitest` cannot
 //   be resolved it imports; CONTROL: the main entry fails there with module-not-found.
+// - T1 (step 4) `targetStates()` from the `./targets` export agrees with the route's own park check
+//   (`parkedUntil` under `parkKey`, the one construction) for the same target and cache; CONTROL: a
+//   target of the same name on another host is not parked.
 import { spawnSync } from 'node:child_process'
 import { chmodSync, chownSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
@@ -26,6 +29,8 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, it } from 'vitest'
 import { machineFilePath, mergeMachineTargets, readMachineFile } from '../src/remote/machine.js'
+import { park, parkedUntil, parkKey } from '../src/remote/health.js'
+import { targetStates } from '../src/targets.js'
 import type { Target } from '../src/remote/types.js'
 import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
 
@@ -216,5 +221,22 @@ describe('the ./targets export loads no vitest', () => {
     const r = load(join(REPO, 'dist', 'src', 'index.js'))
     expect(r.status).not.toBe(0)
     expect(r.stderr).toMatch(/ERR_MODULE_NOT_FOUND|Cannot find module 'vitest/)
+  })
+})
+
+describe('T1: targetStates agrees with the route', () => {
+  it("a parked target reads parked until the route's own time; CONTROL another host of the same name is not", () => {
+    const c = tempDir()
+    const now = Date.now()
+    const box: Target = { name: 'box', transport: 'ssh', host: 'example-host' }
+    const moved: Target = { name: 'box', transport: 'ssh', host: 'example-host-2' }
+    park(c, parkKey(box), now + 60_000)
+    const env = { DVITEST_CACHE_DIR: c }
+    expect(targetStates([box], env, now)).toEqual([{ name: 'box', paused: false, park: { until: parkedUntil(c, parkKey(box), now) }, health: 'unknown' }])
+    expect(parkedUntil(c, parkKey(moved), now)).toBeNull()
+    expect(targetStates([moved, { ...box, paused: true }], env, now)).toEqual([
+      { name: 'box', paused: false, park: null, health: 'unknown' },
+      { name: 'box', paused: true, park: { until: now + 60_000 }, health: 'unknown' },
+    ])
   })
 })

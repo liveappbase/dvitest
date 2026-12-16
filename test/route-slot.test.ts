@@ -1137,3 +1137,48 @@ describe('the wait\'s sleep and its settings', () => {
     })
   }
 })
+
+describe('RW1-RW3: the route waiter says where the run may go', () => {
+  const box = (name: string, sent: Sent[], queue: string): Target => ({ name, transport: transport(sent, queue) })
+
+  /** Start the route's wait, read this run's waiting entry, then close the start. */
+  async function waiterOf(s: Setup, parked: string[]) {
+    for (const name of parked) park(s.cache, parkKey(s.opts.targets!.find((x) => x.name === name)!), Date.now() + 60_000)
+    await fill(s)
+    const started = routeStart(s.vitest as never, s.opts, s.run)
+    await waitFor(() => waitingHere(s.queue).length === 1, 30_000, 'the waiting entry')
+    const w = waitingHere(s.queue)[0]!
+    s.run.close()
+    await started
+    return w
+  }
+  const fill = async (s: Setup) => [await hold(s.queue, { budget: 1 }), await hold(s.queue, { budget: 0, fast: true })]
+
+  it('RW1: the targets it waits for (a refused one absent), local true, and the file count', async () => {
+    const s = setup(1)
+    s.opts.targets = [box('box-a', s.sent, s.queue), box('box-b', s.sent, s.queue), box('box-c', s.sent, s.queue)]
+    s.opts.policy = (_specs: unknown, ctx: { target?: string }) => (ctx.target === 'box-c' ? { refuse: 'not this one' } : 'admit')
+    const w = await waiterOf(s, ['box-a', 'box-b'])
+    expect(w).toMatchObject({ files: 1, local: true, targets: ['box-a', 'box-b'] })
+    expect(s.sent).toEqual([])
+  })
+
+  it('RW2: a run neverLocal keeps from this machine: local false', async () => {
+    const s = setup(1, { extra: { neverLocal: () => 'the whole suite' } })
+    const w = await waiterOf(s, ['box'])
+    expect(w).toMatchObject({ files: 1, local: false, targets: ['box'] })
+  })
+
+  for (const [shard, files] of [[true, 2], [false, 4]] as const) {
+    it(`RW3${shard ? '' : ' CONTROL'}: a run of 4 files${shard ? ' with --shard 1/2' : ''}: files ${files}`, async () => {
+      const s = setup(4)
+      for (const spec of s.vitest.specs.slice(1)) writeFileSync(spec.moduleId, "import { test } from 'vitest'\ntest('x', () => {})\n")
+      if (shard) {
+        s.vitest.config.shard = { index: 1, count: 2 }
+        ;(s.vitest as Record<string, unknown>)._shardSpecifications = async (all: unknown[]) => all.slice(0, 2)
+      }
+      const w = await waiterOf(s, ['box'])
+      expect(w).toMatchObject({ files, local: true, targets: ['box'] })
+    })
+  }
+})

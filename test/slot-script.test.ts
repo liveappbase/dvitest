@@ -426,6 +426,13 @@ describe('the claim, in the run scope', () => {
     expect(res.stderr).toContain('dvitest: target not ready: the slot broker did not answer (an answer over 256 bytes)')
     expect(existsSync(join(c.O, 'installed'))).toBe(false)
   })
+  it('a claim answer that cannot be read: 125, not ready, says so (not "did not answer"), nothing run', async () => {
+    const c = await cell({ broker: { claim: 'refused v2' }, install: `: > "$O/installed"` })
+    const res = await c.start().done
+    expect(res.code).toBe(125)
+    expect(res.stderr).toContain("dvitest: target not ready: the slot broker's answer cannot be read (refused v2)")
+    expect(existsSync(join(c.O, 'installed'))).toBe(false)
+  })
   it('a busy answer: the scope is stopped before the script ends', async () => {
     const c = await cell({ broker: { claim: 'busy full' } })
     const r = c.start()

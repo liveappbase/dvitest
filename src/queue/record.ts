@@ -22,6 +22,13 @@
 // writes ONE row, `remote: <target>`, with its file count, the project's annotate fields and
 // `resultS` (from the route decision to the result here), and no hold row.
 //
+// THE RUN FACTS (how the run ended, a target's own run time) go in ONE nested object, `dvitest`, on
+// the rows that have them: `{ ..., "dvitest": { "result": "failed", "targetRunS": 61.2 } }`. An
+// annotate field is a plain value (`Fields`), never an object, so no annotate field can forge it; on
+// a row that carries the object, an annotate field named `dvitest` is dropped, and on any other row
+// it is kept. A missing object, or a missing fact in it, means UNKNOWN: an older dvitest writes none.
+// So a READER's `dvitest` is the facts when it is an object, and a user's plain value otherwise.
+//
 // ONE ROW BUILDER. Every admission row (an admission, a bypass, an inherited run, a refusal) is
 // built by recordAdmit below, so the readers of the journal see one shape. A refusal is a row
 // with `refused: true` and the policy's message in `refusal`: a refused run did not run.
@@ -33,6 +40,30 @@ import type { SlotKind } from './lock.js'
 
 /** Extra journal fields a caller adds (dvitest's `annotate`): plain values only. */
 export type Fields = Record<string, string | number | boolean | null>
+
+/** How a run ended. `error` (a remote run only): RED with no usable report (`remoteFailed` says why). */
+export type RunResult = 'passed' | 'failed' | 'interrupted' | 'error'
+
+const RESULTS: readonly string[] = ['passed', 'failed', 'interrupted', 'error'] satisfies RunResult[]
+
+/** Is `v` one of the run results? */
+export const isRunResult = (v: unknown): v is RunResult => typeof v === 'string' && RESULTS.includes(v)
+
+/** The run facts of a journal row, in its `dvitest` object. A missing fact is unknown. */
+export interface RunFacts {
+  result?: RunResult
+  /** A remote run's own time on its target, in seconds to one decimal (monotonic, this machine). */
+  targetRunS?: number
+}
+
+/** The facts as written: only a known result and a finite run time >= 0; undefined when none is. */
+export function runFacts(p: { result?: unknown; runMs?: unknown }): RunFacts | undefined {
+  const f: RunFacts = {
+    ...(isRunResult(p.result) ? { result: p.result } : {}),
+    ...(typeof p.runMs === 'number' && Number.isFinite(p.runMs) && p.runMs >= 0 ? { targetRunS: Math.round(p.runMs / 100) / 10 } : {}),
+  }
+  return Object.keys(f).length === 0 ? undefined : f
+}
 
 export interface AdmitRecord {
   ts: string
@@ -76,6 +107,9 @@ export interface AdmitRecord {
   /** What sent the run, or failed it, when a route rule decided: `preferFiles` (a big run went to a
    *  quiet preferred target), `neverLocal: <reason>` (the run never runs here). */
   routedBy?: string
+  /** On a remote run's row: how it ended, and its own time on the target (absent: unknown). On a
+   *  row with no facts, an annotate field of that name (a plain value): an object is the facts. */
+  dvitest?: RunFacts | Fields[string]
   [extra: string]: unknown
 }
 
@@ -93,6 +127,9 @@ export interface HoldRecord {
   load1: number
   slot?: SlotKind
   specs?: number
+  /** How the runs of the hold ended (absent: unknown). On a row with no facts, an annotate field
+   *  of that name (a plain value): an object is the facts. */
+  dvitest?: RunFacts | Fields[string]
   [extra: string]: unknown
 }
 
@@ -137,6 +174,14 @@ export function extraFields(fields: Fields | undefined): Fields {
   return Object.fromEntries(Object.entries(fields).filter(([k]) => !RESERVED.has(k)))
 }
 
+/** A row's extra fields and its run facts: on a row with facts, `dvitest` is the facts (a caller's
+ *  field of that name is dropped); on any other row the caller's field is kept. */
+export function withFacts(extra: Fields, facts: RunFacts | undefined): Record<string, unknown> {
+  if (facts === undefined) return extra
+  const { dvitest: _dropped, ...rest } = extra
+  return { ...rest, dvitest: facts }
+}
+
 /** What one admission row says; recordAdmit adds the time, the tree and the pid. */
 export interface AdmitParts {
   budget: number
@@ -157,7 +202,8 @@ export interface AdmitParts {
   /** The run took no slot because it had nothing to run (no test file): `unqueued: true`. */
   unqueued?: true
   /** The run went to a target: it took no slot here, and its time is submit to result. */
-  remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string; waitMs?: number }
+  /** `result`: how it ended; `runMs`: its own run time on the target (both in `dvitest`). */
+  remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string; waitMs?: number; result?: RunResult; runMs?: number }
   /** The route rule that sent the run, or failed it (`routedBy`). */
   routedBy?: string
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
@@ -211,7 +257,7 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
           ...(p.remote.waitMs === undefined ? {} : { targetWaitS: Math.round(p.remote.waitMs / 100) / 10 }),
         }),
     ...(p.routedBy === undefined ? {} : { routedBy: p.routedBy }),
-    ...extraFields(p.fields),
+    ...withFacts(extraFields(p.fields), p.remote === undefined ? undefined : runFacts(p.remote)),
   }
   const written = append(admitsFile(dir), dir, r)
   return { ts, at, written }

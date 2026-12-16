@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Queue
+
+- Each hold row in `holds.jsonl` says how the run ended, in a `dvitest` object: `dvitest.result` is `passed`, `failed` or `interrupted`. The slot still goes back when vitest closes, but the row is written once vitest has closed (or at exit, if that comes first), so the result agrees with the final exit code: a failed coverage threshold, an unhandled error or a globalSetup teardown that throws is `failed`. `interrupted` is a run cancelled by `--bail`, a run still going when the slot went back, or an exit by a signal (Ctrl-C in `vitest run` exits 130 and calls no run end; the exit status records it). A slot shared by several runs of one start keeps the worst. The result is absent only when no run ended, none was going and the exit status was 0, or for a caller of `admit()` that gave none. `admit()`'s `release()` takes `{ result }`, and `releaseSlot()` gives the slot back at once and returns the row's writer. A reader's `dvitest` is typed as the facts or an `annotate` value: an object is the facts.
+- A waiting run's file (and `status --json`'s waiting runs) says how many test files it has (`files`) and where it may run: `local` (this machine) and `targets` (the target names it waits for, at the start of the wait; at most 64 names of 255 bytes, else none). A run in the local queue has `local: true, targets: []`. `admit()` takes `files`. A waiting file always fits the reader's 4096 bytes: a long label is cut.
+
+### Remote
+
+- A remote run's row says how it ended: `dvitest.result` is `passed`, `failed`, `interrupted`, or `error` for a run that is RED with no usable report (`remoteFailed` says why). A final exit code here that is not 0 makes a passed merge `failed` (a coverage merge that throws: 1), and 130 (Ctrl-C) makes it `interrupted`. On a `redirectFailed` row it is this machine's run. The row is written once vitest has closed. `dvitest.targetRunS` is the run's own time on the target: from its `started` line to its new `ended` line, as this machine received them (a monotonic clock).
+- A target prints `dvitest: ended <run>` after its run gave its slot back.
+- An in-flight file (and `targets --json`'s `inFlight`) names the run's tree (a folder name, never a path).
+- Each attempt records in `health.json`, next to the park file, whether its target could take the run: ok once the run started there; a failure when it did not answer or could not start the run (not ready, a slot broker that did not answer, or answered what cannot be read (its own reason, "not usable"), at the route, in the wait or before the attempt; the transport failed or timed out; the connection was lost; killed for memory or held past the lease bound before the run started), with since when and a fixed reason (no host or address). One function decides it for every outcome. Nothing is recorded for a busy slot broker, a read or run that dvitest stopped, or the project's own failure (the run's own result, or an exit before the run started that is not the transport's). `targetStates()` and `targets --json` give it as `health` (`"unknown"` when nothing can be read, never ok), and `dvitest targets` says `not answering since <time>` or `not usable since <time>`. A status read checks nothing.
+- `targetStates()` in `@liveapp/dvitest/targets`, and `park` in `targets --json` (and `, parked` in `dvitest targets`): which targets are parked and until when, or `"unknown"` when the park file cannot be read.
+
+### Changed
+
+- `dvitest` is a journal field on a row that carries run facts: on such a row an `annotate` field named `dvitest` is dropped. On other rows it is kept, and no other `annotate` name changes.
+
 ## 0.2.7
 
 ### Remote
