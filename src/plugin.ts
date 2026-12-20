@@ -89,18 +89,32 @@
 // vitest itself sets for an interrupted run (status 1 only). A remote run's row gets the merge's
 // result the same way (a target exit code that is not 0 with a passed report, or a final exit
 // status that is not 0, is `failed`).
+//
+// THE FILES OF THE RUNS go on the same rows, per hold too (run-files.ts): each run's end gives its
+// test modules and errors, checked against the files its own start had; a run whose own admission
+// held no slot (bypassed, unqueued) gives them to no row. OVERLAP MEANS UNKNOWN: a run that ENTERS
+// its start (counted from the reporter entry, before annotate or the policy) while another run of
+// this start is starting or open (only the API or the UI does that, never `vitest run`) makes every
+// end unknown, a start that is then refused too; the mark is cleared only when nothing is starting
+// or open. Those ends give their holds no files, and their errors name nothing. PLACEHOLDER MODULES
+// MEAN UNKNOWN: under `experimental.preParse` or browser mode (any project) vitest registers modules
+// no worker made, so no run's end gives files (run-files.ts, placeholderModules); its errors count
+// as usual. The fast lane given back takes the files of the runs that ended under
+// it; the LAST row's files are fixed at its unlock, and a run still open then leaves them unknown.
+// A remote row gets the merge's, under the same rules.
 import { constants as osConstants } from 'node:os'
 import type { TestSpecification } from 'vitest/node'
-import type { Admission } from './queue/admit.js'
+import type { Admission, RunEnd } from './queue/admit.js'
 import type { Slot } from './queue/lock.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
 import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
-import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields, type RunResult } from './queue/record.js'
+import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields, type FileFacts, type RunResult } from './queue/record.js'
 import { checkRemoteOptions } from './remote/config.js'
 import { writeModules } from './remote/modules.js'
 import { routeStart } from './remote/start.js'
 import type { RemoteOptions } from './remote/types.js'
+import { HoldFiles, placeholderModules, runFilesOf, type RunFiles } from './run-files.js'
 
 /** A run of at most this many test files is SMALL: it may take the fast lane. */
 export const SMALL_MAX = 10
@@ -171,7 +185,11 @@ export interface WorkerTracker {
 }
 
 export interface RunHost {
-  config: { watch: boolean; dangerouslyIgnoreUnhandledErrors?: boolean }
+  /** `root`: the vitest root, which the run's test files are named from (run-files.ts);
+   *  `experimental.preParse` and `browser.enabled` mean no file facts (placeholderModules). */
+  config: { watch: boolean; dangerouslyIgnoreUnhandledErrors?: boolean; root?: string }
+  /** vitest's projects: one in browser mode means no file facts. */
+  projects?: readonly unknown[]
 }
 
 export type QueueModule = typeof import('./queue/index.js')
@@ -317,8 +335,11 @@ export interface RemoteMark {
   fields: Fields
   cfg: QueueConfig | null
   written: boolean
-  /** The merge's end, once seen (or at close, with no reason): what the row's result is read from. */
-  end?: { reason?: string; errors?: readonly unknown[]; redirectFailed: boolean }
+  /** The merge's end, once seen (or at close, with no reason): what the row's result is read from;
+   *  `files` only from the merge's own end (its modules). */
+  end?: { reason?: string; errors?: readonly unknown[]; files?: RunFiles; redirectFailed: boolean }
+  /** The files the merge started with (its onTestRunStart). */
+  specs?: readonly TestSpecification[]
 }
 
 const WATCH_LINE = `dvitest: watch mode is not queued — each run gets at most ${FAST_WORKERS} workers`
@@ -339,6 +360,13 @@ function exitStatus(code: unknown): number {
 const SIGNALS = new Set<number>(Object.values(osConstants.signals))
 /** 128 + a signal's number: the status of a run a signal stopped (Ctrl-C: 130). */
 const bySignal = (n: number): boolean => n > 128 && SIGNALS.has(n - 128)
+
+/** A hold's end for its release: the result and the files; undefined when there is neither. */
+function holdEnd(result: Ended | null, files: FileFacts | undefined): RunEnd | undefined {
+  const { files: fileStates, ...errors } = files ?? {}
+  const end: RunEnd = { ...(result === null ? {} : { result }), ...(fileStates === undefined ? {} : { fileStates }), ...errors }
+  return Object.keys(end).length === 0 ? undefined : end
+}
 
 /** The admission of one START of a vitest instance: its runs, and its watch runs. */
 export class QueueRun {
@@ -374,8 +402,20 @@ export class QueueRun {
   private readonly closing = new AbortController()
   /** Runs of this start that started (run mode, past the policy) and have not ended. */
   private runsOpen = 0
+  /** Starts that entered onTestRunStart and have not returned (annotate, the policy, the wait). */
+  private starting = 0
+  /** A start entered while another run was starting or open, and they have not all ended (or been
+   *  refused): OVERLAP MEANS UNKNOWN. */
+  private overlap = false
   /** The worst end of the runs that ended while the current slot was held. */
   private holdWorst: Ended | null = null
+  /** The files of the runs that ended while the current slot was held (run-files.ts). */
+  private holdFiles = new HoldFiles()
+  /** The runs of this start that started (counted, past their admission) and have not ended, with
+   *  the files each started with and whether its own admission held a slot. With one run open, an
+   *  end is that run's; with more, the ends are unknown (overlap), so which one an end takes does
+   *  not matter. */
+  private readonly runStarts: { specs: readonly TestSpecification[]; slotted: boolean }[] = []
 
   constructor(
     private readonly host: RunHost,
@@ -405,19 +445,43 @@ export class QueueRun {
   }
 
   async onTestRunStart(specs: readonly TestSpecification[]): Promise<void> {
+    // A START IS STARTING FROM THE REPORTER ENTRY: a run that enters while another is starting or
+    // open overlaps it, however late its annotate or policy resolves
+    if (this.starting + this.runsOpen > 0) this.overlap = true
+    this.starting += 1
     try {
-      await this.startRun(specs)
+      // a counted run's files are kept once its start is done (admitted or not): the order of these
+      // is the order vitest runs them in, and a run that waited is not put before one that did not
+      const run = await this.startRun(specs)
+      if (run !== null) this.runStarts.push({ specs, slotted: run.slotted })
     } finally {
+      // a start that is refused or not counted clears its mark too
+      this.starting -= 1
+      this.clearOverlap()
       this.dropKept()
     }
   }
 
-  private async startRun(specs: readonly TestSpecification[]): Promise<void> {
-    if (this.closed) return
+  /** The overlap ends when no run is starting or open. */
+  private clearOverlap(): void {
+    if (this.starting === 0 && this.runsOpen === 0) this.overlap = false
+  }
+
+  /** A run's start. Null when the run is not counted; else it goes on, ends in onTestRunEnd, and
+   *  `slotted` says whether its own admission held a slot (won or shared one). */
+  private async startRun(specs: readonly TestSpecification[]): Promise<{ slotted: boolean } | null> {
+    if (this.closed) return null
     // A REMOTE RUN: this start only merges the target's result. No slot, no policy: the policy was
-    // asked before the run left, and the slot was taken in the target's queue.
-    if (this.remote !== null) return
-    if (this.host.config.watch === true) return this.watchRun(specs)
+    // asked before the run left, and the slot was taken in the target's queue. The files it merges
+    // are kept for its row
+    if (this.remote !== null) {
+      this.remote.specs ??= specs
+      return null
+    }
+    if (this.host.config.watch === true) {
+      await this.watchRun(specs)
+      return null
+    }
     const files = specs.length
     // a fast lane the route kept is no admission for a run that is not small: it goes back as soon
     // as that is known, and the run waits for a normal slot (a kept slot is never a bypass, so
@@ -439,49 +503,59 @@ export class QueueRun {
     // THE POLICY RUNS FIRST: before the queue's settings (which can throw), the queue folder, the
     // queue module and the nested-run check, so no setting gets a run past a refusal
     await this.decide(specs, ctx, fields)
-    if (this.closed) return
-    // the run goes on: it ends in onTestRunEnd (a run still going at the release is unfinished)
+    if (this.closed) return null
+    // the run goes on: it ends in onTestRunEnd (a run still going at the release is unfinished). A
+    // run that entered while another was starting or open OVERLAPS it: neither gives file facts
+    // (onTestRunStart, onTestRunEnd)
     this.runsOpen += 1
+    return { slotted: await this.goOn(specs, ctx, fields, inherited, held.nestedCap) }
+  }
+
+  /** A counted run, past the policy: the queue's settings, and its admission. True when the
+   *  admission held a slot for it. */
+  private async goOn(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields, inherited: boolean, nestedCap: boolean): Promise<boolean> {
+    const files = specs.length
     // a nested cap holds no slot, so no release undoes it: a run that holds no slot starts from
     // the projects' own worker counts
     if (this.held === null) this.uncap()
     // a nested run under the fast lane (or under a marker it does not know) gets its cap, before
     // the queue's settings are read: neither a throw from them nor a queue that is off skips it
-    if (inherited && held.nestedCap) this.cap(specs)
+    if (inherited && nestedCap) this.cap(specs)
     let cfg: QueueConfig
     try {
       cfg = queueConfig(this.opts.queue ?? {}, process.env)
     } catch (e) {
       this.unavailable(e)
-      return
+      return false
     }
     if (!cfg.enabled) {
       this.sayOnce(`dvitest: admission bypassed (${cfg.offReason}) — running unqueued`)
-      return
+      return false
     }
     if (inherited) {
       // an ancestor holds a slot for this run, or it is nested: take none, but be counted
       recordInherited(cfg.dir, cfg.budget, 'vitest', fields)
-      return
+      return false
     }
     if (files === 0) {
       // nothing to run (`--changed` with nothing changed, `related` with nothing related): it
       // waits for nothing and takes no slot, but is counted
       recordNoFiles(cfg.dir, cfg.budget, 'vitest', fields)
-      return
+      return false
     }
     let q: QueueModule
     try {
       q = await this.deps.loadQueue()
     } catch (e) {
       this.unavailable(e)
-      return
+      return false
     }
     this.queued = true
     try {
-      await this.admitOnce(q, cfg, specs, ctx, fields)
+      return await this.admitOnce(q, cfg, specs, ctx, fields)
     } catch (e) {
       this.unavailable(e)
+      return false
     }
   }
 
@@ -567,11 +641,14 @@ export class QueueRun {
    * row and one line say so. A target that exited non-zero with a report that has no failure is RED.
    * The row is written later (writeRemote), when the exit status is final.
    */
-  private endRemote(reason?: string, errors?: readonly unknown[]): void {
+  private endRemote(reason?: string, errors?: readonly unknown[], modules?: readonly unknown[]): void {
     const m = this.remote
     if (m === null || m.end !== undefined) return
     const redirectFailed = this.deps.globalSetupRan() || this.deps.tracker.started > this.startedBase
-    m.end = { ...(reason === undefined ? {} : { reason }), ...(errors === undefined ? {} : { errors }), redirectFailed }
+    // THE FILES only from the merge's own end, named from this machine's vitest root (the report's
+    // paths were rewritten to it); on a redirectFailed row they are this machine's run
+    const files = modules === undefined ? undefined : this.runFiles(m.specs, modules, errors ?? [])
+    m.end = { ...(reason === undefined ? {} : { reason }), ...(errors === undefined ? {} : { errors }), ...(files === undefined ? {} : { files }), redirectFailed }
     if (redirectFailed) {
       this.deps.out(
         `dvitest: the remote result was not used — vitest ran this run here as well (no slot was taken here). The result above is this machine's. Please report it with your vitest version.`,
@@ -593,6 +670,12 @@ export class QueueRun {
     this.endRemote()
     const end = m.end!
     let result: Ended | null = null
+    let files: FileFacts | undefined
+    if (end.reason !== undefined && end.files !== undefined) {
+      const fold = new HoldFiles()
+      fold.add(end.files)
+      files = fold.facts()
+    }
     if (end.reason !== undefined) {
       result = this.endOf(end.reason, end.errors)
       const status = exitStatus(code ?? process.exitCode)
@@ -600,7 +683,7 @@ export class QueueRun {
       if (result === 'passed') result = !end.redirectFailed && m.rc !== 0 ? 'failed' : status === 0 ? 'passed' : bySignal(status) ? 'interrupted' : 'failed'
     }
     if (m.cfg?.enabled === true) {
-      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed: end.redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }), ...(result === null ? {} : { result }), ...(m.runMs === undefined ? {} : { runMs: m.runMs }) }, ...(m.routedBy === undefined ? {} : { routedBy: m.routedBy }), fields: m.fields })
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed: end.redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }), ...(result === null ? {} : { result }), ...(m.runMs === undefined ? {} : { runMs: m.runMs }), ...files }, ...(m.routedBy === undefined ? {} : { routedBy: m.routedBy }), fields: m.fields })
     }
   }
 
@@ -689,16 +772,16 @@ export class QueueRun {
   }
 
   /** Hold this start's one slot for this run: share a held normal slot, join the wait in flight,
-   *  or start the wait. Returns when a slot is held, or when none will be (bypassed, closed). */
-  private async admitOnce(q: QueueModule, cfg: QueueConfig, specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
+   *  or start the wait. True when a slot is held for it; false when none will be (bypassed, closed). */
+  private async admitOnce(q: QueueModule, cfg: QueueConfig, specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<boolean> {
     let waited = false
     for (;;) {
-      if (this.closed) return
+      if (this.closed) return false
       const held = this.held
       if (held !== null && (held.slot !== 'fast' || ctx.small)) {
         // share it; a small run on the fast lane gets the fast lane's worker cap
         if (held.slot === 'fast') this.cap(specs)
-        return
+        return true
       }
       // nothing held, or only the fast lane and this run is not small: it waits for a normal slot
       let w = this.pending
@@ -707,7 +790,7 @@ export class QueueRun {
           // the wait ended with no slot (bypassed, the queue failed): the run goes on unqueued,
           // and a run that is not small keeps no fast-lane cap
           if (held !== null) this.uncap()
-          return
+          return false
         }
         w = this.startWait(null, q, cfg, ctx, fields)
       } else if (w.small && !ctx.small) {
@@ -771,9 +854,12 @@ export class QueueRun {
       return
     }
     const fast = this.held
-    // THE RESULT IS PER HOLD: the runs that ended so far belong to the slot held until now
+    // THE RESULT IS PER HOLD: the runs that ended so far belong to the slot held until now (their
+    // files too); the runs still open stay counted
     const ended = this.holdWorst
     this.holdWorst = null
+    const endedFiles = this.holdFiles.facts()
+    this.holdFiles = new HoldFiles()
     this.held = a
     if (a.slot !== 'fast') this.uncap()
     // the workers, and any run they start, see that a slot is held for them, and which kind
@@ -781,7 +867,7 @@ export class QueueRun {
     setMarker()
     // a run that is not small has its normal slot: the fast lane goes back now, with the runs that
     // ended under it (a run still going goes on under the normal slot)
-    if (fast !== null) fast.release(ended === null ? undefined : { result: ended })
+    if (fast !== null) fast.release(holdEnd(ended, endedFiles))
   }
 
   /** The kind of slot this QueueRun holds; null when none. */
@@ -807,15 +893,25 @@ export class QueueRun {
     this.capped.clear()
   }
 
-  async onTestRunEnd(reason?: string, errors?: readonly unknown[]): Promise<void> {
-    if (this.remote !== null) return this.endRemote(reason, errors)
+  /** A run's end: vitest's reason, its unhandled errors and its test modules (`modules` undefined:
+   *  not given, so its files are unknown). */
+  async onTestRunEnd(reason?: string, errors?: readonly unknown[], modules?: readonly unknown[]): Promise<void> {
+    if (this.remote !== null) return this.endRemote(reason, errors, modules)
     const r = this.watchRuns.shift()
     if (r === undefined) {
       // run mode: the slot goes back at close, after the teardown and the workers; the run's end
       // is counted, and folded into the hold's result
       if (this.host.config.watch === true) return
+      const overlapped = this.overlap
       this.runsOpen = Math.max(0, this.runsOpen - 1)
+      this.clearOverlap()
       this.holdWorst = worse(this.holdWorst, this.endOf(reason, errors))
+      // OVERLAP MEANS UNKNOWN: an end of overlapping runs (only the API or the UI makes them) cannot
+      // be paired with its start, so the hold's files are unknown and its errors name nothing; a
+      // run that held no slot (bypassed, unqueued) gives its files to no hold
+      const start = this.runStarts.shift()
+      if (overlapped || start === undefined) this.holdFiles.add({ files: null, errorNames: [], errorMore: 0 })
+      else if (start.slotted) this.holdFiles.add(this.runFiles(start.specs, modules, errors ?? []))
       return
     }
     const end = Date.now()
@@ -823,6 +919,13 @@ export class QueueRun {
     const from = Math.max(r.at, this.lastWatchEnd)
     this.lastWatchEnd = end
     if (r.cfg?.enabled === true) recordWatch(r.cfg.dir, r.cfg.budget, r.inherited ? 'vitest:inherited' : 'vitest', r.at, end - from, r.fields)
+  }
+
+  /** One run's files from its end (run-files.ts); unknown under a config whose modules can be
+   *  placeholders (preParse, browser mode), its errors as usual. */
+  private runFiles(specs: readonly TestSpecification[] | undefined, modules: readonly unknown[] | undefined, errors: readonly unknown[]): RunFiles {
+    const run = runFilesOf(this.host.config.root, specs, modules, errors)
+    return placeholderModules(this.host.config, this.host.projects, specs) ? { ...run, files: null } : run
   }
 
   /**
@@ -885,10 +988,10 @@ export class QueueRun {
     // the marker goes with the last holder of this process, and follows what the others hold
     setMarker()
     const write = held.releaseSlot()
-    return (code) => {
-      const result = this.lastResult(code)
-      write(result === null ? undefined : { result })
-    }
+    // THE FILES ARE FIXED AT THE UNLOCK: a run still open now leaves them unknown, even if its end
+    // comes before the row is written
+    const files = this.runsOpen > 0 ? undefined : this.holdFiles.facts()
+    return (code) => write(holdEnd(this.lastResult(code), files))
   }
 }
 
@@ -998,7 +1101,8 @@ export function queuePlugin(opts: QueuePluginOptions = {}): { name: string; conf
           // sending side reads this line: before it, a failure may move the run; after it, never.
           sayStarted()
         },
-        onTestRunEnd: (_modules: unknown, errors: unknown, reason?: string) => run.onTestRunEnd(reason, Array.isArray(errors) ? errors : []),
+        // the run's test modules too: its row names each file and vitest's state for it (run-files.ts)
+        onTestRunEnd: (modules: unknown, errors: unknown, reason?: string) => run.onTestRunEnd(reason, Array.isArray(errors) ? errors : [], Array.isArray(modules) ? modules : undefined),
         ...targetSayers(),
       })
       if (prior === undefined) {
