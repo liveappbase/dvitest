@@ -227,9 +227,56 @@ When it is absent: no run ended under the slot, none was still going and the exi
 stopped before it started); a row of an older dvitest; an `admit()` caller that gave no result.
 A row with no result is unknown, never passed. A remote run's row has the same object (below). The
 name `dvitest` is the journal's own only on a row that carries the object: there an `annotate`
-field named `dvitest` is dropped; on any other row it is kept. An `annotate` field is never an
-object, so a reader takes `dvitest` as the facts when it is an object, and as the user's own value
-otherwise (the TypeScript type is that union).
+field named `dvitest` is dropped; on any other row it is kept when it is a plain value. An
+`annotate` field `dvitest` that is an object (a JavaScript caller; the type allows only plain
+values) is dropped on every row, so a reader takes `dvitest` as the facts when it is an object, and
+as the user's own value otherwise (the TypeScript type is that union).
+
+The same object records each test file of the runs and vitest's observed state for it at the run
+end. The row records what vitest observed; it does not say why a file failed or which file made a
+run red (`result` says whether the run was red):
+
+- `files`: a map from each test file (its path from the vitest root, with `/`) to its state:
+  `passed`, `failed`, `skipped` (every test in it skipped), `pending` (collected, with no result: for example a
+  worker killed in a test body, or a type checker that gave no result), `queued` (not started, or held while its import had not finished:
+  the files a `--bail` never started, or a worker killed while it imported the file). A file with
+  two different states in the runs of one slot (or in two projects of one run, or in the runtime and
+  the typecheck run of one file) is `mixed`. A file
+  a `--bail` cut short can be `passed`.
+- `errorFiles`: the files of the run that an unhandled error names (vitest's `VITEST_TEST_PATH`:
+  the file the worker was running when the error came, which is not always its cause), sorted, at
+  most 20. `errorFilesMore`: how many errors name no file of the run (a crashed worker, a
+  globalSetup, a file not in the run), plus the names past the 20. Each is written only when it has
+  something to say, so a row can have `errorFiles` alone or `errorFilesMore` alone. They are
+  written whenever a run had unhandled errors, whatever its `result`.
+  `dangerouslyIgnoreUnhandledErrors` only removes the errors' effect on the result: a run that
+  otherwise passed stays `passed`, with the named error still recorded, and a run with a failed
+  file is still `failed`.
+
+`files` is written only when it is complete: every test file a run started with is in the run's
+end (the runtime and the typecheck run of one file each count; they are one name; when vitest
+gives the two the same task id, which a hash collision can do, there is no `files`), each can be
+named inside the project, and the slot's runs have at most 20 files. Otherwise there is no `files`
+for the whole slot (a globalSetup that throws ends the run with no file; a worker that never
+started leaves its file out). OVERLAPPING RUNS GIVE NO FILE FACTS: when a run starts while another
+run of the same vitest is still starting or going (a start counts from the moment vitest starts it,
+before `annotate` or the `policy` answer; only the API or the UI does that, never `vitest run`), no
+end of those runs can be told apart, so every slot they end under has no `files`, and their errors
+add nothing to `errorFiles` or `errorFilesMore`; a start that is then refused still makes the facts
+of the run that was open unknown. NO `files` UNDER `experimental.preParse` OR BROWSER MODE (in any
+project): vitest then registers the test files before any worker runs them, so a run that never
+ran a file (a globalSetup that throws, a page that does not open) still ends with it, as `pending`
+or `queued`. Their errors are recorded as usual. The rule reads THIS machine's config: on a remote
+row it is the sending machine's, so a config that turns these on only on a target is not supported. The names are the project's own spelling of the file: a test file that is a link inside
+the project is named by its link path, and no path outside the project is ever written. A run
+whose own admission held no slot (its admission was bypassed, even while the fast lane was held
+for another run) gives its files to no row. None of the three keys is written when no
+run ended under the slot (Ctrl-C in `vitest run`, the fast lane given back while its run goes on),
+or when a run was still going when the slot went back for the last time; the fast lane given back
+for a normal slot records the runs that ended under it, and a run still going moves on to the
+normal slot's row. Absent means unknown. Through the API or the UI's rerun button, vitest can in
+rare cases hand a later run an earlier run's file that was not part of it; that file is then
+recorded with the later run.
 
 A vitest start holds at most one slot. Through the API or the UI's rerun button, a run can start
 while another runs or waits: a run that starts during a wait joins that wait, and a run that
@@ -281,6 +328,13 @@ hold row, for when you learn the result later), and
 null when no row was written: the wait was aborted, or the journal could not be written (the
 admission is otherwise the same). `<pid>@<ts>` is not unique: two admissions by one process in the
 same millisecond have the same `ts`. `admit({ files })` puts the file count on the waiting file.
+`release()` and the row writer also take the per-file facts: `fileStates` (written as the row's
+`files`, the map above; `files` is the count `admit()` takes, so an end that carries a count
+writes no map), `errorFiles` and `errorFilesMore`. Each name is checked again (a path from the
+project's root with `/`: not empty, no NUL, no empty part, so no leading or trailing `/` and no
+`//`, no `.` or `..` part, no `\`, no drive prefix such as `C:`, at most 1024 UTF-8 bytes): a bad
+name drops the whole map, and a bad error name is counted in `errorFilesMore`. `recordHold()` checks
+a row's `dvitest` object the same way. A row whose `result` is `error` has none of the three.
 The entry also exports the slot lock
 (`acquireSlot`, `slotHolders`, `FAST_SLOT`), the budget (`slotBudget`, `effectiveCpus`,
 `CEILING`), the journals (`recordAdmit`, `readAdmits`, `readHolds`, `statsReport`), the waiters
@@ -787,7 +841,11 @@ targetRunS }`: `result` is `passed`, `failed`, `interrupted`, or `error` for a r
 no usable report (`remoteFailed` says why); a target exit code that is not 0 with a passed report,
 or a final exit code here that is not 0 (a coverage merge that throws after the merge), is
 `failed`, but a final exit 130 here (Ctrl-C) makes it `interrupted`; on a `redirectFailed` row it is this machine's run; a merge that never reached its end
-has none. The row is written once vitest has closed. `targetRunS` is the run's own time
+has none. The row also has `files`, `errorFiles` and `errorFilesMore`, as on a hold row (above),
+from the merge's end, named from this machine's vitest root. A merge replays the target's run: a
+`--bail` there gives `failed` here, with the files it never started `queued`. On a
+`redirectFailed` row they are this machine's run; a row with `error`, or a merge that never reached
+its end, has none of the three keys. The row is written once vitest has closed. `targetRunS` is the run's own time
 on the target: from its `started` line to its `ended` line (the target prints
 `dvitest: ended <run>` after its run gave its slot back there), both as this machine received
 them, on a monotonic clock. It is display data: the lines are on stderr, which a test can also

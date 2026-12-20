@@ -29,7 +29,7 @@ import { loadavg } from 'node:os'
 import { resolve } from 'node:path'
 import { DEFAULT_MAX_WAIT_MS, DIR_ENV, defaultQueueDir } from './config.js'
 import { acquireSlot, FAST_SLOT, type Slot, type SlotKind } from './lock.js'
-import { extraFields, recordAdmit, recordHold, runFacts, treeName, withFacts, type Fields, type RunResult } from './record.js'
+import { extraFields, recordAdmit, recordHold, runFacts, treeName, withFacts, type Fields, type FileState, type RunResult } from './record.js'
 import { enterWaiting, type WaiterTicket } from './waiters.js'
 
 export interface AdmitOptions {
@@ -94,15 +94,27 @@ export interface Admission {
   /**
    * Gives the slot back, then writes ONE hold row. The slot goes first: a slow or failing write
    * must never keep a slot that every waiter is behind. A second call writes no second row.
-   * `result`, when the caller knows how its run ended, goes on the hold row (`dvitest.result`).
+   * `result`, when the caller knows how its run ended, goes on the hold row (`dvitest.result`), and
+   * so do the per-file facts it gives (`fileStates`, written as the row's `files`, `errorFiles`,
+   * `errorFilesMore`: names from the vitest root, each checked again here: record.ts, runFacts).
    */
-  release: (end?: { result?: RunResult }) => void
+  release: (end?: RunEnd) => void
   /**
    * Gives the slot back NOW, and returns the function that writes the hold row (once, shared with
    * `release`): for a caller that learns how its work ended only after the slot must be free. The
    * row's time and `heldS` are those of the slot's return.
    */
-  releaseSlot: () => (end?: { result?: RunResult }) => void
+  releaseSlot: () => (end?: RunEnd) => void
+}
+
+/** How the work of a hold ended, for its row: the result and the per-file facts (all optional).
+ *  The states map is `fileStates` here and `files` on the row: `files` is a count on admit(), and
+ *  an end that carries one is not a map. */
+export interface RunEnd {
+  result?: RunResult
+  fileStates?: Record<string, FileState>
+  errorFiles?: string[]
+  errorFilesMore?: number
 }
 
 const POLL_MS = 1000
@@ -315,7 +327,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
   /** The slot goes back first: a slow or failing write must never keep a slot every waiter is behind. */
   // THE HOLD ENDS AT THE FIRST UNLOCK: a later release writes the row with that time
   let unlocked: { at: number; load1: number } | null = null
-  const releaseSlot = (): ((end?: { result?: RunResult }) => void) => {
+  const releaseSlot = (): ((end?: RunEnd) => void) => {
     won.release()
     if (unlocked === null) {
       // the clock first: the load sample is not part of the hold
@@ -329,7 +341,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
       unlocked = { at, load1 }
     }
     const { at, load1 } = unlocked
-    return (end?: { result?: RunResult }) => {
+    return (end?: RunEnd) => {
       if (heldRowWritten) return
       heldRowWritten = true
       recordHold(opts.dir, {
@@ -341,7 +353,8 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
         pid: process.pid,
         load1,
         slot: kindOf,
-        ...withFacts(extra, runFacts({ result: end?.result })),
+        // only the hold's own facts: never a remote run's time
+        ...withFacts(extra, runFacts({ result: end?.result, files: end?.fileStates, errorFiles: end?.errorFiles, errorFilesMore: end?.errorFilesMore })),
       })
     }
   }
@@ -353,7 +366,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
     index: won.index,
     fd: won.fd,
     ts: admitted.written ? admitted.ts : null,
-    release: (end?: { result?: RunResult }) => releaseSlot()(end),
+    release: (end?: RunEnd) => releaseSlot()(end),
     releaseSlot,
   }
 }

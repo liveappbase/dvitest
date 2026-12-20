@@ -7,6 +7,7 @@
 // the run: vitest exits 130 with no run end, and the hold row written at exit says "interrupted".
 // J4: a globalSetup teardown that throws after green tests: exit 1 and ONE hold row, "failed"
 // (vitest sets the code after its onClose hooks); CONTROL: the same run, teardown fine, "passed".
+// The run's files (FF), captured before the teardown, are on the row in both. J1/J2 carry them too.
 // J5: a run of 2 files that waits (slot-0 and the fast lane held): its waiting file says `files: 2`,
 // `local: true`, `targets: []`.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -98,7 +99,7 @@ describe('J1/J2: the hold row says how the run ended', () => {
     const r = await runFixture(queued(), { args: ['two/'] })
     expect(r.code).toBe(0)
     expect(r.holds).toHaveLength(1)
-    expect(r.holds[0].dvitest).toEqual({ result: 'passed' })
+    expect(r.holds[0].dvitest).toEqual({ result: 'passed', files: { 'two/g1.test.mjs': 'passed', 'two/g2.test.mjs': 'passed' } })
   })
 
   it('J2: the same fixture with one failing test: dvitest.result "failed"', async () => {
@@ -107,7 +108,7 @@ describe('J1/J2: the hold row says how the run ended', () => {
     const r = await runFixture(dir, { args: ['two/'] })
     expect(r.code).toBe(1)
     expect(r.holds).toHaveLength(1)
-    expect(r.holds[0].dvitest).toEqual({ result: 'failed' })
+    expect(r.holds[0].dvitest).toEqual({ result: 'failed', files: { 'two/g1.test.mjs': 'passed', 'two/g2.test.mjs': 'passed', 'two/g3.test.mjs': 'failed' } })
   })
 
   it('J3: Ctrl-C during the run: exit 130, and the hold row says "interrupted"', async () => {
@@ -128,7 +129,8 @@ describe('J1/J2: the hold row says how the run ended', () => {
       const r = await runFixture(dir, { args: ['two/'], env: { ...env } })
       expect(r.code, r.output).toBe(code)
       expect(r.holds, JSON.stringify(env)).toHaveLength(1)
-      expect(r.holds[0].dvitest, JSON.stringify(env)).toEqual({ result: want })
+      // the files were captured before the teardown: they survive either exit status
+      expect(r.holds[0].dvitest, JSON.stringify(env)).toEqual({ result: want, files: { 'two/g1.test.mjs': 'passed', 'two/g2.test.mjs': 'passed' } })
     }
   })
 

@@ -40,13 +40,24 @@
 //   row, "failed"; CONTROL: the same provider, its merge fine: exit 0, "passed".
 // - HX the route keeps its check of the target next to the park file (health.json): a probe that
 //   fails records `ok: false` with a fixed reason; a later run whose probe answers records `ok: true`.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+// - FF-X the remote row records each test file of the merge and vitest's state for it, named from
+//   THIS machine's vitest root: X1 a green merge, all `passed`, no errorFiles; FF-X2 one failing
+//   file, with a vitest root below the git top and the target's top elsewhere: `tests/a.test.mjs`;
+//   FF-X3 a serial `--bail=1` on the target, replayed by the merge: the failing file `failed`, the
+//   never-started ones `queued`, and the merge's result `failed` (the merge gives `failed` where a
+//   local bail gives `interrupted`: pinned); X4 exit code 1 with a green report: `failed`, every
+//   file `passed`; X7 a coverage merge that throws after the end: `failed`, the files kept (CONTROL
+//   `passed`, the same files); X3 an `error` row: neither key; FF-X5 redirectFailed, the target and
+//   this machine given different outcomes: this machine's files. FF-X6 an unhandled rejection on
+//   the target in a file whose assertions pass: `errorFiles` names it from this machine's vitest
+//   root (the target's git top elsewhere).
+import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
-import { cleanupFixtures } from './support/fixture.js'
+import { cleanupFixtures, freshFixture, tempDir } from './support/fixture.js'
 import { holder, killChildren, waitFor } from './support/queue.js'
-import { freshRemote, git, runRemote, startRemote, transportCalls } from './support/remote.js'
+import { freshRemote, git, GITIGNORE, runRemote, startRemote, transportCalls, writeRemoteConfig } from './support/remote.js'
 
 afterEach(killChildren)
 afterAll(cleanupFixtures)
@@ -447,7 +458,8 @@ describe('X1-X6: the remote row says how the run ended', () => {
     expect(a.dvitest.result).toBe('passed')
     expect(a.dvitest.targetRunS).toBeGreaterThan(0)
     expect(a.dvitest.targetRunS).toBeLessThan(a.resultS)
-    expect(Object.keys(a.dvitest).sort()).toEqual(['result', 'targetRunS'])
+    expect(Object.keys(a.dvitest).sort()).toEqual(['files', 'result', 'targetRunS'])
+    expect(a.dvitest.files).toEqual({ 'tests/b.test.mjs': 'passed', 'tests/c.test.mjs': 'passed' })
   })
 
   it('X2: the failing test of the fixture: failed', async () => {
@@ -462,6 +474,8 @@ describe('X1-X6: the remote row says how the run ended', () => {
     const a = row(r)
     expect(a.dvitest.result).toBe('error')
     expect(typeof a.remoteFailed).toBe('string')
+    // an error row: no file facts
+    for (const k of ['files', 'errorFiles', 'errorFilesMore']) expect(a.dvitest).not.toHaveProperty(k)
   })
 
   it('X7: the coverage merge hook throws after the merge ended: exit 1, one remote row "failed"; CONTROL merge fine: "passed"', async () => {
@@ -474,6 +488,8 @@ describe('X1-X6: the remote row says how the run ended', () => {
       const rows = r.admits.filter((a) => a.remote === 't1')
       expect(rows, mode).toHaveLength(1)
       expect(rows[0].dvitest.result, mode).toBe(want)
+      // the files of the merge's end are kept whatever the merge did after it
+      expect(rows[0].dvitest.files, mode).toEqual({ 'tests/b.test.mjs': 'passed', 'tests/c.test.mjs': 'passed' })
     }
   })
 
@@ -496,6 +512,7 @@ describe('X1-X6: the remote row says how the run ended', () => {
     const a = row(r)
     expect(a.remoteFailed).toBeUndefined()
     expect(a.dvitest.result).toBe('failed')
+    expect(a.dvitest.files).toEqual({ 'tests/b.test.mjs': 'passed', 'tests/c.test.mjs': 'passed' })
   })
 
   it("X5: a run vitest also ran here (redirectFailed): this machine's result", async () => {
@@ -511,5 +528,75 @@ describe('X1-X6: the remote row says how the run ended', () => {
     expect(r.code, r.output).toBe(0)
     const seen = read(out).split('\n').filter(Boolean).map((l) => JSON.parse(l))
     expect(seen).toEqual([{ here: { runs: [expect.objectContaining({ target: 't1', tree: basename(dir) })], unreadable: 0 } }])
+  })
+
+  it('FF-X2: one failing file is named from THIS machine\'s vitest root (below the git top; the target\'s top elsewhere)', async () => {
+    // an outer repository with the project in a folder of it: the vitest root is not the git top
+    const src = freshFixture()
+    const outer = tempDir()
+    const dir = join(outer, 'proj')
+    cpSync(src, dir, { recursive: true })
+    writeRemoteConfig(dir, {})
+    writeFileSync(join(outer, '.gitignore'), GITIGNORE)
+    git(outer, 'init', '-q')
+    git(outer, 'config', 'maintenance.auto', 'false')
+    git(outer, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    git(outer, 'add', '-A')
+    git(outer, 'commit', '-qm', 'outer')
+    git(outer, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const r = await runRemote(dir, { args: ['tests/a.test.mjs', 'tests/b.test.mjs'] })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.globalSetup, 'the run went away').toBe(0)
+    expect(r.code).toBe(1)
+    expect(row(r).dvitest).toMatchObject({ result: 'failed', files: { 'tests/a.test.mjs': 'failed', 'tests/b.test.mjs': 'passed' } })
+    expect(Object.keys(row(r).dvitest.files)).toEqual(['tests/a.test.mjs', 'tests/b.test.mjs'])
+  })
+
+  it("FF-X6: an unhandled rejection on the target in b, whose assertions pass: errorFiles names b from THIS machine's vitest root (the target's top elsewhere)", async () => {
+    const src = freshFixture()
+    const outer = tempDir()
+    const dir = join(outer, 'proj')
+    cpSync(src, dir, { recursive: true })
+    writeRemoteConfig(dir, {})
+    writeFileSync(join(dir, 'tests', 'b.test.mjs'), "import { expect, it } from 'vitest'\nit('leaves an unhandled rejection', async () => {\n  Promise.reject(new Error('unhandled on the target'))\n  await new Promise((r) => setTimeout(r, 20))\n  expect(1).toBe(1)\n})\n")
+    writeFileSync(join(outer, '.gitignore'), GITIGNORE)
+    git(outer, 'init', '-q')
+    git(outer, 'config', 'maintenance.auto', 'false')
+    git(outer, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    git(outer, 'add', '-A')
+    git(outer, 'commit', '-qm', 'outer')
+    git(outer, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const r = await runRemote(dir, { args: ['tests/b.test.mjs', 'tests/c.test.mjs'] })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.globalSetup, 'the run went away').toBe(0)
+    expect(r.code).toBe(1)
+    expect(row(r).dvitest).toEqual({ result: 'failed', targetRunS: expect.any(Number), files: { 'tests/b.test.mjs': 'passed', 'tests/c.test.mjs': 'passed' }, errorFiles: ['tests/b.test.mjs'] })
+  })
+
+  it('FF-X3: a serial --bail=1 on the target, replayed by the merge: a failed, the never-started files queued, the merge result failed', async () => {
+    const dir = freshRemote()
+    // the failing file is the largest, so the sequencer runs it first
+    writeFileSync(join(dir, 'tests', 'a.test.mjs'), `${read(join(dir, 'tests', 'a.test.mjs'))}${'// a larger file runs first\n'.repeat(200)}`)
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-qm', 'bigger a')
+    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const r = await runRemote(dir, { args: ['--bail=1', '--no-file-parallelism'] })
+    expect(r.calls).toEqual(['probe t1', 'run t1'])
+    expect(r.code).toBe(1)
+    expect(row(r).dvitest).toMatchObject({ result: 'failed', files: { 'tests/a.test.mjs': 'failed', 'tests/b.test.mjs': 'queued', 'tests/c.test.mjs': 'queued' } })
+  })
+
+  it("FF-X5: redirectFailed, b failing on the target and passing here: the row has this machine's files", async () => {
+    const dir = freshRemote({ unredirect: true })
+    writeRemoteTargetEnv(dir, { DVT_ON_TARGET: '1' })
+    writeFileSync(join(dir, 'tests', 'b.test.mjs'), "import { expect, it } from 'vitest'\nit('passes here only', () => { expect(process.env.DVT_ON_TARGET).toBeUndefined() })\n")
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-qm', 'b differs on the target')
+    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const r = await runRemote(dir, { args: GREEN })
+    expect(r.globalSetup, 'vitest ran the run here as well').toBe(1)
+    // the target's own row: the target's outcome differed
+    expect(jsonl(join(dir, 'target-queue', 'holds.jsonl')).map((h) => h.dvitest)).toEqual([{ result: 'failed', files: { 'tests/b.test.mjs': 'failed', 'tests/c.test.mjs': 'passed' } }])
+    expect(row(r)).toMatchObject({ redirectFailed: true, dvitest: { result: 'passed', files: { 'tests/b.test.mjs': 'passed', 'tests/c.test.mjs': 'passed' } } })
   })
 })

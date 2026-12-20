@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Queue
+
+- A hold row's `dvitest` object records each test file of the runs and vitest's state for it at the run end: `files` maps the file's path from the vitest root to `passed`, `failed`, `skipped`, `pending` or `queued` (`mixed` when the runs of one slot, two projects of one run, or the runtime and the typecheck run of one file give it two states). `errorFiles` names the files of the run that an unhandled error names (at most 20, sorted), and `errorFilesMore` counts the errors that name none, plus the distinct names past the 20, written whatever the result (`dangerouslyIgnoreUnhandledErrors` only removes the errors' effect on the result: an otherwise passing run stays `passed` with the named error still recorded, and a run with a failed file is still `failed`); each is written only when it has something to say, so either can be alone. `files` is written only when it is complete (every file each run started with is in its end, the runtime and the typecheck run of a file each counted, by distinct modules, so a task id the two share leaves `files` absent, each can be named inside the project, at most 20 files); a run whose own admission was bypassed gives its files to no row, and runs that overlap (a run started while another is still starting or going, counted from the moment vitest starts it, which only the API or the UI does) give no file facts at all: no `files`, and their errors add nothing to `errorFiles` or `errorFilesMore` (a start that is then refused still makes the open run's facts unknown). A run under `experimental.preParse` or browser mode (in any project) has no `files`, its errors recorded as usual: vitest then registers the test files before any worker runs them, so a file that never ran still ends as `pending` or `queued`. None of the three keys is written when no run ended under the slot or a run was still going when the slot went back for the last time; the fast lane given back for a normal slot records the runs that ended under it. `release()` and the row writer of `admit()` take the same facts as `fileStates` (the row's `files`: `files` stays the count `admit()` takes), `errorFiles` and `errorFilesMore`, and check each name again: only a path inside the project is ever written. `recordHold()` checks a row's facts the same way. `recordHold()` and `recordAdmit()` never throw: a row they cannot read (a getter that throws) is not written.
+- An `annotate` field `dvitest` that is an object (a JavaScript caller; the type allows only plain values) is dropped on every row, so it is never read as the row's facts. A plain value is kept where it was.
+
+### Remote
+
+- A remote run's row has the same `files`, `errorFiles` and `errorFilesMore`, from the merge's end, named from this machine's vitest root (on a `redirectFailed` row, this machine's run; none of the three keys on an `error` row, even when a caller of `recordAdmit()` gives them, or a merge that never reached its end).
+
 ## 0.2.8
 
 ### Queue

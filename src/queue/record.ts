@@ -26,8 +26,12 @@
 // the rows that have them: `{ ..., "dvitest": { "result": "failed", "targetRunS": 61.2 } }`. An
 // annotate field is a plain value (`Fields`), never an object, so no annotate field can forge it; on
 // a row that carries the object, an annotate field named `dvitest` is dropped, and on any other row
-// it is kept. A missing object, or a missing fact in it, means UNKNOWN: an older dvitest writes none.
+// it is kept when it is a plain value (an object, which only a JavaScript caller can give, is
+// dropped). A missing object, or a missing fact in it, means UNKNOWN: an older dvitest writes none.
 // So a READER's `dvitest` is the facts when it is an object, and a user's plain value otherwise.
+// The per-file facts (`files`, `errorFiles`, `errorFilesMore`) come in as NAMES and runFacts, the
+// one builder of the object, checks each again (isProjectName) and applies the cut: no caller of
+// the public release can write a path outside the project.
 //
 // ONE ROW BUILDER. Every admission row (an admission, a bypass, an inherited run, a refusal) is
 // built by recordAdmit below, so the readers of the journal see one shape. A refusal is a row
@@ -49,18 +53,92 @@ const RESULTS: readonly string[] = ['passed', 'failed', 'interrupted', 'error'] 
 /** Is `v` one of the run results? */
 export const isRunResult = (v: unknown): v is RunResult => typeof v === 'string' && RESULTS.includes(v)
 
+/** Vitest's own state of a test file at the run end (`queued`: never started, or held while its
+ *  import was not finished; `pending`: collected, no result), or `mixed` for a file that has two
+ *  different states in the runs of one row. */
+export type FileState = 'passed' | 'failed' | 'skipped' | 'pending' | 'queued' | 'mixed'
+
+const FILE_STATES: readonly string[] = ['passed', 'failed', 'skipped', 'pending', 'queued', 'mixed'] satisfies FileState[]
+
+/** Is `v` one of the file states? */
+export const isFileState = (v: unknown): v is FileState => typeof v === 'string' && FILE_STATES.includes(v)
+
+/** At most this many test files are named on a row (`files`, `errorFiles`). */
+export const MAX_FILES = 20
+/** A file name is at most this many UTF-8 bytes. */
+export const MAX_NAME_BYTES = 1024
+
+/** Is `name` a canonical path inside the project (relative to its vitest root, `/` separators): every
+ *  part non-empty and not `.` or `..`, no backslash, no NUL, no drive prefix, no leading or trailing
+ *  `/`, at most MAX_NAME_BYTES? Nothing outside the project can be written as one. */
+export function isProjectName(name: unknown): name is string {
+  if (typeof name !== 'string' || name === '') return false
+  if (name.includes('\\') || name.includes('\0') || /^[A-Za-z]:/.test(name)) return false
+  if (Buffer.byteLength(name, 'utf8') > MAX_NAME_BYTES) return false
+  return name.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
+}
+
 /** The run facts of a journal row, in its `dvitest` object. A missing fact is unknown. */
 export interface RunFacts {
   result?: RunResult
   /** A remote run's own time on its target, in seconds to one decimal (monotonic, this machine). */
   targetRunS?: number
+  /** Each test file of the run, by its path from the vitest root, and vitest's state for it at the
+   *  run end. Only when every file of the run could be named, and at most MAX_FILES of them. */
+  files?: Record<string, FileState>
+  /** The files of the run that an unhandled error names (vitest's `VITEST_TEST_PATH`), sorted, at
+   *  most MAX_FILES. */
+  errorFiles?: string[]
+  /** How many unhandled errors name no file of the run (or one past the MAX_FILES cut). */
+  errorFilesMore?: number
 }
 
-/** The facts as written: only a known result and a finite run time >= 0; undefined when none is. */
-export function runFacts(p: { result?: unknown; runMs?: unknown }): RunFacts | undefined {
+/** The per-file facts a release or a remote row is given (names, never paths: each is checked). */
+export interface FileFacts {
+  files?: Record<string, FileState>
+  errorFiles?: string[]
+  errorFilesMore?: number
+}
+
+/** `files` as written: a plain object of at most MAX_FILES canonical names, each a file state, its
+ *  keys sorted; undefined when any of that does not hold (never a part of the map). */
+function filesFact(v: unknown): Record<string, FileState> | undefined {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return undefined
+  const entries = Object.entries(v as Record<string, unknown>)
+  if (entries.length === 0 || entries.length > MAX_FILES) return undefined
+  if (!entries.every(([k, s]) => isProjectName(k) && isFileState(s))) return undefined
+  return Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) as Record<string, FileState>
+}
+
+/** `errorFiles` and `errorFilesMore` as written: the canonical names, sorted and cut to MAX_FILES;
+ *  every other entry, and every name past the cut, counted in `errorFilesMore` (a positive safe
+ *  integer given is added; anything else given there is not). */
+function errorFacts(names: unknown, more: unknown): { errorFiles?: string[]; errorFilesMore?: number } {
+  let count = typeof more === 'number' && Number.isSafeInteger(more) && more > 0 ? more : 0
+  const good = new Set<string>()
+  if (Array.isArray(names)) {
+    for (const n of names) {
+      if (isProjectName(n)) good.add(n)
+      else count += 1
+    }
+  }
+  const sorted = [...good].sort()
+  count += Math.max(0, sorted.length - MAX_FILES)
+  const kept = sorted.slice(0, MAX_FILES)
+  return { ...(kept.length > 0 ? { errorFiles: kept } : {}), ...(count > 0 ? { errorFilesMore: Math.min(count, Number.MAX_SAFE_INTEGER) } : {}) }
+}
+
+/** The facts as written: only a known result, a finite run time >= 0 and file facts that hold
+ *  (files and errorFacts above); undefined when none is. */
+export function runFacts(p: { result?: unknown; runMs?: unknown; files?: unknown; errorFiles?: unknown; errorFilesMore?: unknown }): RunFacts | undefined {
+  // AN `error` ROW HAS NO FILE FACTS: it had no usable report, so nothing per file is known
+  const noFiles = p.result === 'error'
+  const files = noFiles ? undefined : filesFact(p.files)
   const f: RunFacts = {
     ...(isRunResult(p.result) ? { result: p.result } : {}),
     ...(typeof p.runMs === 'number' && Number.isFinite(p.runMs) && p.runMs >= 0 ? { targetRunS: Math.round(p.runMs / 100) / 10 } : {}),
+    ...(files === undefined ? {} : { files }),
+    ...(noFiles ? {} : errorFacts(p.errorFiles, p.errorFilesMore)),
   }
   return Object.keys(f).length === 0 ? undefined : f
 }
@@ -175,11 +253,12 @@ export function extraFields(fields: Fields | undefined): Fields {
 }
 
 /** A row's extra fields and its run facts: on a row with facts, `dvitest` is the facts (a caller's
- *  field of that name is dropped); on any other row the caller's field is kept. */
+ *  field of that name is dropped); on any other row the caller's field is kept when it is a plain
+ *  value (an object, which only a JavaScript caller can give, is dropped: it is never facts). */
 export function withFacts(extra: Fields, facts: RunFacts | undefined): Record<string, unknown> {
-  if (facts === undefined) return extra
-  const { dvitest: _dropped, ...rest } = extra
-  return { ...rest, dvitest: facts }
+  const { dvitest: given, ...rest } = extra
+  if (facts !== undefined) return { ...rest, dvitest: facts }
+  return given !== null && typeof given === 'object' ? rest : extra
 }
 
 /** What one admission row says; recordAdmit adds the time, the tree and the pid. */
@@ -203,7 +282,8 @@ export interface AdmitParts {
   unqueued?: true
   /** The run went to a target: it took no slot here, and its time is submit to result. */
   /** `result`: how it ended; `runMs`: its own run time on the target (both in `dvitest`). */
-  remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string; waitMs?: number; result?: RunResult; runMs?: number }
+  /** `files`, `errorFiles`, `errorFilesMore`: the merge's per-file facts (names, checked again). */
+  remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string; waitMs?: number; result?: RunResult; runMs?: number } & FileFacts
   /** The route rule that sent the run, or failed it (`routedBy`). */
   routedBy?: string
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
@@ -217,7 +297,13 @@ export interface AdmitParts {
  */
 export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: number; written: boolean } {
   const at = p.at ?? Date.now()
-  const ts = new Date(at).toISOString()
+  let ts: string
+  // a time that is not one (NaN) has no ISO form: no row
+  try {
+    ts = new Date(at).toISOString()
+  } catch {
+    return { ts: '', at, written: false }
+  }
   let load1 = p.load1
   if (load1 === undefined) {
     try {
@@ -232,40 +318,66 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
   } catch {
     /* a working directory that is gone: no tree name */
   }
-  const r: AdmitRecord = {
-    ts,
-    waitedS: Math.round((p.waitedMs ?? 0) / 1000),
-    budget: p.budget,
-    load1,
-    kind: p.kind,
-    bypassed: p.bypassed,
-    tree,
-    pid: process.pid,
-    ...(p.slot === undefined ? {} : { slot: p.slot }),
-    ...(p.forced === undefined ? {} : { forced: p.forced }),
-    ...(p.refused === undefined ? {} : { refused: true as const, refusal: p.refused }),
-    ...(p.watch === undefined ? {} : { watch: true as const }),
-    ...(p.unqueued === true ? { unqueued: true as const } : {}),
-    ...(p.watch?.durationMs === undefined ? {} : { unqueued: true as const, durationS: Math.round(p.watch.durationMs / 100) / 10 }),
-    ...(p.remote === undefined
-      ? {}
-      : {
-          remote: p.remote.target,
-          resultS: Math.round(p.remote.resultMs / 100) / 10,
-          ...(p.remote.redirectFailed === true ? { redirectFailed: true as const } : {}),
-          ...(p.remote.failed === undefined ? {} : { remoteFailed: p.remote.failed }),
-          ...(p.remote.waitMs === undefined ? {} : { targetWaitS: Math.round(p.remote.waitMs / 100) / 10 }),
-        }),
-    ...(p.routedBy === undefined ? {} : { routedBy: p.routedBy }),
-    ...withFacts(extraFields(p.fields), p.remote === undefined ? undefined : runFacts(p.remote)),
+  let r: AdmitRecord
+  // a caller's part that cannot be read (a getter that throws) writes no row
+  try {
+    r = {
+      ts,
+      waitedS: Math.round((p.waitedMs ?? 0) / 1000),
+      budget: p.budget,
+      load1,
+      kind: p.kind,
+      bypassed: p.bypassed,
+      tree,
+      pid: process.pid,
+      ...(p.slot === undefined ? {} : { slot: p.slot }),
+      ...(p.forced === undefined ? {} : { forced: p.forced }),
+      ...(p.refused === undefined ? {} : { refused: true as const, refusal: p.refused }),
+      ...(p.watch === undefined ? {} : { watch: true as const }),
+      ...(p.unqueued === true ? { unqueued: true as const } : {}),
+      ...(p.watch?.durationMs === undefined ? {} : { unqueued: true as const, durationS: Math.round(p.watch.durationMs / 100) / 10 }),
+      ...(p.remote === undefined
+        ? {}
+        : {
+            remote: p.remote.target,
+            resultS: Math.round(p.remote.resultMs / 100) / 10,
+            ...(p.remote.redirectFailed === true ? { redirectFailed: true as const } : {}),
+            ...(p.remote.failed === undefined ? {} : { remoteFailed: p.remote.failed }),
+            ...(p.remote.waitMs === undefined ? {} : { targetWaitS: Math.round(p.remote.waitMs / 100) / 10 }),
+          }),
+      ...(p.routedBy === undefined ? {} : { routedBy: p.routedBy }),
+      ...withFacts(extraFields(p.fields), p.remote === undefined ? undefined : runFacts(p.remote)),
+    }
+  } catch {
+    return { ts, at, written: false }
   }
   const written = append(admitsFile(dir), dir, r)
   return { ts, at, written }
 }
 
-/** Called by a release, AFTER the slot is given back. Never throws. */
+/** Called by a release, AFTER the slot is given back. Never throws. The row's `dvitest` facts, when
+ *  it carries an object, are checked again by runFacts (an exported writer is a public boundary). */
 export function recordHold(dir: string, r: HoldRecord): void {
-  append(holdsFile(dir), dir, r)
+  let row: HoldRecord
+  try {
+    row = checkedFacts(r)
+  } catch {
+    // a caller's row that cannot be read (a getter that throws) is not written
+    return
+  }
+  append(holdsFile(dir), dir, row)
+}
+
+/** A row with its `dvitest` object rebuilt by runFacts (no facts left: no `dvitest`); a row whose
+ *  `dvitest` is not an object (an annotate value) as it is. */
+function checkedFacts(r: HoldRecord): HoldRecord {
+  const d = r.dvitest
+  if (d === null || typeof d !== 'object') return r
+  const { dvitest: _given, ...rest } = r
+  const f = d as Record<string, unknown>
+  const runMs = typeof f.targetRunS === 'number' ? f.targetRunS * 1000 : undefined
+  const facts = runFacts({ result: f.result, runMs, files: f.files, errorFiles: f.errorFiles, errorFilesMore: f.errorFilesMore })
+  return facts === undefined ? rest : { ...rest, dvitest: facts }
 }
 
 /**

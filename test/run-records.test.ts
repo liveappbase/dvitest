@@ -6,7 +6,9 @@
 //   decimal); CONTROL: no run time, a negative one or NaN gives no `targetRunS`.
 // - R3 THE NESTED OBJECT: annotate fields named `result` or `targetRunS` stay top-level on every row,
 //   and the row's own facts are only in `dvitest`; an annotate field `dvitest` is dropped on a row
-//   that carries facts and kept on one that does not. CONTROL: another field is kept on both.
+//   that carries facts and kept on one that does not. CONTROL: another field is kept on both. An
+//   annotate `dvitest` that is an OBJECT (a JavaScript caller) is dropped on every row, never
+//   written as facts (an admission row, a hold row with no facts); CONTROL a plain value is kept.
 // - R4 a waiting run's file says its file count, `local: true` and `targets: []` (the local queue
 //   can only give a local slot); CONTROL: no `files` option, no `files` key.
 // - R5 the reader keeps `files` only as an integer >= 0, `local` only as a boolean and `targets`
@@ -25,10 +27,25 @@
 //   hold row, whose ts and heldS are those of the first unlock, before the sample.
 // - R9 a `what` of 5 KB: the label still fits the reader's 4096 bytes, the waiter is listed, its
 //   `what` cut, and `targets` absent only when the rest does not fit. CONTROL: a short `what` whole.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+// - FF-B THE BOUNDARY: a release (and releaseSlot's writer, and a remote row) takes file facts as
+//   NAMES and re-checks each one: only a canonical project name is written. A bad error name is
+//   counted in `errorFilesMore`; one bad name or state in `files` drops the whole map (never a part
+//   of it); `errorFilesMore` given is kept only as a positive safe integer. CONTROL: a good map is
+//   written whole, keys sorted. An annotate field `files` / `errorFiles` stays top-level.
+// - FF-C THE CUT, at the row: a map of 21 files is not written, 20 is; 25 error names are written
+//   as the first 20 (sorted) and `errorFilesMore: 5`.
+// - FF-B2 a remote row whose result is `error` keeps its result and metadata and has none of the
+//   three file facts, even when given (CONTROL `failed` keeps them); the exported recordHold()
+//   checks a row's facts as runFacts does, and never throws (FF-B3: a `dvitest` getter, or a
+//   getter in its facts, that throws appends no row; CONTROL a valid row appends; FF-B3c a NaN
+//   timestamp: no throw, `written: false`, no row; CONTROL a valid explicit one appends; FF-B3b the same
+//   for recordAdmit()'s remote facts and fields: no row, `written: false`); a caller's end variable `{ result, files: 2 }` (a count,
+//   as admit() takes) still compiles for release() and the row writer and writes no map, and a map
+//   given as `fileStates` is written (type-level, checked by `npm run typecheck`).
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, expectTypeOf, it } from 'vitest'
-import { acquireSlot, admit, enterWaiting, listInFlight, listWaiters, readAdmits, readHolds, recordAdmit, tryKernelLock, type LockAnswer, type Slot } from '../src/queue/index.js'
+import { acquireSlot, admit, enterWaiting, listInFlight, listWaiters, readAdmits, readHolds, recordAdmit, recordHold, tryKernelLock, type LockAnswer, type Slot } from '../src/queue/index.js'
 import type { RunFacts } from '../src/queue/record.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { tidyQueueDir } from './support/tidy.js'
@@ -132,6 +149,26 @@ describe('R3: the facts are in one nested object; user fields keep their names',
     a.release()
     recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, remote: { target: 'box', resultMs: 5000 }, fields })
     for (const row of [...raw(q, 'admits.jsonl'), ...raw(q, 'holds.jsonl')]) expect(row).toMatchObject({ result: 'x', targetRunS: 9, dvitest: 'u', other: 1 })
+  })
+
+  it('an annotate dvitest that is an OBJECT (a JavaScript caller) is dropped on every row, never written as facts; CONTROL a plain value is kept', () => {
+    for (const [given, kept] of [[{ files: { '/etc/x': 'passed' } }, false], ['custom', true]] as const) {
+      const q = queue()
+      recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, fields: { dvitest: given, other: 1 } as never })
+      const row = raw(q, 'admits.jsonl')[0]!
+      expect(row.other).toBe(1)
+      if (kept) expect(row.dvitest, JSON.stringify(given)).toBe(given)
+      else expect('dvitest' in row, JSON.stringify(given)).toBe(false)
+    }
+  })
+
+  it('a hold row with an annotate dvitest object and no facts: no dvitest key (it is never read as facts)', async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet, fields: { dvitest: { result: 'passed' }, other: 1 } as never })
+    a.release()
+    const row = raw(q, 'holds.jsonl')[0]!
+    expect(row.other).toBe(1)
+    expect('dvitest' in row).toBe(false)
   })
 })
 
@@ -363,5 +400,195 @@ describe('R10: the hold is timed at the first unlock', () => {
     const rows = raw(q, 'holds.jsonl')
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ ts: new Date(1_002_000).toISOString(), heldS: 2, dvitest: { result: 'passed' } })
+  })
+})
+
+describe('FF-B: the boundary re-checks every name it is given', () => {
+  it("release({ result: 'failed', errorFiles: ['/etc/x', '../y', 'ok.test.ts'] }): only ok.test.ts, and errorFilesMore 2", async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet })
+    a.release({ result: 'failed', errorFiles: ['/etc/x', '../y', 'ok.test.ts'] })
+    expect(raw(q, 'holds.jsonl')[0]!.dvitest).toEqual({ result: 'failed', errorFiles: ['ok.test.ts'], errorFilesMore: 2 })
+  })
+
+  const BAD = ['.', './a', 'a//b', 'a\\b', 'C:x', '/etc/x', 'a/', '../y', 'a/../b', 'a\0b', '']
+  for (const bad of BAD) {
+    it(`a files map with the name ${JSON.stringify(bad)}: no files at all; as an error name: counted`, async () => {
+      const q = queue()
+      const a = await admit({ dir: q, budget: 1, ...quiet })
+      a.release({ result: 'passed', fileStates: { 'tests/a.test.ts': 'passed', [bad]: 'failed' }, errorFiles: [bad] })
+      expect(raw(q, 'holds.jsonl')[0]!.dvitest).toEqual({ result: 'passed', errorFilesMore: 1 })
+    })
+  }
+
+  it('a files map with a state that is not one of the six: no files', async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet })
+    a.release({ result: 'passed', fileStates: { 'tests/a.test.ts': 'passed', 'tests/b.test.ts': 'green' as never } })
+    expect(raw(q, 'holds.jsonl')[0]!.dvitest).toEqual({ result: 'passed' })
+  })
+
+  it('CONTROL: a good map is written whole, keys sorted, every state word kept', async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet })
+    const files = { 'z/q.test.ts': 'queued', 'tests/a.test.ts': 'passed', 'tests/b.test.ts': 'failed', '..foo/c.test.ts': 'skipped', 'd.test.ts': 'pending', 'e.test.ts': 'mixed' } as const
+    a.release({ result: 'failed', fileStates: files })
+    const row = raw(q, 'holds.jsonl')[0]!
+    expect(row.dvitest).toEqual({ result: 'failed', files })
+    expect(Object.keys((row.dvitest as { files: object }).files)).toEqual(Object.keys(files).sort())
+  })
+
+  it("releaseSlot()'s writer checks the same way", async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet })
+    a.releaseSlot()({ fileStates: { '/etc/passwd': 'passed' }, errorFiles: ['ok.test.ts', 'C:x'] })
+    expect(raw(q, 'holds.jsonl')[0]!.dvitest).toEqual({ errorFiles: ['ok.test.ts'], errorFilesMore: 1 })
+  })
+
+  it('a remote row checks the same way; CONTROL its good map is written', () => {
+    const q = queue()
+    recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, remote: { target: 'box', resultMs: 5000, result: 'failed', files: { '../x.test.ts': 'failed' }, errorFiles: ['../x.test.ts'] } })
+    recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, remote: { target: 'box', resultMs: 5000, result: 'failed', files: { 'tests/x.test.ts': 'failed' }, errorFiles: ['tests/x.test.ts'] } })
+    expect(raw(q, 'admits.jsonl').map((r) => r.dvitest)).toEqual([
+      { result: 'failed', errorFilesMore: 1 },
+      { result: 'failed', files: { 'tests/x.test.ts': 'failed' }, errorFiles: ['tests/x.test.ts'] },
+    ])
+  })
+
+  for (const more of [0, -1, 1.5, Number.NaN, '3', 2 ** 53]) {
+    it(`errorFilesMore given as ${String(more)}: not written`, async () => {
+      const q = queue()
+      const a = await admit({ dir: q, budget: 1, ...quiet })
+      a.release({ result: 'passed', errorFilesMore: more as never })
+      expect(raw(q, 'holds.jsonl')[0]!.dvitest).toEqual({ result: 'passed' })
+    })
+  }
+
+  it('CONTROL: errorFilesMore 3 is written, and the bad names given are added to it', async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet })
+    a.release({ errorFiles: ['../y'], errorFilesMore: 3 })
+    expect(raw(q, 'holds.jsonl')[0]!.dvitest).toEqual({ errorFilesMore: 4 })
+  })
+
+  it('annotate fields named files and errorFiles stay top-level; the facts are only in dvitest', async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet, fields: { files: 'mine', errorFiles: 2 } })
+    a.release({ result: 'passed', fileStates: { 'a.test.ts': 'passed' } })
+    expect(raw(q, 'holds.jsonl')[0]).toMatchObject({ files: 'mine', errorFiles: 2, dvitest: { result: 'passed', files: { 'a.test.ts': 'passed' } } })
+  })
+})
+
+describe('FF-C: the cut, at the row', () => {
+  const map = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`t/f${String(i).padStart(2, '0')}.test.ts`, 'passed' as const]))
+
+  it('21 files: no files; CONTROL 20 files: all of them', async () => {
+    for (const [n, written] of [[21, false], [20, true]] as const) {
+      const q = queue()
+      const a = await admit({ dir: q, budget: 1, ...quiet })
+      a.release({ result: 'passed', fileStates: map(n) })
+      expect(raw(q, 'holds.jsonl')[0]!.dvitest, `${n} files`).toEqual(written ? { result: 'passed', files: map(n) } : { result: 'passed' })
+    }
+  })
+
+  it('25 error names: the first 20 (sorted) and errorFilesMore 5', async () => {
+    const q = queue()
+    const a = await admit({ dir: q, budget: 1, ...quiet })
+    const names = Object.keys(map(25)).reverse()
+    a.release({ result: 'failed', errorFiles: names })
+    expect(raw(q, 'holds.jsonl')[0]!.dvitest).toEqual({ result: 'failed', errorFiles: names.slice().sort().slice(0, 20), errorFilesMore: 5 })
+  })
+})
+
+describe('FF-B2: an error row, the exported hold writer, and the per-file input name', () => {
+  it('a remote row with result error keeps its result and metadata and has no file facts, even when given; CONTROL failed keeps them', () => {
+    for (const result of ['error', 'failed'] as const) {
+      const q = queue()
+      recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, remote: { target: 'box', resultMs: 5000, waitMs: 1000, failed: 'no report', result, runMs: 1200, files: { 'tests/x.test.ts': 'failed' }, errorFiles: ['tests/x.test.ts'], errorFilesMore: 2 } })
+      const row = raw(q, 'admits.jsonl')[0]!
+      expect(row, result).toMatchObject({ remote: 'box', resultS: 5, targetWaitS: 1, remoteFailed: 'no report' })
+      expect(row.dvitest, result).toEqual(result === 'error' ? { result: 'error', targetRunS: 1.2 } : { result: 'failed', targetRunS: 1.2, files: { 'tests/x.test.ts': 'failed' }, errorFiles: ['tests/x.test.ts'], errorFilesMore: 2 })
+    }
+  })
+
+  it('recordHold() checks the facts it is given as runFacts does: a bad key drops the map, a bad error name is counted; CONTROL good facts are kept', () => {
+    const row = { ts: new Date(2000).toISOString(), admitted: new Date(1000).toISOString(), heldS: 1, kind: 'vitest', tree: 'tree-1', pid: 1, load1: 0.5, slot: 'normal' as const }
+    const q = queue()
+    recordHold(q, { ...row, dvitest: { result: 'failed', files: { 'ok.test.ts': 'passed', '../x.test.ts': 'failed' }, errorFiles: ['ok.test.ts', '/etc/x'], errorFilesMore: 1 } })
+    recordHold(q, { ...row, dvitest: { result: 'failed', files: { 'ok.test.ts': 'passed', 'b.test.ts': 'failed' }, errorFiles: ['ok.test.ts'], errorFilesMore: 1 } })
+    recordHold(q, { ...row, dvitest: { files: { '/etc/passwd': 'passed' } } })
+    recordHold(q, { ...row, dvitest: 'custom' })
+    expect(raw(q, 'holds.jsonl').map((r) => r.dvitest)).toEqual([
+      { result: 'failed', errorFiles: ['ok.test.ts'], errorFilesMore: 2 },
+      { result: 'failed', files: { 'b.test.ts': 'failed', 'ok.test.ts': 'passed' }, errorFiles: ['ok.test.ts'], errorFilesMore: 1 },
+      undefined,
+      'custom',
+    ])
+  })
+
+  it('FF-B3: recordHold() never throws: a row whose dvitest getter throws, or whose facts object has a getter that throws, appends no row; CONTROL a valid row appends', () => {
+    const row = { ts: new Date(2000).toISOString(), admitted: new Date(1000).toISOString(), heldS: 1, kind: 'vitest', tree: 'tree-1', pid: 1, load1: 0.5, slot: 'normal' as const }
+    const q = queue()
+    const throwing = Object.defineProperty({ ...row }, 'dvitest', {
+      enumerable: true,
+      get() {
+        throw new Error('getter')
+      },
+    })
+    const innerThrowing = {
+      ...row,
+      dvitest: Object.defineProperty({ result: 'failed' }, 'files', {
+        enumerable: true,
+        get() {
+          throw new Error('getter')
+        },
+      }),
+    }
+    expect(() => recordHold(q, throwing)).not.toThrow()
+    expect(() => recordHold(q, innerThrowing as never)).not.toThrow()
+    recordHold(q, { ...row, dvitest: { result: 'passed' } })
+    expect(raw(q, 'holds.jsonl').map((r) => r.dvitest)).toEqual([{ result: 'passed' }])
+  })
+
+  it('FF-B3b: recordAdmit() never throws either: remote facts or fields with a getter that throws append no row and say written false; CONTROL a valid row appends', () => {
+    const q = queue()
+    const getter = <T extends object>(o: T, key: string): T =>
+      Object.defineProperty(o, key, {
+        enumerable: true,
+        get() {
+          throw new Error('getter')
+        },
+      })
+    const remote = getter({ target: 'box', resultMs: 1000, result: 'failed' as const }, 'files')
+    let out: { written: boolean } | undefined
+    expect(() => (out = recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, remote }))).not.toThrow()
+    expect(out?.written).toBe(false)
+    expect(() => (out = recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, fields: getter({}, 'x') }))).not.toThrow()
+    expect(out?.written).toBe(false)
+    expect(recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, remote: { target: 'box', resultMs: 1000, result: 'passed' } }).written).toBe(true)
+    expect(raw(q, 'admits.jsonl').map((r) => r.dvitest)).toEqual([{ result: 'passed' }])
+  })
+
+  it('FF-B3c: recordAdmit() with a timestamp that is not a time (NaN) does not throw, says written false and appends no row; CONTROL a valid explicit timestamp appends', () => {
+    const q = queue()
+    let out: { written: boolean } | undefined
+    expect(() => (out = recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, at: Date.parse('nope') }))).not.toThrow()
+    expect(out?.written).toBe(false)
+    expect(existsSync(join(q, 'admits.jsonl')) ? raw(q, 'admits.jsonl') : []).toEqual([])
+    const at = Date.parse('2026-01-02T03:04:05.000Z')
+    expect(recordAdmit(q, { budget: 1, kind: 'vitest', bypassed: false, at }).written).toBe(true)
+    expect(raw(q, 'admits.jsonl').map((r) => r.ts)).toEqual(['2026-01-02T03:04:05.000Z'])
+  })
+
+  it('a legacy end variable with files: 2 compiles for release() and the row writer and writes no per-file fact; a map given as fileStates is written', async () => {
+    // `files` is a count on admit(); a caller's end variable that carries one still compiles
+    const end = { result: 'passed', files: 2 } as const
+    const q1 = queue()
+    ;(await admit({ dir: q1, budget: 1, ...quiet })).release(end)
+    const q2 = queue()
+    ;(await admit({ dir: q2, budget: 1, ...quiet })).releaseSlot()(end)
+    const q3 = queue()
+    ;(await admit({ dir: q3, budget: 1, ...quiet })).release({ result: 'failed', fileStates: { 'a.test.ts': 'failed' } })
+    expect([q1, q2, q3].map((q) => raw(q, 'holds.jsonl')[0]!.dvitest)).toEqual([{ result: 'passed' }, { result: 'passed' }, { result: 'failed', files: { 'a.test.ts': 'failed' } }])
   })
 })
