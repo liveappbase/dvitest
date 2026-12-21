@@ -926,7 +926,7 @@ it('waits until it is let go, and its data arrived', async () => {
         expect(here.open).toEqual([])
         // what the run's own processes write in its TMPDIR (node's compile cache) keeps their umask;
         // the TMPDIR itself is private (round 21), so it is in no list here
-        expect(there.open.filter((p) => !p.includes('/run-tmp/'))).toEqual([])
+        expect(there.open.filter((p) => !p.startsWith(`${dirname(top)}/tmp/`))).toEqual([])
         // round 6: no folder of the run is under the queue folder: the walks above saw none, and the
         // queue folders (here under the same parent as the cache and the temp folder; there the
         // target's own) hold no folder of a copy, a store or a result

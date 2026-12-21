@@ -563,8 +563,9 @@ export function sshTransport(): Transport {
         // a launcher's temp pid file (PID_WRITE: `<folder>.pid.<its pid>`) goes once that pid is dead
         `for p in "$R"/*.pid.*; do [ -f "$p" ] || continue; pid=\${p##*.pid.}; case $pid in ''|0*|*[!0-9]*) continue ;; esac; kill -0 "$pid" 2>/dev/null || rm -f "$p"; done`,
         // THE RUN FOLDER, private: the tree goes in it under the top's own name, and the run's
-        // TMPDIR beside it (script.ts); both go with it at the end
-        `( umask 077 && mkdir -p "$R"/${shellQuote(r.run)} ) || exit 125; `,
+        // TMPDIR beside it (script.ts); both go with it at the end. A FRESH one (no -p): a folder that is
+        // there already (another run's, under the same id) is not ready, so two runs never share one
+        `( umask 077 && mkdir "$R"/${shellQuote(r.run)} ) || exit 125; `,
       ].join('; ')
       const early = await pushHistory(r, ['git', 'rsync'], prepare)
       if (early !== null) return early
