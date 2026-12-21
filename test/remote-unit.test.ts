@@ -693,7 +693,7 @@ describe('dvitest#20: the folders dvitest picks for a run are plain', () => {
   it("a project folder with the temp folder's name: not ready, and the line names why; CONTROL: another name runs", async () => {
     const { sshTransport } = await import('../src/remote/transports.js')
     const { targetScript, TMP_NAME } = await import('../src/remote/script.js')
-    expect(TMP_NAME).toBe('run-tmp')
+    expect(TMP_NAME).toBe('tmp')
     expect(plain(TMP_NAME)).toBe(true)
     const once = async (name: string): Promise<{ code: number; err: string }> => {
       const top = join(tempDir(), name)
@@ -706,7 +706,7 @@ describe('dvitest#20: the folders dvitest picks for a run are plain', () => {
       const res = await withEnv({ FAKE_HOME: tempDir() }, () => sshTransport().run({ ...r, onStderr: (b: Buffer) => (err += b.toString()) }))
       return { code: res.code, err }
     }
-    const same = await once('run-tmp')
+    const same = await once('tmp')
     expect(same.code, same.err).toBe(125)
     expect(same.err).toContain(`the project's folder is named ${TMP_NAME}`)
     const other = await once('proj')

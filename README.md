@@ -718,11 +718,11 @@ Gaps this does not close, both directions:
     the time here, so a test that reads a file's modification time sees another time.
   The tree is in the run's folder on the target under the same folder name as here (vitest names
   a project that has no name after its folder), and the run's TMPDIR is a fresh folder beside it
-  (`run-tmp`), which goes with the run folder. The folders dvitest names for a run have plain
+  (`tmp`), which goes with the run folder. The folders dvitest names for a run have plain
   names (no leading dot, no "test"), because a test sees them in every temp path: a git ref built
   from a temp path, or a suite that refuses a path that holds "test", is not broken by a part dvitest
   added (the target's own folders, such as its home, are the target's).
-  A project whose folder is named `run-tmp` is not ready on a target, and runs here.
+  A project whose folder is named `tmp` is not ready on a target, and runs here.
   The list of what was sent travels in `.dvitest-run/` at the top of the tree: on an `rtest`
   target, a repository whose ignore rules match `.dvitest-run/` is not ready (rtest would leave the
   list out), so the run moves, and runs here.
@@ -1146,6 +1146,15 @@ empty, never on a timer.
   mode 000, a read-only folder) stays, one line names the run folder, and the janitor tries again on
   a later run. The target needs bash, git, rsync and tar, and Node.js: on the session's PATH,
   or, for a target with a `wrap`, in the system's folders.
+  The run's TMPDIR there is `<dir>/<run id>/tmp`, where `dir` is its physical absolute path (a
+  relative `dir` is under the home folder) and the run id is 20 characters: `len(dir) + 25`
+  characters in all. A Unix socket path must fit in 103 characters, so a test that opens a socket
+  under TMPDIR has `103 - (len(dir) + 25)` characters for its own part: keep `dir` short. With
+  `dir` set to `/srv/dv` (7 characters), TMPDIR is 32 characters, and a test has 71 for its own
+  part. Each run makes a fresh run folder: one already there under its id is not ready, so two runs
+  never share one.
+  On an `rtest` target the folder above the run's tree is rtest's own; only the `tmp` part is
+  dvitest's.
 - EVERY COMMAND dvitest gives ssh (the state probe, the history's set-up and push, the run's
   launcher; on a target with a `wrap`, rsync's far side too) has one shape:
   `/bin/sh -c '<script>' dvitest-sh`, one quoted word that a login shell reads as a POSIX shell

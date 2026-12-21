@@ -163,7 +163,7 @@ it('waits until it is let go', async () => {
     // the tree is in the run folder under the top's own name, and the run's TMPDIR beside it
     expect(w.seen.some((p) => p.endsWith(`${run}/${basename(stage)}/.git`))).toBe(true)
     expect(w.seen.some((p) => p.endsWith(`${run}/${basename(stage)}/.dvitest-run/blob`))).toBe(true)
-    expect(w.seen.some((p) => p.endsWith(`${run}/run-tmp`))).toBe(true)
+    expect(w.seen.some((p) => p.endsWith(`${run}/tmp`))).toBe(true)
     expect(w.seen.some((p) => /k\.git\/objects\/[0-9a-f]{2}$/.test(p))).toBe(true)
     expect(w.open).toEqual([])
   })

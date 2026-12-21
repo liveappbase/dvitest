@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Remote
+
+- A run's TMPDIR on a target is shorter, so a test that opens a Unix socket under it fits: on an `ssh` target it is `<dir>/<run id>/tmp`, `len(dir) + 25` characters, with `dir` as its physical absolute path (was `<dir>/<run id>/run-tmp`, 10 characters longer). The run id is `<epoch ms>-<6 hex>` (20 characters; was 26), and its leading number is still epoch milliseconds, so an older release's janitor on the same target ages a new run's folder and refs the same way. The temp folder's name is `tmp` (was `run-tmp`): a project whose folder is named `tmp` is not ready on a target, and runs here.
+- An `ssh` target makes a fresh run folder for each run: one already there under the run's id is not ready, so two runs never share one folder.
+
 ## 0.2.9
 
 ### Queue

@@ -46,7 +46,8 @@
 //   scope): the scope runs a FILE (systemd expands `$` in its command line; the fake does too): the
 //   bytes run keep every `$`. The run's folders, its fresh .git, the tree check, the preflight, the
 //   install, the tests and the result tar run in the wrap (the log: wall, prep, install, tests, tar).
-//   A hook planted in the git cache never runs, the run's refs and a day-old ref go (CONTROL); a
+//   A hook planted in the git cache never runs, the run's refs and a day-old ref go (CONTROL); a ref of
+//   a run named by the id maker for now stays, one for two days ago goes (with no wrap line too); a
 //   .git already in the tree with a core.fsmonitor -> 125, the monitor never runs; the generated
 //   script's every git call has hooks and fsmonitor off; the README binds the cache read-only and
 //   {run} writable. The result folder swapped for a link to a host folder -> nothing of it comes back
@@ -284,7 +285,7 @@ function stubWrapper(kind: WrapKind = 'hide', keepPath?: string): { words: strin
 /** A git cache as the transport leaves it (a bare store with the run's refs, and one ref of a run
  *  over a day old), and the commit the run's history names. A planted `reference-transaction` hook
  *  writes `canary` when any git runs it. */
-function gitCache(run: string): { G: string; sha: string; canary: string } {
+function gitCache(run: string, more: readonly string[] = []): { G: string; sha: string; canary: string } {
   const dir = tempDir()
   const G = join(dir, 'cache.git')
   const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
@@ -296,7 +297,7 @@ function gitCache(run: string): { G: string; sha: string; canary: string } {
   git('-C', w, 'add', '.')
   git('-C', w, '-c', 'user.email=dev@example.com', '-c', 'user.name=dev', 'commit', '-qm', 'x')
   const sha = git('-C', w, 'rev-parse', 'HEAD')
-  git('-C', w, 'push', '-q', G, `HEAD:refs/dvitest/${run}/head`, 'HEAD:refs/dvitest/1000-old/head')
+  git('-C', w, 'push', '-q', G, `HEAD:refs/dvitest/${run}/head`, 'HEAD:refs/dvitest/1000-old/head', ...more.map((m) => `HEAD:refs/dvitest/${m}/head`))
   const canary = join(dir, 'canary')
   writeFileSync(join(G, 'hooks', 'reference-transaction'), `#!/bin/sh\necho "$@" >> '${canary}'\n`)
   chmodSync(join(G, 'hooks', 'reference-transaction'), 0o755)
@@ -1012,6 +1013,20 @@ describe('R2/G1: THE GIT CACHE is written only outside the wrap, with hooks and 
     expect(cacheRefs(g.G)).toEqual([])
     expect(readFileSync(join(dirname(c.O), '.git', 'objects', 'info', 'alternates'), 'utf8')).toBe(`${g.G}/objects\n`)
   })
+  // the run id's leading number is epoch MILLISECONDS (an older release's sweep reads it so): a ref of a run
+  // named by the id maker for now stays, one named for two days ago goes, in both sweeps
+  for (const kind of ['plain', 'wrapped'] as const) {
+    it(`${kind}: a ref of a run named by the id maker for now stays; one named for two days ago goes`, async () => {
+      const { runId } = await import('../src/remote/start.js')
+      const now = runId(Date.now())
+      const old = runId(Date.now() - 2 * 86_400_000)
+      const g = gitCache('r1', [now, old])
+      const c = await cell({ env: [['NOWAIT', '1']], history: g, ...(kind === 'plain' ? { slot: null, wrap: null } : {}) })
+      const res = await c.start().done
+      expect(res.code, res.stderr).toBe(0)
+      expect(cacheRefs(g.G)).toEqual([`refs/dvitest/${now}/head`])
+    })
+  }
   it('a .git already in the tree (a core.fsmonitor planted in its config): 125, the fsmonitor never runs, nothing installed', async () => {
     const g = gitCache('r1')
     const c = await cell({ env: [['NOWAIT', '1']], history: g, install: `: > "$O/installed"` })

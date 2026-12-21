@@ -24,7 +24,7 @@
 // the start instead, with one line and no slot held (QueueRun.nowhere).
 //
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
@@ -142,6 +142,12 @@ const waitSettings = (opts: Record<string, any>): { boundMs: number; heartbeatMs
     return { boundMs: DEFAULT_MAX_WAIT_MS, heartbeatMs: 30_000, dir: null }
   }
 }
+
+/** THE RUN'S ID, `<epoch ms>-<6 hex>` (20 characters): in the run's folder and TMPDIR on a target, so
+ *  it is short (a Unix socket under TMPDIR must fit). The leading number stays epoch MILLISECONDS: every
+ *  janitor and ref sweep, an older release's too, ages a run by it. 24 random bits make two runs of one
+ *  millisecond differ; a run folder that is there already is not ready (transports.ts). */
+export const runId = (nowMs: number): string => `${nowMs}-${randomBytes(3).toString('hex')}`
 
 /** The wait's sleep: ends early on an abort, never rejects. */
 export const abortableSleep = (ms: number, signal: AbortSignal): Promise<void> =>
@@ -891,7 +897,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
     }
     const shown = internal ?? filters
     say(`dvitest: sending ${all.length} test file${all.length === 1 ? '' : 's'}${shown.length > 0 ? ` (${shown.join(' ')})` : ''} to target "${first.name}"`)
-    const runId = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`
+    const id = runId(Date.now())
     const up = cwdRel === '' ? '.' : cwdRel.split(/[\\/]/).map(() => '..').join('/')
     const command = ['node', ...targetCommand(process.argv)]
     // WHAT VITEST DERIVES FROM CI, as resolved here (config.ts, script.ts)
@@ -918,7 +924,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       scripts.set(
         t.name,
         targetScript({
-          run: runId,
+          run: id,
           up,
           history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head, base: g.base },
           requires: { node: opts.requires?.node, tools: opts.requires?.tools },
@@ -960,7 +966,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
         ],
       ) ?? await rehearseOutbound({
         target: t,
-        run: runId,
+        run: id,
         top: g.top,
         cwd: process.cwd(),
         script: scripts.get(t.name)!,
@@ -992,7 +998,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
           targets: choice.targets,
           top: g.top,
           cwd: process.cwd(),
-          run: runId,
+          run: id,
           history,
           send: { dir: set.dir, files: [...set.files, sentFile] },
           gitDir: (t: Target) => defaultGitDir(t, g.key),

@@ -202,8 +202,9 @@ const refsGone = (git: string) => `${git} --git-dir="$G" update-ref -d "refs/dvi
  *  end): the run's TMPDIR. Not in the tree, so no include glob, tree check or module net sees what a
  *  test writes there as part of the tree; the module net leaves out a module in it (modules.ts).
  *  A PLAIN NAME (dvitest#20): a test sees it in every temp path, so no leading "." (a git ref part
- *  may not start with one) and no "test" (a suite may refuse a path that holds it). */
-export const TMP_NAME = 'run-tmp'
+ *  may not start with one) and no "test" (a suite may refuse a path that holds it). SHORT: a test may
+ *  open a Unix socket under TMPDIR, and its whole path must fit in 103 characters. */
+export const TMP_NAME = 'tmp'
 
 /** The list of what was sent, from the top of the tree (written there by sendcheck.ts's
  *  `writeSent`; in the run's own folder, which the check does not compare). */
