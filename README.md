@@ -167,8 +167,8 @@ when the rest does not fit, `targets` is left out and `what` is cut (it ends in 
 `waiting` are null and `offReason` says why. `--queue-dir` also works without `--json`.
 
 `targets --json` gives `{ schema: 1, file, problem, queue: { enabled, offReason?, dir },
-unreadable, targets }`. Each target is `{ name, transport, host, traits, maxFiles, paused, park,
-health, inFlight }`, and `inFlight` lists the runs this machine has in flight on it. `park` is null when
+unreadable, limits, targets }`. Each target is `{ name, transport, host, traits, maxFiles,
+maxInFlight, paused, park, health, inFlight }`, and `inFlight` lists the runs this machine has in flight on it. `park` is null when
 the target is not parked, `{ until }` (epoch ms) while it is, and `"unknown"` when the park file
 (in `DVITEST_CACHE_DIR`, else `$XDG_CACHE_HOME/dvitest`, else `~/.cache/dvitest`) is there but
 cannot be read or is not a JSON object: never "not parked". It reads this process's cache folder:
@@ -537,9 +537,90 @@ not have: it may be one of the file's). The owner and the mode are read from the
 not a vitest run reads the file through this package's `./targets` export (`readMachineFile()`),
 which loads no vitest.
 
+#### A limit of runs in flight (`limits.json`)
+
+A machine that runs one test run well and slows down with three is given a limit: `limits.json` in
+the SAME folder as the machine file the system opens (beside `DVITEST_TARGETS_FILE` when that is
+set; a name through a symlink is followed first, so the folder is that of the real file, and
+both files are read from that one folder). A limit is an integer from 1 to 1000.
+
+```json
+{ "maxInFlight": { "box": 2 } }
+```
+
+This computer then sends at most 2 AUTO-routed runs at once to `box`. Before an auto run probes a
+limited target, it takes a short lock for that target, counts the runs this computer has in flight
+there (its in-flight tickets, by their file names), and writes its own ticket only when the count is
+under the limit; then the lock goes back. Two auto runs of this dvitest can never both take the
+last place (a manual run and an older dvitest do not take the lock: their tickets count once they
+are there, but one written during an auto run's count can make one more than the limit). A target
+at its limit is skipped as a busy slot target is: one line (`target "box" is full (2 of 2 runs of
+this machine in flight) — trying "next"`), and the run tries the next target. The route, the
+preferFiles walk and the wait read the same count as a hint, so a full target is not picked while
+another can take the run; the send decides. When every target the run was sent to was full at the
+send (another run took the last place after this one read the hint), the run goes back into the wait
+while the queue's bound allows (a local slot that frees can still take it, as in any wait); with
+the bound spent it runs here, or fails as a run that never runs here. Only a target that was full
+sends the run back: one counted as full because its lock could not be taken, its ticket could not
+be written or a ticket could not be read does not (the run then runs here, or fails as a run that
+never runs here). A target that was parked or refused by the policy at the send is no reason to
+stay here, and a refused one is not waited for. The place goes back when the
+attempt ends, however it ends (a probe with no answer, Ctrl-C, a failure, a move to the next target).
+
+- It is a file of its own because an older dvitest refuses the whole machine file for a key it
+  does not know, and would then have no machine targets at all. An older dvitest never opens
+  `limits.json`.
+- The scope is ONE queue folder and ONE target name: it counts the runs of this computer that use
+  the same queue folder. Runs from other computers, and runs of a project with another queue
+  folder, are not counted. A target that serves several computers needs a limit on each of them,
+  or a slot broker.
+- It limits only the targets that come from the machine file, for a project that opts in with
+  `machineTargets: true`. A project target of the same name is not limited, and neither is a
+  target with `preferFiles` (for now).
+- The lock governs AUTO sends only. The manual route (`route: 'manual'`, the default, with
+  `DVITEST_TARGET`) is not limited: you asked for that target, and it can take the count past the
+  limit. Its run still holds a ticket, so it counts against the auto runs. Under `route: 'auto'`,
+  `DVITEST_TARGET` must still name a configured target, and the limit applies.
+- A run on a target that has a limit writes its ticket as `<run>.<target>+<12 hex>.json` (a new
+  name for each attempt), on every route, a manual run too; a run on any other target writes
+  `<run>.<target>.json`, as an older dvitest does.
+  Both count as a run in flight. A target whose name is too long for the new name (over 216
+  characters) takes no limit: `dvitest targets` lists it as ignored.
+- A ticket that cannot be read (not a file, a label that cannot be read or that names another
+  target) counts as a run in flight for the target its file name names; the run says so in one
+  line, and `dvitest status` names the file. The target is also counted as full when its short lock
+  cannot be taken in 2 s or a ticket cannot be written; the line says which.
+- With the queue off (no queue folder), or when the lock module cannot be loaded, a limited target
+  cannot be counted at all: it is left out of the run at once, and the run goes to the next target,
+  or runs here, or fails as a run that never runs here. One line says so, unless the route keeps
+  the run here quietly for a reason of its own (for example, a local slot is free) and another
+  target is left.
+- The ticket goes back when this side's transport ends. After a Ctrl-C, or a lost connection, the
+  target may still be ending the run for a short time (the stop line says how long), so a new
+  run sent there then can make one more than the limit for that time.
+- `dvitest targets --json` lists each target's runs in flight (`inFlight`) by the labels in the
+  tickets; the limit counts them by their file names, so a ticket whose label names another target
+  is listed under that target there and counted for the one its name names.
+- A bad entry, a name the machine file lacks, a `preferFiles` target and a key a newer dvitest
+  knows are ignored; a file that is not a regular file (a FIFO is never opened for a read that
+  would block), is not JSON, that you do not own or that others may write gives no limits. A run
+  says nothing of it: `npx dvitest targets` shows the file, each limit (`maxInFlight N`) and every
+  line it ignored (`targets --json`: `limits` and each target's `maxInFlight`, null when it has
+  none; `limits` is `{ file, there, problem, maxInFlight, ignored }`). `dvitest status` shows a
+  held short lock (under `limits:`) and a ticket it cannot read (under `in-flight files:`).
+- Each journal row of the run says what happened, in its `dvitest` object: `maxInFlight`,
+  `inFlightAtSend` (the runs counted before its own), `sentAt` and `leftAt` (epoch ms: when its
+  ticket was written, after the count, and when it went back, before its removal), `limitPick`
+  (the limited target the route or the wait picked) and `limitNotes` (each distinct
+  `{ target, why, at }` the run saw; `why` is `full`, `unreadable`, `lock` or `no-ticket`, `at`
+  is `route`, `wait` or `dispatch`). A check of the limit from the journal reads the intervals as
+  half-open, [sentAt, leftAt): a run that takes the place another gave back in the same
+  millisecond is a hand-off. The stamps are whole milliseconds, so an overlap shorter than a
+  millisecond can be missed that way; it cannot make a run wait.
+
 `REMOTE_FEATURES` (from the main export) names the remote options this dvitest has
 (`machineTargets`, `maxFiles`, `traitsFor`, `localOnly`, `pathPrepend`, `targetEnv`, `preferFiles`,
-`neverLocal`, `slot`, `wrap`, `leaseMaxMin`, `neverLocalMaxMin`), so a config
+`neverLocal`, `slot`, `wrap`, `leaseMaxMin`, `neverLocalMaxMin`, `maxInFlight`), so a config
 can use one only when the installed dvitest has it. `readResolved(plugin)` is the supported read of
 what a `dvitest()` resolved: its route, each target's `name`, `maxFiles`, `paused` and `from`
 (`project` or `machine`), the machine file, and whether `install`, `traitsFor` and `localOnly` are

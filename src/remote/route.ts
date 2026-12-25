@@ -40,6 +40,13 @@
 // ESTIMATE: a neverLocal answer with `cpuSeconds` leaves out each slot target whose estimate
 // (cpuSeconds / its cpus + its setup) is over neverLocalMaxMin; with none left the run is told to run
 // in CI. With no cpuSeconds there is no bound, and one line says so.
+//
+// A LIMITED TARGET (`maxInFlight` in limits.json, machine targets only: remote/machine.ts) is asked a
+// HINT on the auto route (`full`, start.ts: the live tickets of this machine for it, counted as the
+// send counts them): at the limit it is busy for this run as a busy slot target is (left out of the
+// walk, the preferFiles walk, the fallback list and the wait's rounds). A slot target with a limit
+// needs both. A hint can be stale: the send decides (run.ts). The manual route never asks it.
+import { isLimit } from '../queue/record.js'
 import { DEFAULT_SETUP_S, estimateMin, NEVER_LOCAL_MAX_MIN } from './slot.js'
 import type { RemoteOptions, Target } from './types.js'
 
@@ -76,6 +83,11 @@ export type RouteChoice =
   /** Every target the run would go to now is refused by the policy: `target` is the last one asked. */
   | { kind: 'refused'; target: string; reason: string }
 
+/** What a REMOTE choice of the auto route would wait for when every target it was sent to is full
+ *  at the send (start.ts waits again): the targets it fits, and whether it may run here. A side table,
+ *  so the choice's own shape stays as it is. */
+export const WAIT_ON = new WeakMap<RouteChoice, { fit: Target[]; fitsHere: boolean }>()
+
 /** The one line of a start that never runs here and that no target takes. */
 export const nowhereLine = (reason: string, why: string): string => `dvitest: this run never runs here (${reason}), and no target takes it (${why})`
 
@@ -101,6 +113,9 @@ export interface RouteDeps {
    *  or null. Asked in order, only until a target takes the run (slot targets next to each other
    *  are asked together, so the rest of the taker's group is asked too); absent: none refuses. */
   refuse?: (t: Target) => Promise<string | null>
+  /** A limited target on the auto route: why it is full for this run (the in-flight hint), or null.
+   *  Absent: never full. */
+  full?: (t: Target) => string | null
   /** A target's setup in seconds (the p50 of its journal's targetWaitS), or null (then 120 s). */
   setupS?: (name: string) => number | null
   /** One line for the person (a run that never runs here and has no time bound). */
@@ -121,7 +136,45 @@ export const MACHINE_FILE_BROKEN = Symbol.for('dvitest.machineFileBroken')
 /** Set with it: the machine file's own line (why it is not used), for a run that never runs here. */
 export const MACHINE_FILE_PROBLEM = Symbol.for('dvitest.machineFileProblem')
 
+/** Set by the machine-file merge on the options of a project that opted in: the limits of the
+ *  machine targets (`maxInFlight`, by target name; limits.json). A global symbol: another copy of
+ *  dvitest reads it. */
+export const MACHINE_LIMITS = Symbol.for('dvitest.machineLimits')
+
+/** The limit of target `name` (an integer from 1 to 1000), or undefined when it has none. */
+export function limitOf(o: RemoteOptions, name: string): number | undefined {
+  const m = (o as Record<symbol, unknown>)[MACHINE_LIMITS]
+  if (m === null || typeof m !== 'object' || !Object.hasOwn(m, name)) return undefined
+  const n = (m as Record<string, unknown>)[name]
+  return isLimit(n) ? n : undefined
+}
+
 const local = (reason: string, quiet = true, stay?: string): RouteChoice => (stay === undefined ? { kind: 'local', reason, quiet } : { kind: 'local', reason, quiet, stay })
+
+/** THE ONE CHECK OF A DVITEST_TARGET that names no configured target: the error, or null (it names
+ *  one, it is unset, the run is on a target or nested, or the machine file is not used). The start
+ *  asks it on the configured list before it leaves a target out, so a typo never passes as a target
+ *  that was left out. */
+export function namedTargetError(o: RemoteOptions, env: Record<string, string | undefined>): string | null {
+  if (env.DVITEST_ROLE === 'target' || env.DVITEST_CHILD === '1' || (env.DVITEST_QUEUE_HELD !== undefined && env.DVITEST_QUEUE_HELD !== '')) return null
+  const named = env.DVITEST_TARGET ?? ''
+  const targets = o.targets ?? []
+  if (named === '' || targets.length === 0 || targets.some((t) => t.name === named)) return null
+  if ((o as Record<symbol, unknown>)[MACHINE_FILE_BROKEN] === true) return null
+  return `dvitest: DVITEST_TARGET names "${named}", but the targets are: ${targets.map((t) => t.name).join(', ')}`
+}
+
+/** Whether the route of this run can send it anywhere: the auto route, with targets, and none of
+ *  chooseRoute's early stays (a run on a target, a nested run, DVITEST_LOCAL=1, a shape that must
+ *  run here). A run that cannot
+ *  send leaves no target out and notes no limit. */
+export function routeCanSend(o: RemoteOptions, env: Record<string, string | undefined>, shape: RunShape): boolean {
+  if (env.DVITEST_ROLE === 'target' || env.DVITEST_CHILD === '1' || (env.DVITEST_QUEUE_HELD !== undefined && env.DVITEST_QUEUE_HELD !== '')) return false
+  if (env.DVITEST_LOCAL === '1') return false
+  // a run whose shape keeps it here (watch mode, coverage, ...): chooseRoute's stay
+  if (needsHere(shape) !== undefined) return false
+  return (o.route ?? 'manual') === 'auto' && (o.targets ?? []).length > 0
+}
 
 export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: RouteDeps): Promise<RouteChoice> {
   const env = deps.env
@@ -157,14 +210,19 @@ export async function chooseRoute(o: RemoteOptions, shape: RunShape, deps: Route
   const named = env.DVITEST_TARGET ?? ''
   if (named !== '' && !targets.some((t) => t.name === named)) {
     if ((o as Record<symbol, unknown>)[MACHINE_FILE_BROKEN] === true) return local(`DVITEST_TARGET names "${named}", and the machine file is not used`)
-    throw new Error(`dvitest: DVITEST_TARGET names "${named}", but the targets are: ${targets.map((t) => t.name).join(', ')}`)
+    throw new Error(namedTargetError(o, env) ?? `dvitest: DVITEST_TARGET names "${named}"`)
   }
   if (stay !== undefined) return local(`${stay} runs here`, named === '')
   const nv = await neverHere(o, runFiles)
   const never = nv?.reason ?? null
   const c = await fitted(o, deps, targets, route, named, nv, runFiles)
   if (never === null || c.kind === 'refused') return c
-  if (c.kind === 'remote') return { ...c, never, routedBy: c.routedBy ?? `neverLocal: ${never}` }
+  if (c.kind === 'remote') {
+    const r: RouteChoice = { ...c, never, routedBy: c.routedBy ?? `neverLocal: ${never}` }
+    const w = WAIT_ON.get(c)
+    if (w !== undefined) WAIT_ON.set(r, { fit: w.fit, fitsHere: false })
+    return r
+  }
   return { ...c, quiet: false, never, ...(c.stay === 'no healthy target' ? { fitsHere: false } : {}) }
 }
 
@@ -259,17 +317,47 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
   }
   // A SLOT TARGET'S STATE, once per target: why it is busy, or null
   const busy = new Map<string, string>()
+  // the targets busy only because they are at their limit: a limit is no slot
+  const atLimit = new Set<string>()
   const stateOf = new Map<string, Promise<string | null>>()
   const slotted = (t: Target) => t.slot !== undefined && deps.admit !== undefined
-  const busyWhy = async (t: Target): Promise<string | null> => {
-    if (!slotted(t)) return null
-    let p = stateOf.get(t.name)
-    if (p === undefined) stateOf.set(t.name, (p = deps.admit!(t)))
-    const why = await p
-    if (why !== null) busy.set(t.name, why)
-    return why
+  const busyWhy = async (t: Target, limited = true): Promise<string | null> => {
+    if (slotted(t)) {
+      let p = stateOf.get(t.name)
+      if (p === undefined) stateOf.set(t.name, (p = deps.admit!(t)))
+      const why = await p
+      if (why !== null) {
+        busy.set(t.name, why)
+        atLimit.delete(t.name)
+        return why
+      }
+    }
+    // A LIMITED TARGET at its limit is busy for this run too (never on the manual route)
+    const full = limited ? fullWhy(t) : null
+    if (full !== null) {
+      busy.set(t.name, full)
+      atLimit.add(t.name)
+    }
+    return full
   }
-  const busyList = () => [...busy].map(([n, w]) => `${n}: ${w}`).join('; ')
+  /** The in-flight hint of a limited target: why it is full, or null. */
+  const fullWhy = (t: Target): string | null => deps.full?.(t) ?? null
+  /** Not left out: not parked, not refused, not busy, and not full by the hint. */
+  const open = (t: Target): boolean => !deps.isParked(t.name) && !refused.has(t.name) && !busy.has(t.name) && fullWhy(t) === null
+  // one limit reason is said once, for every target it holds for (one unreadable folder, one count)
+  const busyList = () => {
+    const entries: { names: string[]; why: string; limit: boolean }[] = []
+    for (const [n, w] of busy) {
+      const same = atLimit.has(n) ? entries.find((e) => e.limit && e.why === w) : undefined
+      if (same !== undefined) same.names.push(n)
+      else entries.push({ names: [n], why: w, limit: atLimit.has(n) })
+    }
+    return entries.map((e) => (e.limit ? `${e.names.join(', ')}: full (${e.why})` : `${e.names[0]}: ${e.why}`)).join('; ')
+  }
+  const noRoom = () => {
+    const limits = [...busy.keys()].filter((n) => atLimit.has(n)).length
+    return limits === 0 ? 'has a free slot' : limits === busy.size ? 'has room under its limit' : 'has a free slot or room under its limit'
+  }
   /** THE WALK: the index in `ts` of the first target that takes the run (not parked, not refused,
    *  not busy), or -1. Slot targets next to each other are asked together; the walk stops at the
    *  first group with a taker, so nothing after it is asked. */
@@ -286,7 +374,7 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
   }
   /** The targets of a run the target at `k` of `ts` takes: it, then the later ones not left out
    *  (remoteRun asks each in turn, only when the ones before it fail before the start). */
-  const from = (ts: readonly Target[], k: number): Target[] => [ts[k]!, ...ts.slice(k + 1).filter((t) => !deps.isParked(t.name) && !refused.has(t.name) && !busy.has(t.name))]
+  const from = (ts: readonly Target[], k: number): Target[] => [ts[k]!, ...ts.slice(k + 1).filter(open)]
   // THE WHOLE-SUITE ESTIMATE of a run that never runs here: the slot targets it would take too long on
   // are left out; null when every target is left out, with why
   const maxMin = o.neverLocalMaxMin ?? NEVER_LOCAL_MAX_MIN
@@ -324,7 +412,7 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
     if (long !== null) return local(long, false, 'estimate')
     const no = await refusedWhy(t)
     if (no !== null) return { kind: 'refused', target: t.name, reason: no }
-    const full = await busyWhy(t)
+    const full = await busyWhy(t, false)
     if (full !== null) return local(`target "${named}" has no free slot (${full})`, false, 'slot busy')
     return { kind: 'remote', targets: [t] }
   }
@@ -348,6 +436,9 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
   }
   const reason = await keepHere()
   if (reason !== null) return local(never === null ? reason : `localOnly: ${reason}`, false, `localOnly: ${reason}`)
+  /** A remote choice, with what it would wait for if every target is full at the send: the targets
+   *  it fits that the policy did not refuse, and whether it may run here. */
+  const waitOn = (c: RouteChoice): RouteChoice => (WAIT_ON.set(c, { fit: withTraits.filter((t) => !refused.has(t.name)), fitsHere: localFits }), c)
   const est = estimated(withTraits)
   if (est.why !== null) return local(est.why, false, 'estimate')
   withTraits = est.kept
@@ -369,14 +460,14 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
     }
     // the other healthy targets the run fits follow it (but one found busy or refused): a failure
     // there moves on
-    const rest = withTraits.filter((t) => t !== preferred && !deps.isParked(t.name) && !busy.has(t.name) && !refused.has(t.name))
-    if (preferred !== undefined) return { kind: 'remote', targets: [preferred, ...rest], routedBy: 'preferFiles' }
+    const rest = withTraits.filter((t) => t !== preferred && open(t))
+    if (preferred !== undefined) return waitOn({ kind: 'remote', targets: [preferred, ...rest], routedBy: 'preferFiles' })
     // a preferred target the policy refused: the run walks the other targets it fits, as it does
     // when the preferred one fails before the run starts; with none taking it, it goes on to the
     // queue and the wait, as any run (a busy one is asked again there)
     if (preferRefused && rest.length > 0) {
       const k = await firstTaker(rest)
-      if (k >= 0) return { kind: 'remote', targets: from(rest, k), routedBy: 'preferFiles' }
+      if (k >= 0) return waitOn({ kind: 'remote', targets: from(rest, k), routedBy: 'preferFiles' })
     }
   }
   // Then the queue: a run that may run here (it needs no trait this machine lacks, and neverLocal
@@ -385,13 +476,13 @@ async function fitted(o: RemoteOptions, deps: RouteDeps, targets: Target[], rout
   if (localFits && never === null && (await deps.localSlotFree())) return local('a local slot is free', true, 'local slot free')
   // THE WALK, in order, to the first target that takes the run
   const k = await firstTaker(withTraits)
-  if (k >= 0) return { kind: 'remote', targets: from(withTraits, k) }
+  if (k >= 0) return waitOn({ kind: 'remote', targets: from(withTraits, k) })
   // a refused target is never waited for; when every target is refused, so is the run
-  const open = withTraits.filter((t) => !refused.has(t.name))
-  if (open.length === 0) {
+  const waitable = withTraits.filter((t) => !refused.has(t.name))
+  if (waitable.length === 0) {
     const last = withTraits[withTraits.length - 1]!
     return { kind: 'refused', target: last.name, reason: refused.get(last.name)! }
   }
-  const why = busy.size > 0 ? `no target has a free slot (${busyList()})` : need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target'
-  return { kind: 'local', reason: why, quiet: false, stay: 'no healthy target', fit: open, fitsHere: localFits }
+  const why = busy.size > 0 ? `no target ${noRoom()} (${busyList()})` : need.length > 0 ? `no healthy target has ${need.join(', ')}` : 'no healthy target'
+  return { kind: 'local', reason: why, quiet: false, stay: 'no healthy target', fit: waitable, fitsHere: localFits }
 }

@@ -134,8 +134,15 @@ export function tryKernelLock(path: string, o: { create: boolean; mode?: number 
 
 /**
  * Is the lock on `path` free right now? It takes the lock and lets go at once (there is no "is it
- * locked" that does not take it), and it NEVER creates the file. A status read, never an
- * admission decision.
+ * locked" that does not take it), and it NEVER creates the file. A status read, and ONE admission
+ * reads it: a limit's count (inflight.ts countInFlight, under the target's short lock in
+ * takePlace). That use is sound AMONG THE AUTO RUNS of this dvitest: a ticket is locked before it
+ * gets its real name and an auto run writes a ticket of that target only under the same short lock,
+ * so during the count no other auto run adds one; a ticket that ends mid-count is counted as live
+ * (one too many, never one too few), and a probe's brief take of a dead ticket's free lock takes
+ * nothing from a live run. A manual run, a run on the target before it had a limit and an older
+ * dvitest write tickets without the short lock: a ticket of theirs already there is counted, and
+ * one that appears during the count may not be.
  *
  * `peek`, when given, runs on the probe's OWN descriptor for a regular file whose lock was not
  * free, before the close. A caller that labels its lock file reads the label through the object

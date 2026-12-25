@@ -30,7 +30,7 @@ import { dvitest, POOL_NAME, type DvitestWorker } from './index.js'
 import { queuePlugin } from './plugin.js'
 import { CHILD_ENV } from './queue/config.js'
 import { notAnswering, targetStates } from './remote/health.js'
-import { readMachineFile } from './remote/machine.js'
+import { machineLimits, readLimitsFile, readMachineFile } from './remote/machine.js'
 
 export interface CliDeps {
   /** The pool factory. Tests pass a wrapped one to count createPoolWorker calls. */
@@ -205,12 +205,17 @@ async function status(argv: string[]): Promise<void> {
  *  cannot be read) and its last health check (`health`: the check a run made, or "unknown"; a read
  *  makes none). Exit 1 when the file is there and not used. `--json`: the same, with what this
  *  machine has in flight on each target (queue/inflight.ts); `inFlight` is null when the queue is
- *  off. */
+ *  off. THE LIMITS FILE beside it (remote/machine.ts) is shown when it is there: its path, each
+ *  target's maxInFlight, what it ignored, or why it is not used (a broken limits file is not an
+ *  error: the run sends as with none). */
 async function targets(argv: string[]): Promise<void> {
   const flags = stateFlags(argv)
   if (flags === null || (!flags.json && flags.queueDir !== undefined)) return usage()
   const f = readMachineFile(process.env)
   const states = targetStates(f.targets, process.env)
+  const lf = readLimitsFile(process.env, undefined, f)
+  const lim = machineLimits(lf, f.targets)
+  const there = lf.path !== null && existsSync(lf.path)
   if (flags.json) {
     const q = await import('./queue/index.js')
     const cfg = q.queueConfig(flags.queueDir === undefined ? {} : { dir: flags.queueDir }, process.env)
@@ -221,12 +226,14 @@ async function targets(argv: string[]): Promise<void> {
       problem: f.problem,
       queue: cfg.enabled ? { enabled: true, dir: cfg.dir } : { enabled: false, offReason: cfg.offReason, dir: cfg.dir },
       unreadable: flying === null ? null : flying.unreadable,
+      limits: { file: lf.path, there, problem: lf.problem, maxInFlight: lim.maxInFlight, ignored: lim.ignored },
       targets: f.targets.map((t, i) => ({
         name: t.name,
         transport: String(t.transport),
         host: t.host ?? null,
         traits: t.traits ?? [],
         maxFiles: t.maxFiles ?? null,
+        maxInFlight: lim.maxInFlight[t.name] ?? null,
         paused: t.paused === true,
         park: states[i]!.park,
         health: states[i]!.health,
@@ -240,14 +247,21 @@ async function targets(argv: string[]): Promise<void> {
   const out = (l: string): void => {
     process.stdout.write(`${l}\n`)
   }
+  const limitsLine = () => (lf.problem === null ? `limits file: ${lf.path}` : `limits file: ${lf.path} is not used (${lf.problem}) — no limits`)
   if (f.path === null) return out('no machine file: no HOME and no XDG_CONFIG_HOME')
   if (f.problem !== null) {
     out(`machine file: ${f.path} is not used (${f.problem}) — no machine targets`)
     process.exitCode = 1
     return
   }
-  if (f.targets.length === 0 && !existsSync(f.path)) return out(`machine file: ${f.path} (not there: no machine targets)`)
+  if (f.targets.length === 0 && !existsSync(f.path)) {
+    out(`machine file: ${f.path} (not there: no machine targets)`)
+    // a limits file there is still named, broken or not (as --json does)
+    if (there) out(limitsLine())
+    return
+  }
   out(`machine file: ${f.path}`)
+  if (there) out(limitsLine())
   f.targets.forEach((t, i) => {
     const traits = (t.traits ?? []).length > 0 ? `traits ${(t.traits ?? []).join(', ')}` : 'no traits'
     const p = states[i]!.park
@@ -255,8 +269,10 @@ async function targets(argv: string[]): Promise<void> {
     const h = states[i]!.health
     // "not answering" only when it did not answer; one that answered and could not take a run is "not usable"
     const health = h === 'unknown' || h.ok ? '' : `, ${notAnswering(h.reason) ? 'not answering' : 'not usable'} since ${h.since}${h.reason === undefined ? '' : ` (${h.reason})`}`
-    out(`  ${t.name}: ${String(t.transport)} to ${t.host ?? '?'}, ${traits}, maxFiles ${t.maxFiles ?? 'any'}${t.paused === true ? ', paused' : ''}${parked}${health}`)
+    const n = lim.maxInFlight[t.name]
+    out(`  ${t.name}: ${String(t.transport)} to ${t.host ?? '?'}, ${traits}, maxFiles ${t.maxFiles ?? 'any'}${n === undefined ? '' : `, maxInFlight ${n}`}${t.paused === true ? ', paused' : ''}${parked}${health}`)
   })
+  for (const why of lim.ignored) out(`  ignored: ${why}`)
 }
 
 export async function runCli(argv: string[], deps: CliDeps = { pool: dvitest }): Promise<void> {

@@ -4,7 +4,8 @@
 //   `not-measured`. CONTROL: a free slot has no holder. A held slot names its holder (pid, alive,
 //   since, label); one whose stamp cannot be read (pid 0) is `held`, never `free`. A FIFO at a slot
 //   path is `not-measured`, never `free`. The waiting runs are listed;
-// - targets: the machine file's targets, each with what this machine has in flight there;
+// - targets: the machine file's targets, each with what this machine has in flight there and its
+//   maxInFlight (null: none), and the limits file beside the machine file;
 // - the queue off (a relative folder): `enabled: false`, the reason, and null where nothing could
 //   be measured (slots, waiting, inFlight), never an empty list;
 // - a flag it does not know, or `--queue-dir` with no folder: the usage, exit 2.
@@ -21,7 +22,7 @@
 // Needs a build (`npm run build`): the command runs dist/.
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { enterInFlight, enterWaiting, tryKernelLock, type InFlightTicket, type LockAnswer } from '../src/queue/index.js'
 import { noteHealth, parkKey } from '../src/remote/health.js'
@@ -182,9 +183,10 @@ describe('dvitest targets --json', () => {
       problem: null,
       queue: { enabled: true, dir: q },
       unreadable: 0,
+      limits: { file: join(dirname(f), 'limits.json'), there: false, problem: null, maxInFlight: {}, ignored: [] },
       targets: [
-        { name: 'box', transport: 'ssh', host: 'example-host', traits: ['linux'], maxFiles: 10, paused: false, park: null, health: 'unknown', inFlight: [{ runId: 'r7', target: 'box', since: 1234, files: 3 }] },
-        { name: 'other', transport: 'rtest', host: 'example-host-2', traits: [], maxFiles: null, paused: true, park: null, health: 'unknown', inFlight: [] },
+        { name: 'box', transport: 'ssh', host: 'example-host', traits: ['linux'], maxFiles: 10, maxInFlight: null, paused: false, park: null, health: 'unknown', inFlight: [{ runId: 'r7', target: 'box', since: 1234, files: 3 }] },
+        { name: 'other', transport: 'rtest', host: 'example-host-2', traits: [], maxFiles: null, maxInFlight: null, paused: true, park: null, health: 'unknown', inFlight: [] },
       ],
     })
   })

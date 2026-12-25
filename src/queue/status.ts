@@ -4,6 +4,7 @@
 import type { QueueConfig } from './config.js'
 import { FAST_SLOT, slotHolders, type SlotKind } from './lock.js'
 import { statsReport } from './record.js'
+import { limitState } from './inflight.js'
 import { listWaiters, type Waiter } from './waiters.js'
 
 const ago = (nowMs: number, sinceMs: number): string => {
@@ -35,6 +36,18 @@ export function statusReport(dir: string, budget: number, nowMs: number = Date.n
   else {
     out.push(`waiting: ${waiters.length}${unreadable > 0 ? ` (and ${unreadable} waiter file${unreadable === 1 ? '' : 's'} that could not be read)` : ''}`)
     for (const w of waiters) out.push(`  pid ${w.pid} ${ago(nowMs, w.since)}: ${w.what}`)
+  }
+
+  // THE LIMITS of targets (remote/run.ts): a short lock that is held or cannot be used, and each ticket that cannot be read
+  const lim = limitState(dir)
+  // (an unreadable ticket is under its own heading: a user with no limits sees no `limits:`)
+  if (lim.locks.length > 0) {
+    out.push('limits:')
+    for (const l of lim.locks) out.push(`  ${l.target}: its lock ${l.state === 'held' ? 'is held' : l.state}`)
+  }
+  if (lim.unreadable.length > 0) {
+    out.push('in-flight files:')
+    for (const u of lim.unreadable) out.push(`  ${u.target}: a ticket cannot be read: ${u.name} (${u.why})`)
   }
 
   out.push(statsReport(dir, nowMs))
