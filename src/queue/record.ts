@@ -33,6 +33,13 @@
 // one builder of the object, checks each again (isProjectName) and applies the cut: no caller of
 // the public release can write a path outside the project.
 //
+// THE LIMIT FACTS (a target's `maxInFlight`, remote/run.ts) go in the same object: on the row of a
+// send to a limited target `maxInFlight`, `inFlightAtSend` (the live tickets counted before its own),
+// `sentAt` and `leftAt` (epoch ms: its ticket's write and its release); on every row of a run whose
+// route or wait picked a limited target, `limitPick`; and `limitNotes`, every distinct
+// `{ target, why, at }` the run saw (why: full, unreadable, lock, no-ticket; at: route, wait,
+// dispatch). limitFacts checks each again.
+//
 // ONE ROW BUILDER. Every admission row (an admission, a bypass, an inherited run, a refusal) is
 // built by recordAdmit below, so the readers of the journal see one shape. A refusal is a row
 // with `refused: true` and the policy's message in `refusal`: a refused run did not run.
@@ -91,6 +98,81 @@ export interface RunFacts {
   errorFiles?: string[]
   /** How many unhandled errors name no file of the run (or one past the MAX_FILES cut). */
   errorFilesMore?: number
+  /** A send to a limited target: its limit, and the live tickets counted before its own. */
+  maxInFlight?: number
+  inFlightAtSend?: number
+  /** A send to a limited target: when its ticket was written and released (epoch ms). */
+  sentAt?: number
+  leftAt?: number
+  /** The limited target the route or the wait picked for the run. */
+  limitPick?: string
+  /** Each distinct reason the run found a limited target full, and where. */
+  limitNotes?: LimitNote[]
+}
+
+/** Why a limited target took no run, and where that was seen. */
+export type LimitWhy = 'full' | 'unreadable' | 'lock' | 'no-ticket'
+export type LimitAt = 'route' | 'wait' | 'dispatch'
+export interface LimitNote {
+  target: string
+  why: LimitWhy
+  at: LimitAt
+}
+
+/** The limit facts a row is given (limitFacts checks each). */
+export interface LimitFacts {
+  maxInFlight?: number
+  inFlightAtSend?: number
+  sentAt?: number
+  leftAt?: number
+  limitPick?: string
+  limitNotes?: readonly LimitNote[]
+}
+
+/** THE ONE BOUND OF A LIMIT (`maxInFlight`): an integer from 1 to MAX_IN_FLIGHT. The limits file,
+ *  the route and the journal all ask this, so every limit that applies is on its send's row. */
+export const MAX_IN_FLIGHT = 1000
+export const isLimit = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= MAX_IN_FLIGHT
+
+const WHYS: readonly string[] = ['full', 'unreadable', 'lock', 'no-ticket'] satisfies LimitWhy[]
+const ATS: readonly string[] = ['route', 'wait', 'dispatch'] satisfies LimitAt[]
+const TARGET = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const count = (v: unknown, min: number): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= min
+const targetName = (v: unknown): v is string => typeof v === 'string' && v.length <= 255 && TARGET.test(v)
+
+/** The limit facts as written: each a count, a time or a target name that holds; the notes that hold,
+ *  once each, in the order seen. Undefined when none is. */
+export function limitFacts(p: unknown): Partial<RunFacts> | undefined {
+  if (p === null || typeof p !== 'object') return undefined
+  const l = p as Record<string, unknown>
+  const notes: LimitNote[] = []
+  const seen = new Set<string>()
+  if (Array.isArray(l.limitNotes)) {
+    for (const n of l.limitNotes as unknown[]) {
+      if (n === null || typeof n !== 'object') continue
+      const { target, why, at } = n as Record<string, unknown>
+      if (!targetName(target) || typeof why !== 'string' || !WHYS.includes(why) || typeof at !== 'string' || !ATS.includes(at)) continue
+      const key = `${target}\0${why}\0${at}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      notes.push({ target, why: why as LimitWhy, at: at as LimitAt })
+    }
+  }
+  const f: Partial<RunFacts> = {
+    ...(isLimit(l.maxInFlight) ? { maxInFlight: l.maxInFlight } : {}),
+    ...(count(l.inFlightAtSend, 0) ? { inFlightAtSend: l.inFlightAtSend } : {}),
+    ...(count(l.sentAt, 0) ? { sentAt: l.sentAt } : {}),
+    ...(count(l.leftAt, 0) ? { leftAt: l.leftAt } : {}),
+    ...(targetName(l.limitPick) ? { limitPick: l.limitPick } : {}),
+    ...(notes.length > 0 ? { limitNotes: notes } : {}),
+  }
+  return Object.keys(f).length === 0 ? undefined : f
+}
+
+/** The run facts and the limit facts of one row, in one object; undefined when neither has any. */
+export function joinFacts(run: RunFacts | undefined, limit: Partial<RunFacts> | undefined): RunFacts | undefined {
+  if (run === undefined && limit === undefined) return undefined
+  return { ...run, ...limit }
 }
 
 /** The per-file facts a release or a remote row is given (names, never paths: each is checked). */
@@ -286,6 +368,8 @@ export interface AdmitParts {
   remote?: { target: string; resultMs: number; redirectFailed?: boolean; failed?: string; waitMs?: number; result?: RunResult; runMs?: number } & FileFacts
   /** The route rule that sent the run, or failed it (`routedBy`). */
   routedBy?: string
+  /** The limit facts of the run (in `dvitest`; each checked again by limitFacts). */
+  limit?: LimitFacts
   /** Extra fields (annotate, the spec count, `late`); a field of the journal's own is dropped. */
   fields?: Fields
 }
@@ -346,7 +430,7 @@ export function recordAdmit(dir: string, p: AdmitParts): { ts: string; at: numbe
             ...(p.remote.waitMs === undefined ? {} : { targetWaitS: Math.round(p.remote.waitMs / 100) / 10 }),
           }),
       ...(p.routedBy === undefined ? {} : { routedBy: p.routedBy }),
-      ...withFacts(extraFields(p.fields), p.remote === undefined ? undefined : runFacts(p.remote)),
+      ...withFacts(extraFields(p.fields), joinFacts(p.remote === undefined ? undefined : runFacts(p.remote), limitFacts(p.limit))),
     }
   } catch {
     return { ts, at, written: false }
@@ -395,16 +479,16 @@ export function recordInherited(dir: string, budget: number, kind: string, field
  * nothing related, `--passWithNoTests`): it runs nothing, so it took no slot and waited for none.
  * ONE row, `unqueued: true` with `specs: 0`, and no hold row.
  */
-export function recordNoFiles(dir: string, budget: number, kind: string, fields: Fields = {}): void {
-  recordAdmit(dir, { budget, kind, bypassed: false, unqueued: true, fields: { ...fields, specs: 0 } })
+export function recordNoFiles(dir: string, budget: number, kind: string, fields: Fields = {}, limit?: LimitFacts): void {
+  recordAdmit(dir, { budget, kind, bypassed: false, unqueued: true, fields: { ...fields, specs: 0 }, ...(limit === undefined ? {} : { limit }) })
 }
 
 /**
  * Journal a run its policy refused: ONE row, `refused: true` with the message, and no hold row
  * (it held no slot). `inherited` keeps the kind of a nested run.
  */
-export function recordRefused(dir: string, budget: number, kind: string, message: string, fields: Fields = {}, inherited = false): void {
-  recordAdmit(dir, { budget, kind: inherited ? `${kind}:inherited` : kind, bypassed: false, refused: message, fields })
+export function recordRefused(dir: string, budget: number, kind: string, message: string, fields: Fields = {}, inherited = false, limit?: LimitFacts): void {
+  recordAdmit(dir, { budget, kind: inherited ? `${kind}:inherited` : kind, bypassed: false, refused: message, fields, ...(limit === undefined ? {} : { limit }) })
 }
 
 /**

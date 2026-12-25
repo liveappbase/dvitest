@@ -23,6 +23,12 @@
 // here (no target takes it, the wait's bound, the send check, a target that cannot start it) FAILS
 // the start instead, with one line and no slot held (QueueRun.nowhere).
 //
+// A LIMITED TARGET (`maxInFlight`, limits.json; route.ts, run.ts): the route, the preferFiles walk and
+// the wait ask a HINT, the count of this machine's live tickets for it (queue/inflight.ts), read the
+// way the send reads it; the send decides (run.ts takePlace). Every reason seen goes to the run's
+// `limitNotes`, with where it was seen, and the limited target the route or the wait picked is its
+// `limitPick`: both are on every row the run writes (QueueRun.noteLimits).
+//
 // Ctrl-C during the remote run stops it on the target, waits for that, and exits 130.
 import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -33,11 +39,11 @@ import { parseCLI, type TestSpecification } from 'vitest/node'
 import type { QueueRun } from '../plugin.js'
 import type { Slot } from '../queue/lock.js'
 import { DEFAULT_MAX_WAIT_MS, queueConfig, type QueueConfig } from '../queue/config.js'
-import { readAdmits, recordAdmit, treeName } from '../queue/record.js'
+import { readAdmits, recordAdmit, treeName, type LimitAt, type LimitFacts, type LimitNote, type LimitWhy } from '../queue/record.js'
 import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
 import { ANSWER_MS, cacheDir, park, parkedUntil, parkKey, recordHealth, type CheckOutcome } from './health.js'
-import { chooseRoute, nowhereLine, type RunShape } from './route.js'
+import { chooseRoute, limitOf, namedTargetError, nowhereLine, routeCanSend, WAIT_ON, type RouteChoice, type RunShape } from './route.js'
 import { BROKER_SILENT, remoteRun, type Asked } from './run.js'
 import { LEASE_MAX_MIN, slotAnswer } from './slot.js'
 import { targetCommand, targetScript } from './script.js'
@@ -65,6 +71,9 @@ interface VitestLike {
 
 /** The test seam's name (`globalThis[AFTER_LIST]`, called between the list and the staging). */
 const AFTER_LIST = Symbol.for('dvitest.test.afterList')
+/** A test seam: what loads the in-flight module (`globalThis[INFLIGHT_IMPORT]`), in place of the import. */
+const INFLIGHT_IMPORT = Symbol.for('dvitest.test.inflightImport')
+const loadInflight = (): Promise<typeof import('../queue/inflight.js')> => (globalThis as Record<symbol, (() => Promise<typeof import('../queue/inflight.js')>) | undefined>)[INFLIGHT_IMPORT]?.() ?? import('../queue/inflight.js')
 
 const ENTRIES = new Set(['vitest.mjs', 'vitest', 'vitest.js', 'vitest.cjs', 'dvitest.js', 'dvitest'])
 const COMMANDS = new Set(['run', 'watch', 'dev', 'related', 'bench', 'list', 'init', 'typecheck', 'doctor', 'status'])
@@ -166,6 +175,8 @@ export interface RouteSeams {
   take?: (real: Take) => ReturnType<Take>
   /** The wait's clock (and the park list's). */
   now?: () => number
+  /** How long the short lock of a limit is waited for at the send (ms); default 2 s. */
+  limitLockMs?: number
 }
 
 type Waited =
@@ -209,6 +220,8 @@ async function waitForSlotOrTarget(o: {
    *  answered is busy for the round (nothing asked of it), a refused one LEAVES the wait; with none
    *  left the wait ends. */
   refuse?: (t: Target, signal: AbortSignal, ms: number) => Promise<string | null | undefined>
+  /** A limited target's in-flight hint: true when it is full for this run (left out of the round). */
+  full?: (t: Target) => boolean
 }): Promise<Waited> {
   const ctl = new AbortController()
   const onSignal = () => ctl.abort()
@@ -272,6 +285,8 @@ async function waitForSlotOrTarget(o: {
           if (no === undefined) return false
           if (no !== null) return (refused.set(t.name, no), false)
           if (ctl.signal.aborted) return false
+          // A LIMITED TARGET at its limit is busy for the round (a slot one needs both)
+          if (o.full?.(t) === true) return false
           if (!slotted(t)) return true
           // a slot target's broker is asked: that read takes time, whatever the clock says
           read = true
@@ -285,7 +300,7 @@ async function waitForSlotOrTarget(o: {
           const i = ok.indexOf(true)
           if (i >= 0) {
             // the taker, then the later targets (asked when the ones before them fail before the start)
-            pool = [fit[k + i]!, ...fit.slice(k + i + 1).filter((t) => !o.isParked(t.name) && !refused.has(t.name))]
+            pool = [fit[k + i]!, ...fit.slice(k + i + 1).filter((t) => !o.isParked(t.name) && !refused.has(t.name) && o.full?.(t) !== true)]
             break
           }
           k = j
@@ -526,6 +541,65 @@ function setupOf(dir: string | null, name: string, nowMs: number): number | null
   return waits.length % 2 === 1 ? waits[mid]! : (waits[mid - 1]! + waits[mid]!) / 2
 }
 
+/** What a start saw of its limited targets: each distinct reason one was full, and where, and the
+ *  limited target the route or the wait picked. */
+class LimitLog {
+  private readonly notes = new Map<string, LimitNote>()
+  /** The targets whose unreadable ticket the run has named: ONE line a target, whatever phase saw it. */
+  private readonly named = new Set<string>()
+  /** The folder of the tickets that cannot be read is named ONCE a run, for every target. */
+  private folderSaid = false
+  pick: string | null = null
+  constructor(private readonly say: (line: string) => void) {}
+  /** `said`: the caller's own line named the unreadable ticket (kept as a note, no second line);
+   *  `folder`: what cannot be read is the folder of the tickets, not one of them. */
+  /** For a folder note: whether the run had named the folder before (the caller says less then). */
+  note(target: string, why: LimitWhy, at: LimitAt, said = false, folder = false): boolean {
+    const key = `${target}\0${why}\0${at}`
+    if (!this.notes.has(key)) this.notes.set(key, { target, why, at })
+    if (why !== 'unreadable') return false
+    if (folder) {
+      const before = this.folderSaid
+      if (!said && !before) this.say("dvitest: the folder of this machine's in-flight files cannot be read, so every target with a limit counts as full")
+      this.folderSaid = true
+      return before
+    }
+    if (!this.named.has(target)) {
+      this.named.add(target)
+      if (!said) this.say(`dvitest: target "${target}": an in-flight file of this machine cannot be read, and counts as a run in flight there (\`dvitest status\` names it)`)
+    }
+    return false
+  }
+  facts(): LimitFacts | undefined {
+    if (this.pick === null && this.notes.size === 0) return undefined
+    return { ...(this.pick === null ? {} : { limitPick: this.pick }), ...(this.notes.size === 0 ? {} : { limitNotes: [...this.notes.values()] }) }
+  }
+}
+
+/** THE HINT of the route and the wait for a limited target (auto route only): why it is full for
+ *  this run, or null. It reads the live tickets as the send counts them (inflight.ts countInFlight).
+ *  (No queue folder, or a module that cannot load, never reaches it: routeOnce leaves such targets
+ *  out of the run.) */
+function limitHint(opts: RemoteOptions, dir: string | null, mod: typeof import('../queue/inflight.js') | null, log: LimitLog): (t: Target, at: LimitAt) => string | null {
+  return (t, at) => {
+    const max = limitOf(opts, t.name)
+    if (max === undefined) return null
+    if (dir === null || mod === null) {
+      log.note(t.name, 'no-ticket', at)
+      return dir === null ? 'its runs cannot be counted: the queue is off' : 'its runs cannot be counted: the lock module cannot be loaded'
+    }
+    const c = mod.countInFlight(dir, t.name)
+    if (c === null) {
+      log.note(t.name, 'unreadable', at, false, true)
+      return 'the in-flight files of this machine cannot be read'
+    }
+    if (c.unreadable > 0) log.note(t.name, 'unreadable', at)
+    if (c.live < max) return null
+    log.note(t.name, c.live - c.unreadable >= max ? 'full' : 'unreadable', at)
+    return `${c.live} of ${max} runs of this machine in flight`
+  }
+}
+
 export async function routeStart(vitest: VitestLike, opts: RemoteOptions & Record<string, any>, run: QueueRun, seams: RouteSeams = {}): Promise<void> {
   const end: End = { never: null, why: null, release: () => {}, specs: async () => [] }
   try {
@@ -590,6 +664,35 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
   // by the time the run asks the queue for one
   let probed: Slot | null = null
   const w = waitSettings(opts)
+  // THE LIMITS: the hint of the route and the wait, and what the run saw, on each of its rows
+  const auto = (opts.route ?? 'manual') === 'auto'
+  const limits = new LimitLog(say)
+  run.noteLimits(() => limits.facts())
+  // only a run its route can send counts a limit (DVITEST_LOCAL, route 'local', a nested run or a
+  // run on a target leaves no target out and notes nothing)
+  let limited = routeCanSend(opts, env, shape) && (opts.targets ?? []).some((t) => limitOf(opts, t.name) !== undefined)
+  const flightMod = limited ? await loadInflight().catch(() => null) : null
+  // A LIMITED TARGET THAT CANNOT BE COUNTED AT ALL (the queue off, the lock module not loaded) is left
+  // out of the run at once: no route, wait or send would ever count it (said below, when it matters)
+  let dropped: string | null = null
+  // the route's env: a DVITEST_TARGET that names a target left out below is still a configured name
+  // (the auto route reads it for nothing else), so it is checked against every target first
+  let routeEnv: Record<string, string | undefined> = env
+  if (limited && (w.dir === null || flightMod === null)) {
+    // a DVITEST_TARGET that names no configured target fails first, as it does with nothing left out
+    const unknown = namedTargetError(opts, env)
+    if (unknown !== null) throw new Error(unknown)
+    const out = (opts.targets ?? []).filter((t) => limitOf(opts, t.name) !== undefined)
+    const why = w.dir === null ? 'the queue is off' : 'the lock module cannot be loaded'
+    for (const t of out) limits.note(t.name, 'no-ticket', 'route')
+    const names = out.map((t) => `"${t.name}"`).join(', ')
+    dropped = `dvitest: ${out.length === 1 ? 'target' : 'targets'} ${names} ${out.length === 1 ? 'is' : 'are'} left out — ${out.length === 1 ? 'its' : 'their'} runs cannot be counted (${why}), and ${out.length === 1 ? 'it has' : 'they have'} a limit`
+    const named = env.DVITEST_TARGET ?? ''
+    if (named !== '' && out.some((t) => t.name === named)) routeEnv = { ...env, DVITEST_TARGET: undefined }
+    opts = { ...opts, targets: (opts.targets ?? []).filter((t) => limitOf(opts, t.name) === undefined) }
+    limited = false
+  }
+  const hint = limited ? limitHint(opts, w.dir, flightMod, limits) : null
   // THE CLAIM OF A PREFERRED TARGET, only for a project with one
   const claims = (opts.targets ?? []).some((t) => t.preferFiles !== undefined) ? await preferClaims(w.dir) : null
   end.release = () => claims?.release()
@@ -617,10 +720,12 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
     if (p === undefined) asked.set(t.name, (p = askSlot(t, answerMs, undefined, { note: healthNote(t.name) })))
     return p
   }
-  let choice
+  // THE BOUND OF A WAIT AGAIN, for a run sent at once: from the route's decision
+  const routedAt = now()
+  let choice: RouteChoice
   try {
     choice = await chooseRoute(opts, shape, {
-      env,
+      env: routeEnv,
       localTraits: [process.platform, process.arch],
       localSlotFree: async () => {
         const got = await trySlot(opts, await small())
@@ -635,6 +740,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       admit: async (t) => ((await mayLeave()) ? admitOnce(t) : null),
       setupS: (name) => setupOf(w.dir, name, now()),
       say,
+      ...(hint === null ? {} : { full: (t: Target) => hint(t, 'route') }),
     })
   } catch (e) {
     ;(probed as Slot | null)?.release()
@@ -648,6 +754,9 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
   }
   end.never = choice.never ?? null
   if (choice.kind === 'local' && choice.note !== undefined) say(choice.note)
+  // the line of the targets left out, when the route did not keep the run here at once
+  // (and always when it left no target: then the drop decided where the run goes)
+  if (dropped !== null && (!(choice.kind === 'local' && choice.quiet) || (opts.targets ?? []).length === 0)) say(dropped)
   const p = probed as Slot | null
   const keep = choice.kind === 'local' && choice.stay === 'local slot free' ? p : null
   if (p !== null && keep === null) p.release()
@@ -747,320 +856,372 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
     return { first, g, cwdRel, stayHere, envOf, list, links, cfg, expected }
   }
   let routeWaitMs = 0
-  // a queue that is off has no wait to show and no bound: the run stays here, as before
-  if (choice.kind === 'local' && choice.stay === 'no healthy target' && choice.fit !== undefined && w.dir !== null && (await mayLeave())) {
-    // THE SEND CHECK FIRST: a run it would keep here does not wait for a target
-    run.keepHere(choice.stay)
-    const before = await glob()
-    const checked = await presend(choice.fit, before)
-    if (checked === null) return 'here'
-    // the bound counts from here: the send check is not part of the wait
-    const since = now()
-    const fast = await small()
-    const label = `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120)
-    const real: Take = () => trySlot(opts, fast)
-    const forWhat = choice.fitsHere === false ? 'a target' : 'a local slot or a target'
-    // WHERE IT MAY GO, at the wait's start, for its waiting file: the files it would send (after
-    // --shard), this machine when it may run here, and the targets it fits (a refused one is not
-    // among them)
-    const where = { files: checked.expected.length, local: choice.fitsHere !== false, targets: choice.fit.map((t) => t.name) }
-    const waited = await waitForSlotOrTarget({
-      fit: choice.fit,
-      local: choice.fitsHere !== false,
-      isParked,
-      take: seams.take === undefined ? real : () => seams.take!(real),
-      everyMs: opts.health?.rerouteEveryMs ?? REROUTE_EVERY_MS,
-      since,
-      boundMs: w.boundMs,
-      heartbeatMs: w.heartbeatMs,
-      closed: run.closedSignal,
-      sleep: seams.sleep ?? abortableSleep,
-      enter: async () => {
-        if (w.dir === null) return null
-        try {
-          const q = await import('../queue/index.js')
-          return q.enterWaiting(w.dir, { since, what: `${label} (waits for ${forWhat})`, kind: 'vitest', tree: q.treeName(process.cwd()), ...where })
-        } catch {
-          return null
-        }
-      },
-      say,
-      first: `dvitest: ${choice.reason} — this run waits for ${forWhat}`,
-      now,
-      // a target whose policy the route did not ask (it was parked): asked now, but never past the
-      // wait's bound or a Ctrl-C; a refused one leaves the wait, and nothing is asked of a target
-      // whose policy has not answered
-      // (the one read of the round: the state is asked only on its answer, never on a second read
-      // that could say otherwise)
-      refuse: async (t, signal, ms) => {
-        const a = await within(policy(t), signal, ms)
-        return a === null ? undefined : (a.refuse ?? null)
-      },
-      admit: async (t, signal, ms) => {
-        if (signal.aborted || ms <= 0) return 'stopped'
-        return askSlot(t, Math.min(answerMs, ms), signal, { note: healthNote(t.name), cut: ms < answerMs })
-      },
-    })
-    // EVERY TARGET IT WAITED FOR WAS REFUSED: the run is refused (it does not run here instead)
-    if (waited.kind === 'refused') {
-      const a = await policy({ name: waited.target } as Target)
-      return run.refuseRemote(a.refuse ?? waited.reason, a.fields)
-    }
-    if (waited.kind === 'closed') return 'gone'
-    if (waited.kind === 'stopped') {
-      say('dvitest: stopped — while it waited for a local slot or a target')
-      process.exit(130)
-      return 'gone'
-    }
-    // A RUN THAT NEVER RUNS HERE takes no slot in the wait, and at its bound no overflow slot
-    if (waited.kind !== 'remote' && end.never !== null) {
-      // (the wait takes no local slot for such a run; one that came anyway goes back)
-      if (waited.kind === 'slot') waited.slot.release()
-      return here(`${choice.reason}, and none came back in ${Math.round((now() - since) / 1000)}s`)
-    }
-    if (waited.kind !== 'remote') {
-      if (waited.kind === 'slot') say('dvitest: this run stays here — a local slot is free')
-      else if (waited.kind === 'unusable') say('dvitest: this run stays here — the queue could not be used while it waited')
-      else if (choice.fitsHere === false) say(`dvitest: this run stays here — ${choice.reason}`)
-      else say(`dvitest: this run stays here — ${choice.reason}, and no local slot after ${Math.round((now() - since) / 1000)}s: past the queue's bound, it takes the overflow slot`)
+  // THE WAIT'S BOUND counts from its first start (a run that waits again keeps it), or, for a run
+  // that was sent at once and found every target full at the send, from the route's decision
+  let boundFrom: number | null = null
+  // what a run that was sent would wait for if every target is full at the send
+  let waitOn = choice.kind === 'remote' ? (WAIT_ON.get(choice) ?? null) : null
+  // A RUN THAT WAITS AGAIN: the targets its send check passed (the wait's first check runs on them
+  // alone, so a parked or refused backup cannot keep it here), and every target the policy refused
+  // in a wait round or at a send (never in a later wait or its waiter file; the send checks the
+  // target the wait picks, as ever)
+  let recheck: Target[] | null = null
+  const refusedSeen = new Set<string>()
+  // whether a run whose every target is full at the send waits again: its bound is not spent
+  const mayWaitAgain = () => waitOn !== null && w.dir !== null && now() - (boundFrom ?? routedAt) < w.boundMs
+  let again = false
+  for (;;) {
+    // a queue that is off has no wait to show and no bound: the run stays here, as before
+    if (choice.kind === 'local' && choice.stay === 'no healthy target' && choice.fit !== undefined && w.dir !== null && (await mayLeave())) {
+      waitOn = { fit: choice.fit, fitsHere: choice.fitsHere !== false }
+      const fit = choice.fit.filter((t) => !refusedSeen.has(t.name))
+      const parkedAtStart = new Set(fit.filter((t) => isParked(t.name)).map((t) => t.name))
+      // THE SEND CHECK FIRST: a run it would keep here does not wait for a target
       run.keepHere(choice.stay)
-      if (waited.kind === 'slot') run.keepSlot(waited.slot, waited.waitedMs, since)
-      else run.waitedSince(since)
-      return 'here'
-    }
-    // a send that falls back here keeps the wait's bound
-    run.waitedSince(since)
-    routeWaitMs = now() - since
-    // THE SELECTION AT SEND TIME: what goes is globbed from the tree as it is now, and the checks
-    // (size, traits, localOnly) were made on the list from before the wait
-    specs = null
-    const fresh = await glob()
-    const key = (l: TestSpecification[]) => l.map((x) => `${x.project.name}\0${x.moduleId}`).sort().join('\n')
-    if (key(fresh) !== key(before)) {
-      run.keepHere('files changed while waiting')
-      return here(`its test files changed while it waited (${before.length} before, ${fresh.length} now)`)
-    }
-    say(`dvitest: target "${waited.targets[0]!.name}" is no longer parked — this run goes there`)
-    choice = { kind: 'remote' as const, targets: waited.targets }
-  }
-  if (choice.kind === 'local') {
-    if (end.never !== null) return here(choice.reason)
-    if (keep !== null) run.keepSlot(keep, 0)
-    if (!choice.quiet) say(`dvitest: this run stays here — ${choice.reason}`)
-    // THE JOURNAL says why a run that could have gone stayed
-    if (choice.stay !== undefined) run.keepHere(choice.stay)
-    return 'here'
-  }
-  // THE ROW SAYS which route rule sent the run (preferFiles, neverLocal), when one did
-  const routedBy = choice.routedBy ?? (end.never === null ? undefined : `neverLocal: ${end.never}`)
-  const t0 = Date.now()
-  const all = await glob()
-  const pre = await presend(choice.targets, all)
-  if (pre === null) return 'here'
-  const { first, g, cwdRel, stayHere, envOf, list, links, cfg, expected } = pre
-  const stage = await openStage(cache, g.top, g.key)
-  const into = mkdtempSync(join(tmpdir(), 'dvitest-result-'))
-  let keepInto = false
-  let after = null as (() => never) | null
-  try {
-    // THE SEND CHECK: the one list, staged and scanned; names and rules, never a value
-    let set: SendSet
-    try {
-      // a TEST SEAM: what a cell runs between the list and the staging (a link it changes there)
-      ;(globalThis as Record<symbol, (() => void) | undefined>)[AFTER_LIST]?.()
-      const files = stageSend(list, stage.dir)
-      // A LINK CHANGED SINCE THE SHAPE CHECK READ IT: the staged copy is what goes
-      const moved = linksMoved(links, stage.dir, files)
-      if (moved.length > 0) {
-        const named = moved.slice(0, 3).join(', ') + (moved.length > 3 ? ` and ${moved.length - 3} more` : '')
-        stayHere(`a link changed while the run was being staged: ${named}. Run again.`, `links changed while staged: ${named}`)
+      const before = await glob()
+      const checked = await presend(recheck ?? fit, before)
+      recheck = null
+      if (checked === null) return 'here'
+      // the bound counts from here: the send check is not part of the wait
+      const since: number = boundFrom ?? now()
+      boundFrom = since
+      const fast = await small()
+      const label = `vitest ${process.argv.slice(2).join(' ')}`.trim().slice(0, 120)
+      const real: Take = () => trySlot(opts, fast)
+      const forWhat = choice.fitsHere === false ? 'a target' : 'a local slot or a target'
+      // WHERE IT MAY GO, at the wait's start, for its waiting file: the files it would send (after
+      // --shard), this machine when it may run here, and the targets it fits (a refused one is not
+      // among them)
+      const where = { files: checked.expected.length, local: choice.fitsHere !== false, targets: fit.map((t) => t.name) }
+      const waited = await waitForSlotOrTarget({
+        fit,
+        local: choice.fitsHere !== false,
+        isParked,
+        take: seams.take === undefined ? real : () => seams.take!(real),
+        everyMs: opts.health?.rerouteEveryMs ?? REROUTE_EVERY_MS,
+        since,
+        boundMs: w.boundMs,
+        heartbeatMs: w.heartbeatMs,
+        closed: run.closedSignal,
+        sleep: seams.sleep ?? abortableSleep,
+        enter: async () => {
+          if (w.dir === null) return null
+          try {
+            const q = await import('../queue/index.js')
+            return q.enterWaiting(w.dir, { since, what: `${label} (waits for ${forWhat})`, kind: 'vitest', tree: q.treeName(process.cwd()), ...where })
+          } catch {
+            return null
+          }
+        },
+        say,
+        first: `dvitest: ${choice.reason} — this run waits for ${forWhat}`,
+        now,
+        // a target whose policy the route did not ask (it was parked): asked now, but never past the
+        // wait's bound or a Ctrl-C; a refused one leaves the wait, and nothing is asked of a target
+        // whose policy has not answered
+        // (the one read of the round: the state is asked only on its answer, never on a second read
+        // that could say otherwise)
+        refuse: async (t, signal, ms) => {
+          const a = await within(policy(t), signal, ms)
+          if (a?.refuse !== undefined) refusedSeen.add(t.name)
+          return a === null ? undefined : (a.refuse ?? null)
+        },
+        admit: async (t, signal, ms) => {
+          if (signal.aborted || ms <= 0) return 'stopped'
+          return askSlot(t, Math.min(answerMs, ms), signal, { note: healthNote(t.name), cut: ms < answerMs })
+        },
+        ...(hint === null ? {} : { full: (t: Target) => hint(t, 'wait') !== null }),
+      })
+      // EVERY TARGET IT WAITED FOR WAS REFUSED: the run is refused (it does not run here instead)
+      if (waited.kind === 'refused') {
+        const a = await policy({ name: waited.target } as Target)
+        return run.refuseRemote(a.refuse ?? waited.reason, a.fields)
+      }
+      if (waited.kind === 'closed') return 'gone'
+      // THE LIMITED TARGET THE WAIT PICKED, kept before anything can keep the run here
+      if (waited.kind === 'remote' && auto && limitOf(opts, waited.targets[0]!.name) !== undefined) limits.pick = waited.targets[0]!.name
+      if (waited.kind === 'stopped') {
+        say('dvitest: stopped — while it waited for a local slot or a target')
+        process.exit(130)
+        return 'gone'
+      }
+      // A RUN THAT NEVER RUNS HERE takes no slot in the wait, and at its bound no overflow slot
+      if (waited.kind !== 'remote' && end.never !== null) {
+        // (the wait takes no local slot for such a run; one that came anyway goes back)
+        if (waited.kind === 'slot') waited.slot.release()
+        return here(`${choice.reason}, and none came back in ${Math.round((now() - since) / 1000)}s`)
+      }
+      if (waited.kind !== 'remote') {
+        if (waited.kind === 'slot') say('dvitest: this run stays here — a local slot is free')
+        else if (waited.kind === 'unusable') say('dvitest: this run stays here — the queue could not be used while it waited')
+        else if (choice.fitsHere === false) say(`dvitest: this run stays here — ${choice.reason}`)
+        else say(`dvitest: this run stays here — ${choice.reason}, and no local slot after ${Math.round((now() - since) / 1000)}s: past the queue's bound, it takes the overflow slot`)
+        run.keepHere(choice.stay)
+        if (waited.kind === 'slot') run.keepSlot(waited.slot, waited.waitedMs, since)
+        else run.waitedSince(since)
         return 'here'
       }
-      set = scanStaged({ ...list, files, dir: stage.dir }, cache)
-    } catch (e) {
-      return here(`the send check could not read the tree (${(e as Error).message.split('\n')[0]})`)
-    }
-    if (set.ancestry !== null) {
-      stayHere(`${set.ancestry}. Run here.`, 'history: merge base not on the remote branch')
-      return 'here'
-    }
-    if (set.since !== 'merge-base') {
-      const why = set.since === 'no-remote' ? 'no remote ref to compare with' : 'no history in common with the remote branch'
-      say(`dvitest: ${why} — every file was scanned, and the target gets no history before this run's snapshot`)
-    }
-    if (set.findings.length > 0) {
-      const list = set.findings.map((f) => `${f.file} (${f.rule})`).join(', ')
-      // why a matched string counts as new: names the file and the rule, never the string
-      const why = set.remote === null ? ' (no remote ref to compare with: every match counts)' : set.knownError !== null ? ` (${set.knownError}: every match counts)` : ''
-      stayHere(`a file that is not on the remote branch looks like a credential: ${list}${why}. Ignore it in .gitignore, or move it out of the tree.`, `send check: ${list}`)
-      return 'here'
-    }
-    const shown = internal ?? filters
-    say(`dvitest: sending ${all.length} test file${all.length === 1 ? '' : 's'}${shown.length > 0 ? ` (${shown.join(' ')})` : ''} to target "${first.name}"`)
-    const id = runId(Date.now())
-    const up = cwdRel === '' ? '.' : cwdRel.split(/[\\/]/).map(() => '..').join('/')
-    const command = ['node', ...targetCommand(process.argv)]
-    // WHAT VITEST DERIVES FROM CI, as resolved here (config.ts, script.ts)
-    const update = vitest.config.snapshotOptions?.updateSnapshot
-    const ci = { allowOnly: vitest.config.allowOnly === true, updateSnapshot: update === 'new' || update === 'none' ? update : undefined, unset: providersNotSet(env) } as const
-    const ctl = new AbortController()
-    const onSignal = () => ctl.abort()
-    // THE HISTORY: the snapshot of what was scanned and sent, on top of the remote branch's own
-    // history (sendcheck.ts); never HEAD, whose commits may hold what the scan never read
-    const head = set.snapshot
-    if (head === null) return here('the send check made no snapshot to send')
-    if (set.store === null) return here('the send check made no snapshot to send')
-    const history = { head, base: g.base, repo: set.store }
-    // THE LIST OF WHAT WAS SENT goes with it, for the target's tree check (script.ts)
-    let sentFile: string
-    try {
-      sentFile = writeSent(set.dir, set.sent)
-    } catch (e) {
-      return here(`the list of what is sent could not be written (${(e as Error).message.split('\n')[0]})`)
-    }
-    // THE SCRIPT OF EACH TARGET, made once: the text scanned below is the text that goes
-    const scripts = new Map<string, string>()
-    for (const t of choice.targets) {
-      scripts.set(
-        t.name,
-        targetScript({
-          run: id,
-          up,
-          history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head, base: g.base },
-          requires: { node: opts.requires?.node, tools: opts.requires?.tools },
-          install: opts.install,
-          env: envOf.get(t.name) ?? [],
-          ...(opts.pathPrepend === undefined ? {} : { pathPrepend: opts.pathPrepend }),
-          localTop: g.top,
-          command,
-          ci,
-          treeCheck: true,
-          ...(t.wrap === undefined ? {} : { wrap: t.wrap }),
-          ...(t.slot === undefined ? {} : { slot: { ...t.slot, leaseMaxMs: (opts.leaseMaxMin ?? LEASE_MAX_MIN) * 60_000, leaseMaxMin: opts.leaseMaxMin ?? LEASE_MAX_MIN } }),
-        }),
-      )
-    }
-    // EVERY BYTE THAT GOES TO A TARGET BESIDES THE FILES, through the same content scan as the files,
-    // before any transport call: the whole script (whatever went into it), the list of the sent
-    // paths, and the target's own settings a transport passes on, named; then THE WALL, a built-in
-    // transport's whole run rehearsed with every program it would start scanned as it would start
-    // it (transports.ts): its command line, its stdin, its folder. Names the part, never the value
-    let sentText: string
-    try {
-      sentText = readFileSync(join(set.dir, sentFile), 'latin1')
-    } catch (e) {
-      return here(`the list of what is sent could not be read (${(e as Error).message.split('\n')[0]})`)
-    }
-    for (const t of choice.targets) {
-      const settings = [t.host ?? '', t.dir ?? '', ...(t.ssh ?? []), defaultGitDir(t, g.key), t.rtest ?? '', t.slot?.socket ?? '']
-      const hit = scanOutbound(
-        [scripts.get(t.name)!, sentText, settings.join('\n')],
-        [
-          ['install command', opts.install ?? ''],
-          ...command.map((w) => ['command-line argument', w] as const),
-          ['branch name', [g.branch ?? '', g.base?.name ?? ''].join('\n')],
-          ['requires value', [String(opts.requires?.node ?? ''), ...(opts.requires?.tools ?? [])].join('\n')],
-          ...(envOf.get(t.name) ?? []).map(([, v]) => ['variable value', v] as const),
-          ['sent path', set.sent.map((e) => e.rel).join('\n')],
-          ['target setting', settings.join('\n')],
-        ],
-      ) ?? await rehearseOutbound({
-        target: t,
-        run: id,
-        top: g.top,
-        cwd: process.cwd(),
-        script: scripts.get(t.name)!,
-        history: t.history === false ? null : history,
-        send: { dir: set.dir, files: [...set.files, sentFile] },
-        answerMs: opts.health?.answerMs ?? ANSWER_MS,
-        gitDir: defaultGitDir(t, g.key),
-        signal: ctl.signal,
-        onStderr: () => {},
-      })
-      if (hit !== null) {
-        run.keepHere(`outbound: ${hit.part} (${hit.rule})`)
-        return here(`the ${hit.part} that would go to the target looks like a credential (${hit.rule}). Remove it, or run here.`, t.name)
+      // a send that falls back here keeps the wait's bound
+      run.waitedSince(since)
+      routeWaitMs = now() - since
+      // THE SELECTION AT SEND TIME: what goes is globbed from the tree as it is now, and the checks
+      // (size, traits, localOnly) were made on the list from before the wait
+      specs = null
+      const fresh = await glob()
+      const key = (l: TestSpecification[]) => l.map((x) => `${x.project.name}\0${x.moduleId}`).sort().join('\n')
+      if (key(fresh) !== key(before)) {
+        run.keepHere('files changed while waiting')
+        return here(`its test files changed while it waited (${before.length} before, ${fresh.length} now)`)
       }
+      // A LIMIT IS NO PARK: a target the wait took because its limit has room says so
+      const took = waited.targets[0]!.name
+      say(`dvitest: target "${took}" ${parkedAtStart.has(took) || !(auto && limitOf(opts, took) !== undefined) ? 'is no longer parked' : 'has room under its limit'} — this run goes there`)
+      choice = { kind: 'remote' as const, targets: waited.targets }
     }
-    // CTRL-C ENDS THE TRANSPORT, BOUNDED: vitest's own handlers would exit at once, before the run's
-    // input on the target is closed and this side's folders are gone, so while the run is away they are
-    // set aside, and put back after it, on every path. Nothing waits for the target to report back
-    const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
-    process.removeAllListeners('SIGINT')
-    process.removeAllListeners('SIGTERM')
-    process.on('SIGINT', onSignal)
-    process.on('SIGTERM', onSignal)
-    let outcome
+    if (choice.kind === 'local') {
+      if (end.never !== null) return here(choice.reason)
+      if (keep !== null) run.keepSlot(keep, 0)
+      if (!choice.quiet) say(`dvitest: this run stays here — ${choice.reason}`)
+      // THE JOURNAL says why a run that could have gone stayed
+      if (choice.stay !== undefined) run.keepHere(choice.stay)
+      return 'here'
+    }
+    if (choice.kind !== 'remote') throw new Error(`dvitest: an unknown route choice (${(choice as { kind: string }).kind})`)
+    const go = choice
+    // THE LIMITED TARGET THE ROUTE OR THE WAIT PICKED, for every row of the run
+    if (auto && limitOf(opts, go.targets[0]!.name) !== undefined) limits.pick = go.targets[0]!.name
+    // THE ROW SAYS which route rule sent the run (preferFiles, neverLocal), when one did
+    const routedBy = go.routedBy ?? (end.never === null ? undefined : `neverLocal: ${end.never}`)
+    const t0 = Date.now()
+    const all = await glob()
+    const pre = await presend(go.targets, all)
+    if (pre === null) return 'here'
+    const { first, g, cwdRel, stayHere, envOf, list, links, cfg, expected } = pre
+    const stage = await openStage(cache, g.top, g.key)
+    const into = mkdtempSync(join(tmpdir(), 'dvitest-result-'))
+    let keepInto = false
+    let after = null as (() => never) | null
     try {
-      outcome = await remoteRun(
-        {
-          opts,
-          targets: choice.targets,
+      // THE SEND CHECK: the one list, staged and scanned; names and rules, never a value
+      let set: SendSet
+      try {
+        // a TEST SEAM: what a cell runs between the list and the staging (a link it changes there)
+        await (globalThis as Record<symbol, (() => unknown) | undefined>)[AFTER_LIST]?.()
+        const files = stageSend(list, stage.dir)
+        // A LINK CHANGED SINCE THE SHAPE CHECK READ IT: the staged copy is what goes
+        const moved = linksMoved(links, stage.dir, files)
+        if (moved.length > 0) {
+          const named = moved.slice(0, 3).join(', ') + (moved.length > 3 ? ` and ${moved.length - 3} more` : '')
+          stayHere(`a link changed while the run was being staged: ${named}. Run again.`, `links changed while staged: ${named}`)
+          return 'here'
+        }
+        set = scanStaged({ ...list, files, dir: stage.dir }, cache)
+      } catch (e) {
+        return here(`the send check could not read the tree (${(e as Error).message.split('\n')[0]})`)
+      }
+      if (set.ancestry !== null) {
+        stayHere(`${set.ancestry}. Run here.`, 'history: merge base not on the remote branch')
+        return 'here'
+      }
+      if (set.since !== 'merge-base') {
+        const why = set.since === 'no-remote' ? 'no remote ref to compare with' : 'no history in common with the remote branch'
+        say(`dvitest: ${why} — every file was scanned, and the target gets no history before this run's snapshot`)
+      }
+      if (set.findings.length > 0) {
+        const list = set.findings.map((f) => `${f.file} (${f.rule})`).join(', ')
+        // why a matched string counts as new: names the file and the rule, never the string
+        const why = set.remote === null ? ' (no remote ref to compare with: every match counts)' : set.knownError !== null ? ` (${set.knownError}: every match counts)` : ''
+        stayHere(`a file that is not on the remote branch looks like a credential: ${list}${why}. Ignore it in .gitignore, or move it out of the tree.`, `send check: ${list}`)
+        return 'here'
+      }
+      const shown = internal ?? filters
+      say(`dvitest: sending ${all.length} test file${all.length === 1 ? '' : 's'}${shown.length > 0 ? ` (${shown.join(' ')})` : ''} to target "${first.name}"`)
+      const id = runId(Date.now())
+      const up = cwdRel === '' ? '.' : cwdRel.split(/[\\/]/).map(() => '..').join('/')
+      const command = ['node', ...targetCommand(process.argv)]
+      // WHAT VITEST DERIVES FROM CI, as resolved here (config.ts, script.ts)
+      const update = vitest.config.snapshotOptions?.updateSnapshot
+      const ci = { allowOnly: vitest.config.allowOnly === true, updateSnapshot: update === 'new' || update === 'none' ? update : undefined, unset: providersNotSet(env) } as const
+      const ctl = new AbortController()
+      const onSignal = () => ctl.abort()
+      // THE HISTORY: the snapshot of what was scanned and sent, on top of the remote branch's own
+      // history (sendcheck.ts); never HEAD, whose commits may hold what the scan never read
+      const head = set.snapshot
+      if (head === null) return here('the send check made no snapshot to send')
+      if (set.store === null) return here('the send check made no snapshot to send')
+      const history = { head, base: g.base, repo: set.store }
+      // THE LIST OF WHAT WAS SENT goes with it, for the target's tree check (script.ts)
+      let sentFile: string
+      try {
+        sentFile = writeSent(set.dir, set.sent)
+      } catch (e) {
+        return here(`the list of what is sent could not be written (${(e as Error).message.split('\n')[0]})`)
+      }
+      // THE SCRIPT OF EACH TARGET, made once: the text scanned below is the text that goes
+      const scripts = new Map<string, string>()
+      for (const t of go.targets) {
+        scripts.set(
+          t.name,
+          targetScript({
+            run: id,
+            up,
+            history: t.history === false ? null : { gitDir: defaultGitDir(t, g.key), branch: g.branch, head, base: g.base },
+            requires: { node: opts.requires?.node, tools: opts.requires?.tools },
+            install: opts.install,
+            env: envOf.get(t.name) ?? [],
+            ...(opts.pathPrepend === undefined ? {} : { pathPrepend: opts.pathPrepend }),
+            localTop: g.top,
+            command,
+            ci,
+            treeCheck: true,
+            ...(t.wrap === undefined ? {} : { wrap: t.wrap }),
+            ...(t.slot === undefined ? {} : { slot: { ...t.slot, leaseMaxMs: (opts.leaseMaxMin ?? LEASE_MAX_MIN) * 60_000, leaseMaxMin: opts.leaseMaxMin ?? LEASE_MAX_MIN } }),
+          }),
+        )
+      }
+      // EVERY BYTE THAT GOES TO A TARGET BESIDES THE FILES, through the same content scan as the files,
+      // before any transport call: the whole script (whatever went into it), the list of the sent
+      // paths, and the target's own settings a transport passes on, named; then THE WALL, a built-in
+      // transport's whole run rehearsed with every program it would start scanned as it would start
+      // it (transports.ts): its command line, its stdin, its folder. Names the part, never the value
+      let sentText: string
+      try {
+        sentText = readFileSync(join(set.dir, sentFile), 'latin1')
+      } catch (e) {
+        return here(`the list of what is sent could not be read (${(e as Error).message.split('\n')[0]})`)
+      }
+      for (const t of go.targets) {
+        const settings = [t.host ?? '', t.dir ?? '', ...(t.ssh ?? []), defaultGitDir(t, g.key), t.rtest ?? '', t.slot?.socket ?? '']
+        const hit = scanOutbound(
+          [scripts.get(t.name)!, sentText, settings.join('\n')],
+          [
+            ['install command', opts.install ?? ''],
+            ...command.map((w) => ['command-line argument', w] as const),
+            ['branch name', [g.branch ?? '', g.base?.name ?? ''].join('\n')],
+            ['requires value', [String(opts.requires?.node ?? ''), ...(opts.requires?.tools ?? [])].join('\n')],
+            ...(envOf.get(t.name) ?? []).map(([, v]) => ['variable value', v] as const),
+            ['sent path', set.sent.map((e) => e.rel).join('\n')],
+            ['target setting', settings.join('\n')],
+          ],
+        ) ?? await rehearseOutbound({
+          target: t,
+          run: id,
           top: g.top,
           cwd: process.cwd(),
-          run: id,
-          history,
+          script: scripts.get(t.name)!,
+          history: t.history === false ? null : history,
           send: { dir: set.dir, files: [...set.files, sentFile] },
-          gitDir: (t: Target) => defaultGitDir(t, g.key),
-          localVersion: vitest.version,
-          expected,
-          into,
-          script: (t: Target) => scripts.get(t.name)!,
-          queueDir: cfg?.enabled === true ? cfg.dir : null,
-          ...treeOf(),
-        },
-        {
-          out: say,
-          ask: (t) => (claims?.keep(t.name), policy(t)),
-          stderr: (c) => process.stderr.write(c),
-          transportFor,
-          isParked,
-          park: (name, until) => park(cache, keyOf(name), until),
-          health: (name, o) => healthNote(name)(o),
-          admit: (t, signal) => askSlot(t, answerMs, signal, { note: healthNote(t.name) }),
-          now: Date.now,
+          answerMs: opts.health?.answerMs ?? ANSWER_MS,
+          gitDir: defaultGitDir(t, g.key),
           signal: ctl.signal,
-        },
-      )
-    } finally {
-      process.off('SIGINT', onSignal)
-      process.off('SIGTERM', onSignal)
-      for (const [sig, fns] of Object.entries(saved)) for (const fn of fns) process.on(sig, fn as () => void)
-    }
-    switch (outcome.kind) {
-      case 'local':
-        return here(outcome.reason)
-      case 'refused':
-        return run.refuseRemote(outcome.message, outcome.fields)
-      case 'stopped': {
-        const target = outcome.target
-        // exit only after the folders are gone (process.exit does not run `finally`)
-        const ending = outcome.ending
-        after = () => {
-          say(stoppedLine(target, ending))
-          return process.exit(130)
+          onStderr: () => {},
+        })
+        if (hit !== null) {
+          run.keepHere(`outbound: ${hit.part} (${hit.rule})`)
+          return here(`the ${hit.part} that would go to the target looks like a credential (${hit.rule}). Remove it, or run here.`, t.name)
         }
-        return 'gone'
       }
-      case 'red':
-        if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, waitedMs: routeWaitMs, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, result: 'error', ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), ...(outcome.runMs === undefined ? {} : { runMs: outcome.runMs }) }, ...(routedBy === undefined ? {} : { routedBy }), fields: outcome.fields })
-        throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
-      case 'merged': {
-        keepInto = true
-        const cleanup = () => rmSync(into, { recursive: true, force: true })
-        vitest.config.mergeReports = outcome.blobDir
-        run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, routeWaitMs, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), ...(outcome.runMs === undefined ? {} : { runMs: outcome.runMs }), ...(routedBy === undefined ? {} : { routedBy }), rc: outcome.rc, fields: outcome.fields, cfg })
-        vitest.onClose(cleanup)
-        process.once('exit', cleanup)
-        return 'gone'
+      // CTRL-C ENDS THE TRANSPORT, BOUNDED: vitest's own handlers would exit at once, before the run's
+      // input on the target is closed and this side's folders are gone, so while the run is away they are
+      // set aside, and put back after it, on every path. Nothing waits for the target to report back
+      const saved = { SIGINT: process.rawListeners('SIGINT'), SIGTERM: process.rawListeners('SIGTERM') }
+      process.removeAllListeners('SIGINT')
+      process.removeAllListeners('SIGTERM')
+      process.on('SIGINT', onSignal)
+      process.on('SIGTERM', onSignal)
+      let outcome
+      try {
+        // DECIDED BEFORE THE SEND, for the line the send says; a bound spent during the send keeps the run here (checked again below)
+        again = mayWaitAgain()
+        outcome = await remoteRun(
+          {
+            opts,
+            targets: go.targets,
+            top: g.top,
+            cwd: process.cwd(),
+            run: id,
+            history,
+            send: { dir: set.dir, files: [...set.files, sentFile] },
+            gitDir: (t: Target) => defaultGitDir(t, g.key),
+            localVersion: vitest.version,
+            expected,
+            into,
+            script: (t: Target) => scripts.get(t.name)!,
+            queueDir: cfg?.enabled === true ? cfg.dir : null,
+            ...treeOf(),
+            route: auto ? 'auto' : 'manual',
+          },
+          {
+            out: say,
+            ask: async (t) => {
+              claims?.keep(t.name)
+              const a = await policy(t)
+              if (a.refuse !== undefined) refusedSeen.add(t.name)
+              return a
+            },
+            stderr: (c) => process.stderr.write(c),
+            transportFor,
+            isParked,
+            park: (name, until) => park(cache, keyOf(name), until),
+            health: (name, o) => healthNote(name)(o),
+            admit: (t, signal) => askSlot(t, answerMs, signal, { note: healthNote(t.name) }),
+            now: Date.now,
+            signal: ctl.signal,
+            limitNote: (target, why, said, folder) => limits.note(target, why, 'dispatch', said, folder),
+            rewait: again,
+            ...(seams.limitLockMs === undefined ? {} : { limitLockMs: seams.limitLockMs }),
+          },
+        )
+      } finally {
+        process.off('SIGINT', onSignal)
+        process.off('SIGTERM', onSignal)
+        for (const [sig, fns] of Object.entries(saved)) for (const fn of fns) process.on(sig, fn as () => void)
       }
+      switch (outcome.kind) {
+        case 'local':
+          // EVERY TARGET WAS FULL AT THE SEND (another run took the last place after this one's hint):
+          // the run waits again, while its bound allows, as a run that found them full at the route
+          // (and the bound is asked again here: one spent during the send keeps the run here at once,
+          // with no second send check and no wait)
+          if (outcome.full === true && waitOn !== null && again && mayWaitAgain()) {
+            boundFrom ??= routedAt
+            recheck = go.targets.filter((t) => !refusedSeen.has(t.name))
+            choice = { kind: 'local' as const, reason: 'every target it was sent to was full at the send', quiet: false, stay: 'no healthy target', fit: waitOn.fit, fitsHere: waitOn.fitsHere, ...(end.never === null ? {} : { never: end.never }) }
+            continue
+          }
+          return here(outcome.reason)
+        case 'refused':
+          return run.refuseRemote(outcome.message, outcome.fields)
+        case 'stopped': {
+          const target = outcome.target
+          // exit only after the folders are gone (process.exit does not run `finally`)
+          const ending = outcome.ending
+          after = () => {
+            say(stoppedLine(target, ending))
+            return process.exit(130)
+          }
+          return 'gone'
+        }
+        case 'red':
+          if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, waitedMs: routeWaitMs, remote: { target: outcome.target, resultMs: outcome.ms, failed: outcome.why, result: 'error', ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), ...(outcome.runMs === undefined ? {} : { runMs: outcome.runMs }) }, ...(routedBy === undefined ? {} : { routedBy }), limit: { ...outcome.limit, ...limits.facts() }, fields: outcome.fields })
+          throw new Error(`dvitest: target "${outcome.target}": ${outcome.why} — the run is RED`)
+        case 'merged': {
+          keepInto = true
+          const cleanup = () => rmSync(into, { recursive: true, force: true })
+          vitest.config.mergeReports = outcome.blobDir
+          run.markRemote({ target: outcome.target, resultMs: Date.now() - t0, routeWaitMs, limit: { ...outcome.limit, ...limits.facts() }, ...(outcome.waitMs === undefined ? {} : { waitMs: outcome.waitMs }), ...(outcome.runMs === undefined ? {} : { runMs: outcome.runMs }), ...(routedBy === undefined ? {} : { routedBy }), rc: outcome.rc, fields: outcome.fields, cfg })
+          vitest.onClose(cleanup)
+          process.once('exit', cleanup)
+          return 'gone'
+        }
+      }
+      // every outcome is handled above
+      throw new Error(`dvitest: an unknown remote outcome (${(outcome as { kind: string }).kind})`)
+    } finally {
+      stage.close()
+      if (!keepInto) rmSync(into, { recursive: true, force: true })
+      if (after !== null) after()
     }
-    // every outcome is handled above
-    throw new Error(`dvitest: an unknown remote outcome (${(outcome as { kind: string }).kind})`)
-  } finally {
-    stage.close()
-    if (!keepInto) rmSync(into, { recursive: true, force: true })
-    if (after !== null) after()
   }
 }
 
