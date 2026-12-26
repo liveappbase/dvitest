@@ -29,7 +29,7 @@ import { loadavg } from 'node:os'
 import { resolve } from 'node:path'
 import { DEFAULT_MAX_WAIT_MS, DIR_ENV, defaultQueueDir } from './config.js'
 import { acquireSlot, FAST_SLOT, type Slot, type SlotKind } from './lock.js'
-import { extraFields, recordAdmit, recordHold, runFacts, treeName, withFacts, type Fields, type FileState, type RunResult } from './record.js'
+import { extraFields, recordAdmit, recordHold, runFacts, treeName, withFacts, type Fields, type FileState, type LimitFacts, type RunResult } from './record.js'
 import { enterWaiting, type WaiterTicket } from './waiters.js'
 
 export interface AdmitOptions {
@@ -57,6 +57,8 @@ export interface AdmitOptions {
   statusCommand?: string
   /** Extra fields for both journal rows. They never replace a field of the queue's own. */
   fields?: Fields
+  /** The limit facts of the run, for the admission row (record.ts). */
+  limit?: LimitFacts
   now?: () => number
   /** The poll wait; it should end early on an abort of `signal`. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
@@ -217,6 +219,7 @@ export async function admit(opts: AdmitOptions): Promise<Admission> {
       bypassed,
       ...(slot === null ? {} : { slot }),
       ...(forced === undefined ? {} : { forced }),
+      ...(opts.limit === undefined ? {} : { limit: opts.limit }),
       fields: opts.fields,
     })
   }

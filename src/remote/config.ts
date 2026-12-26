@@ -30,6 +30,7 @@
 // machine), so a target's run folder (`dir`) or history folder (`gitDir`) inside the target's queue
 // folder is refused (here, the same rule is part of the supported shape: shape.ts).
 import { isAbsolute, posix } from 'node:path'
+import { isLimit, MAX_IN_FLIGHT } from '../queue/record.js'
 import type { RemoteOptions, Target } from './types.js'
 
 /** The most leaseMaxMin may be: a day. */
@@ -57,8 +58,16 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const TARGET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const TRANSPORTS = new Set(['rtest', 'ssh'])
 /** Every key a target may have; another one is a typo or an option of a newer dvitest. */
-export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'preferFiles', 'slot', 'wrap', 'paused']
+export const TARGET_KEYS: readonly string[] = ['name', 'transport', 'host', 'ssh', 'traits', 'env', 'gitDir', 'dir', 'history', 'rtest', 'maxFiles', 'preferFiles', 'slot', 'wrap', 'paused', 'maxInFlight']
 const TARGET_KEY = new Set(TARGET_KEYS)
+
+/** The longest target name that takes a limit: a limited target's ticket is
+ *  `<runId: 20>.<target>+<12 hex>.json`, and a file name holds at most 255 bytes. */
+export const LIMIT_NAME_MAX = 255 - (20 + 1 + 1 + 12 + '.json'.length)
+
+/** Where the options come from: a project's config, or the machine file (remote/machine.ts). A
+ *  target's `maxInFlight` counts the runs THIS COMPUTER sends, so only the machine file has it. */
+export type OptionsFrom = 'project' | 'machine'
 
 const fail = (what: string): never => {
   throw new Error(`dvitest: ${what}`)
@@ -154,8 +163,9 @@ function slotProblem(s: unknown): string | null {
   return null
 }
 
-/** Throws a config error for options that cannot work; names, never values. */
-export function checkRemoteOptions(o: RemoteOptions): void {
+/** Throws a config error for options that cannot work; names, never values. `from`: whose options
+ *  they are (the machine file's targets, or a project's config, which may hold the merged list). */
+export function checkRemoteOptions(o: RemoteOptions, from: OptionsFrom = 'project'): void {
   if (o.route !== undefined && o.route !== 'manual' && o.route !== 'auto' && o.route !== 'local') {
     fail(`route "${String(o.route)}" is not one of manual, auto, local`)
   }
@@ -204,6 +214,14 @@ export function checkRemoteOptions(o: RemoteOptions): void {
     for (const k of ['maxFiles', 'preferFiles'] as const) {
       const n: unknown = t[k]
       if (n !== undefined && (typeof n !== 'number' || !Number.isInteger(n) || n < 1)) fail(`target "${t.name}": ${k} must be an integer of 1 or more, not ${JSON.stringify(n) ?? String(n)}`)
+    }
+    // THE KEY, not its value: a project target with `maxInFlight: undefined` has it too
+    if (Object.hasOwn(t, 'maxInFlight')) {
+      if (from !== 'machine') fail(`target "${t.name}": maxInFlight belongs in the machine file (it limits the runs this computer sends), not in a project's config`)
+      if (!isLimit(t.maxInFlight)) fail(`target "${t.name}": maxInFlight must be an integer from 1 to ${MAX_IN_FLIGHT}, not ${JSON.stringify(t.maxInFlight) ?? String(t.maxInFlight)}`)
+      if (t.preferFiles !== undefined) fail(`target "${t.name}": a target with preferFiles takes no maxInFlight (remove one of them)`)
+      // a ticket name is the target's name escaped (ascii names are their own escape)
+      if (Buffer.byteLength(encodeURIComponent(t.name)) > LIMIT_NAME_MAX) fail(`target "${t.name}": its name is too long for maxInFlight (at most ${LIMIT_NAME_MAX} characters: its ticket's file name must fit)`)
     }
     if (t.paused !== undefined && typeof t.paused !== 'boolean') fail(`target "${t.name}": paused must be true or false`)
     if (t.slot !== undefined) {

@@ -7,7 +7,8 @@
 //   (top level, and a project option such as `install` on a target), a bad value, a transport that
 //   is not rtest or ssh, a duplicate name, a credential-like env name, `dir` in the queue folder,
 //   bad ssh words, a file not owned by the user, a world-writable file, a group-writable file
-//   whose group is not the user's primary group, and each target key with a value of another type
+//   whose group is not the user's primary group, a FIFO with no writer (it never blocks the read:
+//   needs a build, it reads dist/), and each target key with a value of another type
 //   (traits not a list of words; dir, gitDir, rtest not a string; history not a boolean; env not an
 //   object, or a value that is not a string); CONTROL: 0600, and 0664 with the user's own group
 //   (also in a folder of another group: macOS gives a new file its folder's group; SKIPPED, not
@@ -148,6 +149,15 @@ describe('a broken file: no targets, one reason', () => {
   it("CONTROL: 0600, and 0664 with the user's own group, are read", () => {
     expect(read(file({ targets: [BOX] }), me).targets).toHaveLength(1)
     expect(read(file({ targets: [BOX] }, 0o664), me).targets).toHaveLength(1)
+  })
+  it('a machine file that is a FIFO with no writer never blocks: the read returns at once and says it is not a file', () => {
+    const f = join(tempDir(), 'targets.json')
+    spawnSync('mkfifo', [f])
+    const code = `const m = await import(${JSON.stringify(pathToFileURL(join(REPO, 'dist', 'src', 'remote', 'machine.js')).href)}); process.stdout.write(JSON.stringify(m.readMachineFile(process.env)))`
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: 30_000, env: { PATH: process.env.PATH, DVITEST_TARGETS_FILE: f } })
+    expect(r.signal, 'it did not block on the FIFO').toBeNull()
+    expect(r.status, r.stderr).toBe(0)
+    expect(JSON.parse(r.stdout)).toEqual({ path: f, targets: [], problem: 'it is not a file' })
   })
   it.skipIf(OTHER_GID === undefined)("CONTROL: 0664 with the user's own group is read whatever its folder's group", () => {
     const g = foreignGroupDir(OTHER_GID!)

@@ -205,7 +205,8 @@ async function status(argv: string[]): Promise<void> {
  *  cannot be read) and its last health check (`health`: the check a run made, or "unknown"; a read
  *  makes none). Exit 1 when the file is there and not used. `--json`: the same, with what this
  *  machine has in flight on each target (queue/inflight.ts); `inFlight` is null when the queue is
- *  off. */
+ *  off. Each target's `maxInFlight` (its limit, a key of the machine file) is on its line, and in
+ *  --json (null: none). */
 async function targets(argv: string[]): Promise<void> {
   const flags = stateFlags(argv)
   if (flags === null || (!flags.json && flags.queueDir !== undefined)) return usage()
@@ -227,6 +228,7 @@ async function targets(argv: string[]): Promise<void> {
         host: t.host ?? null,
         traits: t.traits ?? [],
         maxFiles: t.maxFiles ?? null,
+        maxInFlight: t.maxInFlight ?? null,
         paused: t.paused === true,
         park: states[i]!.park,
         health: states[i]!.health,
@@ -255,7 +257,8 @@ async function targets(argv: string[]): Promise<void> {
     const h = states[i]!.health
     // "not answering" only when it did not answer; one that answered and could not take a run is "not usable"
     const health = h === 'unknown' || h.ok ? '' : `, ${notAnswering(h.reason) ? 'not answering' : 'not usable'} since ${h.since}${h.reason === undefined ? '' : ` (${h.reason})`}`
-    out(`  ${t.name}: ${String(t.transport)} to ${t.host ?? '?'}, ${traits}, maxFiles ${t.maxFiles ?? 'any'}${t.paused === true ? ', paused' : ''}${parked}${health}`)
+    const n = t.maxInFlight
+    out(`  ${t.name}: ${String(t.transport)} to ${t.host ?? '?'}, ${traits}, maxFiles ${t.maxFiles ?? 'any'}${n === undefined ? '' : `, maxInFlight ${n}`}${t.paused === true ? ', paused' : ''}${parked}${health}`)
   })
 }
 

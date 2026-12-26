@@ -50,6 +50,10 @@ export interface Target {
    *  maxFiles, traits, localOnly), the target is not parked, and this machine has no run in flight
    *  on it. Else the usual order. The first such target in order wins. The manual route ignores it. */
   preferFiles?: number
+  /** MACHINE FILE ONLY: this computer sends at most this many AUTO-routed runs at once to the
+   *  target (an integer from 1 to 1000; not with preferFiles). A project's config with it is
+   *  refused. */
+  maxInFlight?: number
   /** A CI RUNNER HOST that shares ONE slot pool with CI jobs through a slot broker (README, "The
    *  slot broker protocol"): `socket` is the broker's Unix socket on the target, `cpus` and
    *  `memoryMiB` the size of one slot there (the run's scope gets that size, and maxWorkers = cpus
