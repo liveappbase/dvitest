@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.11
+
+### Remote
+
+- A machine target can have a limit on how many runs this machine has there at once: the target key `maxInFlight` in the machine file, an integer from 1 to 1000 (`{ "targets": [ { "name": "box-a", ..., "maxInFlight": 2 } ] }`). It is a machine-file key only: a project's config whose target has the key is refused, whatever its value. A bad value, `preferFiles` together with `maxInFlight`, or a limited target name too long for its ticket file breaks the machine file, as any other bad value does.
+- Update first: an older dvitest refuses the whole machine file for a key it does not know, so its project loses every machine target (one line names the file and the key). Update every dvitest that reads the file before you write the key.
+- An auto run takes a place under a short per-target lock: it counts the live in-flight tickets for the target and writes its own in the same step, before the probe, so two runs of this dvitest never take the last place. A target at its limit is skipped; when every target was skipped only because it was full, the run goes back into the wait while its bound allows, instead of running here. The route, the wait and `preferFiles` use the same count as a hint. The manual route is not limited, but its ticket counts. A target that cannot be counted (queue off, no lock module, a ticket that cannot be written) counts as full, with one line.
+- A limited target's ticket has a name of its own on every route (`<run id>.<target>+<12 hex>.json`); an unlimited target keeps the old name.
+- Each run row records `maxInFlight`, `inFlightAtSend`, `sentAt`, `leftAt`, `limitPick` and `limitNotes`, so a later read can check that the limit held. A report that cannot be read after the run started is a RED row (`error`), not a crash.
+- `dvitest targets` shows each target's `maxInFlight` (`--json`: on each target, `null` when none); `dvitest status` shows the short locks held and in-flight files it cannot read. `REMOTE_FEATURES` names `maxInFlight`.
+- The machine file is opened non-blocking, so a FIFO in its place never blocks the read.
+
 ## 0.2.10
 
 ### Remote
