@@ -109,7 +109,7 @@ import type { Slot } from './queue/lock.js'
 // config.ts and record.ts load no native module, so they are safe to import before the queue is
 // loaded
 import { HELD_ENV, HELD_FAST, HELD_NORMAL, heldState, queueConfig, type QueueConfig, type QueueOptions } from './queue/config.js'
-import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields, type FileFacts, type RunResult } from './queue/record.js'
+import { recordAdmit, recordInherited, recordNoFiles, recordRefused, recordWatch, type Fields, type FileFacts, type LimitFacts, type RunResult } from './queue/record.js'
 import { checkRemoteOptions } from './remote/config.js'
 import { writeModules } from './remote/modules.js'
 import { routeStart } from './remote/start.js'
@@ -332,6 +332,8 @@ export interface RemoteMark {
   routedBy?: string
   /** The run's own time on the target, from its `started` line to its `ended` line (run.ts). */
   runMs?: number
+  /** The limit facts of the run and of its send (record.ts). */
+  limit?: LimitFacts
   fields: Fields
   cfg: QueueConfig | null
   written: boolean
@@ -394,6 +396,8 @@ export class QueueRun {
   private remote: RemoteMark | null = null
   /** Why this start's run stays here although it was to go to a target (the send check). */
   private stayedHere: string | null = null
+  /** What the route saw of its limited targets (remote/start.ts), read when a row is written. */
+  private limits: () => LimitFacts | undefined = () => undefined
   /** The slot the route took for this run (remote/start.ts), and how long the route waited for it:
    *  the first admission takes it instead of a slot of its own; close() gives it back if none did. */
   private kept: { slot: Slot; waitedMs: number; since?: number } | null = null
@@ -540,7 +544,7 @@ export class QueueRun {
     if (files === 0) {
       // nothing to run (`--changed` with nothing changed, `related` with nothing related): it
       // waits for nothing and takes no slot, but is counted
-      recordNoFiles(cfg.dir, cfg.budget, 'vitest', fields)
+      recordNoFiles(cfg.dir, cfg.budget, 'vitest', fields, this.limits())
       return false
     }
     let q: QueueModule
@@ -592,13 +596,19 @@ export class QueueRun {
     } catch {
       cfg = null
     }
-    if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, refused: line, routedBy, fields })
+    const limit = this.limits()
+    if (cfg?.enabled === true) recordAdmit(cfg.dir, { budget: cfg.budget, kind: 'vitest', bypassed: false, refused: line, routedBy, fields, ...(limit === undefined ? {} : { limit }) })
     throw new Nowhere(line)
   }
 
   /** Did this start's run go to a target? */
   get wentRemote(): boolean {
     return this.remote !== null
+  }
+
+  /** What the route saw of its limited targets: every row of this start carries it (`dvitest`). */
+  noteLimits(get: () => LimitFacts | undefined): void {
+    this.limits = get
   }
 
   /** The run stays here because of what it would have sent: its row says why (names and rules,
@@ -683,7 +693,7 @@ export class QueueRun {
       if (result === 'passed') result = !end.redirectFailed && m.rc !== 0 ? 'failed' : status === 0 ? 'passed' : bySignal(status) ? 'interrupted' : 'failed'
     }
     if (m.cfg?.enabled === true) {
-      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed: end.redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }), ...(result === null ? {} : { result }), ...(m.runMs === undefined ? {} : { runMs: m.runMs }), ...files }, ...(m.routedBy === undefined ? {} : { routedBy: m.routedBy }), fields: m.fields })
+      recordAdmit(m.cfg.dir, { budget: m.cfg.budget, kind: 'vitest', bypassed: false, ...(m.routeWaitMs === undefined ? {} : { waitedMs: m.routeWaitMs }), remote: { target: m.target, resultMs: m.resultMs, redirectFailed: end.redirectFailed, ...(m.waitMs === undefined ? {} : { waitMs: m.waitMs }), ...(result === null ? {} : { result }), ...(m.runMs === undefined ? {} : { runMs: m.runMs }), ...files }, ...(m.routedBy === undefined ? {} : { routedBy: m.routedBy }), ...(m.limit === undefined ? {} : { limit: m.limit }), fields: m.fields })
     }
   }
 
@@ -755,7 +765,7 @@ export class QueueRun {
     } catch {
       cfg = null
     }
-    if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', message, fields, inherited)
+    if (cfg?.enabled === true) recordRefused(cfg.dir, cfg.budget, 'vitest', message, fields, inherited, this.limits())
   }
 
   private async decide(specs: readonly TestSpecification[], ctx: SeamContext, fields: Fields): Promise<void> {
@@ -830,6 +840,7 @@ export class QueueRun {
     const { kept, since } = this
     this.kept = null
     this.since = null
+    const limit = this.limits()
     const a = await q.admit({
       ...(kept === null ? {} : { held: { slot: kept.slot, waitedMs: kept.waitedMs } }),
       ...(since === null ? {} : { since }),
@@ -843,6 +854,7 @@ export class QueueRun {
       small: ctx.small,
       files: ctx.files,
       fields,
+      ...(limit === undefined ? {} : { limit }),
       label: `vitest ${process.argv.slice(2).join(' ')}`.trim(),
       onLine: (l) => this.deps.out(l),
       signal,
