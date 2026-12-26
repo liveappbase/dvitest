@@ -62,7 +62,9 @@ describe('cell 9: dvitest status', () => {
     expect(line('a waiting run')).toContain(`pid ${w.pid}`)
     expect(s.out).toContain('last 24h: 3 admissions, 2 of them waited')
     expect(s.out).toMatch(/p50 10s/)
-    expect(s.out).not.toContain('999')
+    // the 2-day-old row's 999 s wait is outside the 24 h: it would be the max. Read on its own line, not the whole
+    // output, whose pids may hold any digits (pid 79993 once failed `not.toContain('999')`)
+    expect(line('waited:')).toMatch(/max 100s$/)
   })
 
   it('a refused run is counted on a line of its own, never as an admission', () => {
