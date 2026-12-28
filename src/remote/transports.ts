@@ -372,14 +372,16 @@ const NO_SYSTEM_TOOL = 'dvitest-no-system-tool: '
  *  choice): a folder with a name and a layout file of dvitest's own, with no use for UNUSED_DAYS. Each
  *  run makes the times of three folders new (the copy, its refs, the runs' refs; older releases the
  *  last two), and EVERY one there must be old: a time that cannot be read keeps the copy. A few per
- *  run, each renamed first, so no run finds half a copy; what a cut clean-up left goes with the next. */
+ *  run, each renamed first, so no run finds half a copy; what a cut clean-up left goes with the next, and what a killed set-up left
+ *  goes when it is as old. */
 const HEX12 = '[0-9a-f]'.repeat(12)
 const UNUSED_GO = [
   `i=0; for d in "\${G%/*}"/*-${HEX12}.git "\${G%/*}"/*-${HEX12}-v*.git; do [ -d "$d" ] && [ ! -L "$d" ] && [ "$d" != "$G" ] && [ -f "$d/dvitest-layout" ] || continue`,
   `w=2; set -- "$d" "$d/refs"; [ -d "$d/refs/dvitest" ] && { w=3; set -- "$@" "$d/refs/dvitest"; }`,
   `[ "$(( $(find "$@" -prune -type d -mtime +${UNUSED_DAYS - 1} 2>/dev/null | wc -l) ))" = "$w" ] || continue`,
   `mv "$d" "$d.gone.$$" 2>/dev/null && rm -rf "$d.gone.$$"; i=$((i+1)); [ "$i" -lt ${UNUSED_PER_RUN} ] || break; done`,
-  `for d in "\${G%/*}"/*-${HEX12}.git.gone.* "\${G%/*}"/*-${HEX12}-v*.git.gone.*; do [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/dvitest-layout" ] && rm -rf "$d"; done`,
+  `for d in "\${G%/*}"/*-${HEX12}.git.gone.* "\${G%/*}"/*-${HEX12}-v*.git.gone.*; do [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "$d"; done`,
+  `for d in "\${G%/*}"/*-${HEX12}-v*.git.new.*; do [ -d "$d" ] && [ ! -L "$d" ] && [ -n "$(find "$d" -prune -type d -mtime +${UNUSED_DAYS - 1} 2>/dev/null)" ] && rm -rf "$d"; done`,
 ].join('; ')
 
 /** What a push from the store never does, whatever a config says: follow tags, sign, send push
@@ -392,7 +394,7 @@ const PUSH_CONFIG = ['-c', 'push.followTags=false', '-c', 'push.gpgSign=false', 
 async function pushHistory(r: TransportRun, tools: string[], prepare = ''): Promise<TransportResult | null> {
   const t = r.target
   const check = walled(t) ? `m=; for p in ${tools.join(' ')}; do command -v "$p" >/dev/null 2>&1 || m="$m, $p"; done; [ -z "$m" ] || { echo "${NO_SYSTEM_TOOL}\${m#, }" >&2; exit 125; }; ` : ''
-  const g = shellQuote(r.gitDir)
+  const g = shellQuote(r.gitDir.replace(/(?<=.)\/+$/, ''))
   // THE OBJECT FORMAT of the history (a sha256 checkout pushes sha256 objects): the repository on
   // the target is made in it, and one of the other format is made again
   const sha256 = r.history !== null && r.history.head.length === 64
@@ -408,10 +410,12 @@ async function pushHistory(r: TransportRun, tools: string[], prepare = ''): Prom
         : [`if [ -d "$G/objects" ] && [ "$(${TARGET_GIT} --git-dir="$G" rev-parse --show-object-format 2>/dev/null)" ${sha256 ? '!=' : '='} sha256 ]; then rm -rf "$G" || exit 125; fi`]),
       // MADE WHOLE BESIDE IT, then moved in: two runs may make the same copy at once (git cannot make one
       // folder twice at the same time), and one that comes meanwhile never sees half of it. The one that comes
-      // second finds the folder there: its own (`mv` put it inside) goes
+      // second finds the folder there: its own (`mv` put it inside) goes. A FOLDER THAT IS THERE with no
+      // repository in it (the owner made it, a mount, a set-up that was killed) is filled in place: a
+      // run that loses to another one there tries again
       // PRIVATE, whatever the umask: the folders up to it 0700, and `--shared=0600` makes every
       // folder a later push adds 0700 too
-      `[ -d "$G/objects" ] || ( umask 077; N="$G.new.$$"; mkdir -p "$N" && printf '%s\\n' ${HISTORY_LAYOUT} > "$N/dvitest-layout" && ${TARGET_GIT} init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$N" && { [ -d "$G/objects" ] || mv "$N" "$G" 2>/dev/null; rm -rf "$N" "$G/\${N##*/}"; [ -d "$G/objects" ]; } ) || exit 125`,
+      `[ -d "$G/objects" ] || e=$( { umask 077; mk() { printf '%s\\n' ${HISTORY_LAYOUT} > "$1/dvitest-layout" && ${TARGET_GIT} init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$1"; }; if [ -d "$G" ]; then k=0; until mk "$G"; do k=$((k+1)); [ "$k" -lt 5 ] || break; sleep 1; done; else N="$G.new.$$"; mkdir -p "$N" && mk "$N" && { [ -d "$G" ] || mv "$N" "$G"; }; rm -rf "$N" "$G/\${N##*/}"; fi; [ -d "$G/objects" ]; } 2>&1 ) || { printf '%s\\n' "\${e:-$G could not be made}" >&2; exit 125; }`,
       // the time of its last use, which the clean-up of another run reads
       'touch "$G" 2>/dev/null',
       ...(t.gitDir === undefined ? [UNUSED_GO] : []),

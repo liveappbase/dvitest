@@ -388,7 +388,8 @@ const wrapWord = (w: string): string => w.split('{run}').map((x) => shellQuote(x
 
 /** The steps in the wrap before the project's own: the run's folders, and its fresh `.git` (the
  *  run's history, objects from the git cache), each git call with hooks and fsmonitor off. Exit 2:
- *  the run folder cannot be written; 3: the tree has a .git already; 4: the temp folder (TMPDIR); 5: git. */
+ *  the run folder cannot be written; 3: the tree has a .git already; 4: the temp folder (TMPDIR); 5: git;
+ *  6: the wrap line does not show the git cache. */
 function prepStep(h: ScriptParts['history']): string {
   const q = shellQuote
   const git = 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false'
@@ -397,6 +398,7 @@ function prepStep(h: ScriptParts['history']): string {
     if (!SHA.test(h.head) || (h.base !== null && !SHA.test(h.base.sha))) throw new Error('dvitest: a sha that cannot be passed on')
     lines.push(
       '{ [ -e .git ] || [ -L .git ]; } && exit 3',
+      '[ -d "$G/objects" ] || exit 6',
       `${git} -c init.defaultBranch=dvitest init -q${h.head.length === 64 ? ' --object-format=sha256' : ''} || exit 5`,
       `printf '%s\\n' "$G/objects" > .git/objects/info/alternates || exit 5`,
       // on a branch: HEAD names it, and the branch is the snapshot. DETACHED (CI checks out a sha):
@@ -608,7 +610,7 @@ function wrapScript(p: ScriptParts, wrapWords: readonly string[]): string {
   // the tests, the result tar
   const steps: string[] = [
     `${insideSys} "$DVT_SH" -c ${q(prepStep(h))} dvitest-prep </dev/null; c=$?`,
-    `case $c in 0) ;; 2) notready 'cannot write in the run folder' ;; 3) notready 'the tree already has a .git (its history is set up fresh)' ;; 4) notready "cannot make the run's temp folder" ;; *) notready 'the history could not be set up' ;; esac`,
+    `case $c in 0) ;; 2) notready 'cannot write in the run folder' ;; 3) notready 'the tree already has a .git (its history is set up fresh)' ;; 4) notready "cannot make the run's temp folder" ;; 6) notready "the wrap line does not show the git cache ($G)" ;; *) notready 'the history could not be set up' ;; esac`,
   ]
   if (p.treeCheck === true) steps.push(`${insideSys} "$DVT_NODE" -e ${q(TREE_CHECK)} "$T" </dev/null; c=$?`, `[ "$c" = 0 ] || { [ "$c" = 125 ] || notready "the tree could not be checked (exit $c)"; halt; }`)
   if (p.requires.node !== undefined) {

@@ -818,8 +818,9 @@ Gaps this does not close, both directions:
   with no origin, of the clone's git folder) and the layout's number. The base of the last run stays
   there as a ref (`refs/dvitest-base/<default branch>`), so the next push sends only what is new. A
   copy no run used for 14 days is removed at the start of a later run, at most 5 per run: here in
-  dvitest's cache folder, and on a target in the default folder only (never where the target sets
-  `gitDir`), and only a folder with a name and a layout file of dvitest's own.
+  dvitest's cache folder, by its name, and on a target in the default folder only (never where the
+  target sets `gitDir`), by its name and layout file. A clone that is behind the one that ran last on
+  a target may send the whole history: it does not have the commit that is kept there.
   The repository on the target belongs to dvitest: one made by an older dvitest (which pushed
   HEAD with all its history) is removed and made again, and so is one of the other object format
   (a sha256 checkout gets sha256 repositories there). Set `history: false` on a target to
@@ -1028,8 +1029,10 @@ control socket in the abstract namespace is reachable from inside.
   itself, and removes its state folder on every path, a not-ready before the scope too.
 - WHAT THE LINE MUST BIND (bwrap words; `<the git cache>` is the target's `gitDir` as an absolute
   path: by default `~/.dvitest/git/<key>.git` on an ssh target and `/work/caches/dvitest/git/<key>.git`
-  on an rtest target, `<key>` naming the project; a path with a space, a tab, a newline or a
-  backslash is not ready). THE LINE IS HOST CONFIG, WRITTEN TO A WHITELIST: bind only these:
+  on an rtest target, `<key>` naming the repository and changing with the layout; a path with a
+  space, a tab, a newline or a backslash is not ready). SET `gitDir` ON A TARGET WITH A WRAP LINE, one
+  folder per repository, so the line and dvitest name the same folder in every version: the folder
+  may be there and empty. A line that does not show the cache is not ready, and the reason names it. THE LINE IS HOST CONFIG, WRITTEN TO A WHITELIST: bind only these:
   `/usr`, `/etc` (read-only), the cgroup tree (read-only), a tmpfs `/tmp`, the git cache
   (read-only), the folder `node` is installed in when it is not under `/usr` (read-only), the run
   folder `{run}` (writable), and what your container setup needs. Bind nothing else: no part of the

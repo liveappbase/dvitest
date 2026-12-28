@@ -159,22 +159,21 @@ function unusedGo(cache: string, own: string): void {
   const dir = join(cache, 'history')
   const old = Date.now() - UNUSED_DAYS * 86_400_000
   let n = 0
-  try {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
-      const at = join(dir, e.name)
-      if (!e.isDirectory() || at === own) continue
-      const name = /^(.+-[0-9a-f]{16})\.git(\.gone\..+)?$/.exec(e.name)
-      if (name === null || (name[2] === undefined && statSync(at).mtimeMs > old)) continue
-      const gone = name[2] === undefined ? `${at}.gone.${process.pid}` : at
-      if (gone !== at) {
-        renameSync(at, gone)
-        rmSync(join(cache, 'known', `${name[1]}.json`), { force: true })
-      }
-      rmSync(gone, { recursive: true, force: true })
-      if (++n >= UNUSED_PER_RUN) return
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const at = join(dir, e.name)
+    const name = /^(.+-[0-9a-f]{16})\.git(\.(?:gone\.|new-).+)?$/.exec(e.name)
+    if (!e.isDirectory() || at === own || name === null) continue
+    const gone = name[2]?.startsWith('.gone.') === true
+    try {
+      if (!gone && statSync(at).mtimeMs > old) continue
+      const to = gone ? at : `${at}.gone.${process.pid}`
+      if (!gone) renameSync(at, to)
+      if (name[2] === undefined) rmSync(join(cache, 'known', `${name[1]}.json`), { force: true })
+      rmSync(to, { recursive: true, force: true })
+    } catch {
+      continue // another run cleans up too, or it cannot be removed: the others still go
     }
-  } catch {
-    /* another run cleans up too, or a folder cannot be removed */
+    if (++n >= UNUSED_PER_RUN) return
   }
 }
 
@@ -193,13 +192,16 @@ export function openStore(cache: string, top: string): string {
     const format = objectFormat(top)
     // MADE WHOLE BESIDE IT, then moved in: two runs may make it at once, and two `git init` of one
     // folder fail each other
+    const init = (at: string) => execFileSync('git', ['init', '-q', '--bare', '--shared=0600', ...(format === 'sha1' ? [] : [`--object-format=${format}`]), at], { env: ownEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
     const made = mkdtempSync(`${store}.new-`)
     try {
-      execFileSync('git', ['init', '-q', '--bare', '--shared=0600', ...(format === 'sha1' ? [] : [`--object-format=${format}`]), made], { env: ownEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
+      init(made)
       renameSync(made, store)
     } catch (e) {
-      // the other run's store is there: this one's goes
-      if (!existsSync(join(store, 'objects'))) throw e
+      // the other run's store is there: this one's goes. A folder with no repository in it (a set-up that
+      // was killed) is filled in place
+      if (!existsSync(store)) throw e
+      if (!existsSync(join(store, 'objects'))) init(store)
     } finally {
       rmSync(made, { recursive: true, force: true })
     }
@@ -265,7 +267,8 @@ export function fetchRemote(store: string, top: string, remote: string): void {
   // A SHARED STORE GETS A PACK PER NEW REMOTE SHA and the blobs of every run's snapshot: git's own
   // collection, in the background, when it finds there are many (it keeps what is under 2 weeks old)
   try {
-    ownGit(store, ['gc', '--auto', '--quiet'])
+    // (no advice: a background collection writes it into gc.log, and git then starts none for a day)
+    ownGit(store, ['-c', 'advice.graftFileDeprecated=false', 'gc', '--auto', '--quiet'])
   } catch {
     /* another collection runs, or it could not: the store works as it is */
   }
@@ -366,7 +369,13 @@ export function keepObjects(objects: string, store: string): void {
     const into = join(store, 'objects', fan)
     mkdirSync(into, { recursive: true, mode: 0o700 })
     for (const rest of readdirSync(join(objects, fan))) {
-      if (!existsSync(join(into, rest))) copyFileSync(join(objects, fan, rest), join(into, rest))
+      // one that is there is made new again: the collection takes a blob nothing holds once it is old
+      try {
+        const now = new Date()
+        utimesSync(join(into, rest), now, now)
+      } catch {
+        copyFileSync(join(objects, fan, rest), join(into, rest))
+      }
     }
   }
 }

@@ -7,21 +7,22 @@
 //   the target after its own refs are gone, so the next push sends only what is new. CONTROL: with
 //   the kept ref removed the same push sends the whole history again.
 // - TWO FIRST USES AT ONCE: several runs, and several processes here, make one new copy together and
-//   every one works. (A plain `git init` of one folder by two processes fails about one time in four.)
+//   every one works (each cell asserts that at least two met). A history folder that is there with no
+//   repository in it (made by the owner, a mount, a killed set-up) is filled in place.
 // - THE STORE HERE is collected by git when it holds many packs (one comes with each new remote sha).
 // - AN UNUSED COPY GOES after 14 days, here and in a target's DEFAULT folder only. CONTROLS that stay:
 //   one used lately (each of the times that says so), a folder of another name, one with no layout
 //   file, a link, and everything when the target names its own `gitDir`.
 import { execFile, execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { gitInfo } from '../src/remote/git.js'
 import { targetScript } from '../src/remote/script.js'
 import { prepareSend } from '../src/remote/sendcheck.js'
-import { fetchRemote, openStore, ownGit } from '../src/remote/store.js'
+import { fetchRemote, keepObjects, openStore, ownGit } from '../src/remote/store.js'
 import { defaultGitDir, HISTORY_LAYOUT, rtestTransport, sshTransport } from '../src/remote/transports.js'
 import type { Target, TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
@@ -74,6 +75,8 @@ async function send(top: string, cache: string, o: { transport?: 'ssh' | 'rtest'
   writeFileSync(join(top, 'a.txt'), `changed ${randomBytes(6).toString('hex')}\n`)
   const set = prepareSend(top, g.base!.sha, stage, cache)
   expect(set.findings).toEqual([])
+  // the send check blocks: runs started together all pass it first, so their set-ups really meet
+  await Promise.resolve()
   const target = { name: 'box', transport: o.transport ?? 'ssh', host: 'h', ssh: [FAKE_SSH], ...(o.transport === 'rtest' ? { rtest: FAKE_RTEST } : {}), ...o.target } as Target
   const run = runId()
   // the default folder, under the fake home for rtest too (its own is an absolute path of its server)
@@ -100,7 +103,14 @@ async function send(top: string, cache: string, o: { transport?: 'ssh' | 'rtest'
   return { code: res.code, stderr }
 }
 
-const onTarget = <T>(home: string, fn: () => Promise<T>): Promise<T> => withFakeEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: join(home, 'rtest.log') }, fn)
+const onTarget = <T>(home: string, fn: () => Promise<T>, vars: Record<string, string> = {}): Promise<T> => withFakeEnv({ FAKE_HOME: home, FAKE_RTEST_LOG: join(home, 'rtest.log'), ...vars }, fn)
+/** Counts the commands on the target that started while the copy `g` was not there: the runs that met. */
+function absentCount(home: string, g: string): { vars: Record<string, string>; count: () => number } {
+  const rc = join(tempDir(), 'rc')
+  const log = join(home, 'absent.log')
+  writeFileSync(rc, `[ -d '${g}/objects' ] || echo absent >> '${log}'\n`)
+  return { vars: { FAKE_SSH_RC: rc }, count: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').length : 0) }
+}
 const plain = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }
 const refs = (g: string): string[] => execFileSync('git', ['--git-dir', g, 'for-each-ref', '--format=%(refname) %(objectname)'], { encoding: 'utf8', env: plain }).split('\n').filter(Boolean)
 /** The bytes of every object file and pack in the repository `g`. */
@@ -157,6 +167,7 @@ describe('the second push sends only what is new', () => {
       expect(refs(g)).toEqual([`refs/dvitest-base/main ${git(main, 'rev-parse', 'origin/main')}`])
       // a small push is kept as the pack that came (as a big one is), so the bytes here are the bytes sent
       execFileSync('git', ['--git-dir', g, 'config', 'receive.unpackLimit', '1'], { env: plain })
+      execFileSync('git', ['--git-dir', g, 'config', 'receive.autogc', 'false'], { env: plain })
       expect(await send(other, cache)).toMatchObject({ code: 0, stderr: expect.stringContaining('HISTORY-OK') })
       const second = bytes(g)
       expect(second - first).toBeGreaterThan(0)
@@ -166,6 +177,28 @@ describe('the second push sends only what is new', () => {
       expect(bytes(g) - second).toBeGreaterThan(BIG)
     })
   })
+
+  it('the kept base moves with the default branch, so the pushes stay small', async () => {
+    const home = tempDir()
+    const cache = tempDir()
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const g = join(home, '.dvitest/git', `${gitInfo(main)!.key}.git`)
+    await onTarget(home, async () => {
+      expect((await send(main, cache)).code).toBe(0)
+      execFileSync('git', ['--git-dir', g, 'config', 'receive.unpackLimit', '1'], { env: plain })
+      execFileSync('git', ['--git-dir', g, 'config', 'receive.autogc', 'false'], { env: plain })
+      // the default branch moves, by a commit with a big file of its own
+      writeFileSync(join(main, 'big2.bin'), randomBytes(BIG))
+      git(main, 'add', 'big2.bin')
+      git(main, 'commit', '-q', '-m', 'second')
+      git(main, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+      expect((await send(main, cache)).code).toBe(0)
+      expect(refs(g)).toEqual([`refs/dvitest-base/main ${git(main, 'rev-parse', 'HEAD')}`])
+      const before = bytes(g)
+      expect((await send(main, cache)).code).toBe(0)
+      expect(bytes(g) - before).toBeLessThan(BIG / 10)
+    })
+  })
 })
 
 describe('two first uses at once', () => {
@@ -173,34 +206,153 @@ describe('two first uses at once', () => {
     const main = clone('repo', 'https://git.example.com/t/repo.git')
     const other = worktree(main, 'other')
     const cache = tempDir()
-    for (let round = 0; round < 3; round++) {
+    for (let round = 0; round < 2; round++) {
       const home = tempDir()
-      const got = await onTarget(home, () => Promise.all([main, other, main, other, main, other].map((d) => send(d, cache))))
-      for (const r of got) expect(r).toMatchObject({ code: 0, stderr: expect.stringContaining('HISTORY-OK') })
-      // one copy, and nothing half-made beside it
+      const g = join(home, '.dvitest/git', `${gitInfo(main)!.key}.git`)
+      const absent = absentCount(home, g)
+      const got = await onTarget(home, () => Promise.all([main, other, main, other, main, other].map((d) => send(d, cache))), absent.vars)
+      expect(absent.count(), 'the set-ups did not meet').toBeGreaterThanOrEqual(2)
+      expect(got).toEqual(got.map(() => ({ code: 0, stderr: expect.stringContaining('HISTORY-OK') })))
+      // one copy, and nothing half-made beside it or in it
       expect(readdirSync(join(home, '.dvitest/git'))).toEqual([`${gitInfo(main)!.key}.git`])
-      expect(readdirSync(join(home, '.dvitest/git', `${gitInfo(main)!.key}.git`)).filter((f) => f.includes('.new'))).toEqual([])
+      expect(readdirSync(g).filter((f) => f.includes('.new'))).toEqual([])
     }
   })
 
   it('here: processes that open one new store together all get a store that works', async () => {
     const main = clone('repo', 'https://git.example.com/t/repo.git')
-    const code = `const s = await import(${JSON.stringify(join(REPO, 'dist/src/remote/store.js'))}); const st = s.openStore(process.argv[1], process.argv[2]); s.fetchRemote(st, process.argv[2], process.argv[3]); s.ownGit(st, ['cat-file', '-e', process.argv[3] + ':big.bin'])`
-    for (let round = 0; round < 4; round++) {
+    // each says it is ready, waits for the start file, and says whether the store was there
+    const code = `import { existsSync, readdirSync, writeFileSync } from 'node:fs'
+      const s = await import(${JSON.stringify(join(REPO, 'dist/src/remote/store.js'))}); const [, cache, top, sha, dir] = process.argv
+      writeFileSync(dir + '/ready-' + process.pid, ''); while (!existsSync(dir + '/go')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2)
+      const absent = !existsSync(cache + '/history') || readdirSync(cache + '/history').every((f) => !f.endsWith('.git'))
+      const st = s.openStore(cache, top); s.fetchRemote(st, top, sha); s.ownGit(st, ['cat-file', '-e', sha + ':big.bin']); console.log(absent ? 'absent' : 'there')`
+    for (let round = 0; round < 3; round++) {
       const cache = tempDir()
-      await Promise.all(Array.from({ length: 6 }, () => promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, cache, main, git(main, 'rev-parse', 'HEAD')])))
+      const dir = tempDir()
+      const all = Promise.all(Array.from({ length: 6 }, () => promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, cache, main, git(main, 'rev-parse', 'HEAD'), dir])))
+      await vi.waitFor(() => expect(readdirSync(dir)).toHaveLength(6), { timeout: 30_000, interval: 20 })
+      writeFileSync(join(dir, 'go'), '')
+      const got = await all
+      expect(got.filter((g) => g.stdout.trim() === 'absent').length, 'the processes did not meet').toBeGreaterThanOrEqual(2)
       expect(readdirSync(join(cache, 'history'))).toHaveLength(1)
     }
   })
 })
 
+describe('a history folder that is there but holds no repository is filled', () => {
+  const OK = { code: 0, stderr: expect.stringContaining('HISTORY-OK') }
+  const cells: [string, string, (g: string) => void][] = [
+    ['an empty folder made beforehand', '.dvitest/git/shared.git', (g) => mkdirSync(g, { recursive: true })],
+    ['a trailing slash, nothing there yet', '.dvitest/git/shared.git/', () => {}],
+    ['only a layout file (a set-up that was killed)', '.dvitest/git/shared.git', (g) => (mkdirSync(g, { recursive: true }), writeFileSync(join(g, 'dvitest-layout'), '3\n'))],
+    [
+      'an empty folder in one this user cannot write in',
+      '.dvitest/git/shared.git',
+      (g) => {
+        mkdirSync(g, { recursive: true })
+        chmodSync(join(g, '..'), 0o555)
+      },
+    ],
+  ]
+  for (const [name, gitDir, make] of cells) {
+    it(`on a target: ${name}`, async () => {
+      const main = clone('repo', 'https://git.example.com/t/repo.git')
+      const home = tempDir()
+      const cache = tempDir()
+      const root = join(home, '.dvitest/git')
+      make(join(root, 'shared.git'))
+      try {
+        const got = await onTarget(home, async () => [await send(main, cache, { target: { gitDir } }), await send(main, cache, { target: { gitDir } })])
+        expect(got).toEqual([OK, OK])
+        expect(readdirSync(root)).toEqual(['shared.git'])
+      } finally {
+        chmodSync(root, 0o755)
+      }
+    })
+  }
+
+  it('on a target: an empty folder that six runs fill at once', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const cache = tempDir()
+    const home = tempDir()
+    mkdirSync(join(home, '.dvitest/git/shared.git'), { recursive: true })
+    const absent = absentCount(home, join(home, '.dvitest/git/shared.git'))
+    const got = await onTarget(home, () => Promise.all(Array.from({ length: 6 }, () => send(main, cache, { target: { gitDir: '.dvitest/git/shared.git' } }))), absent.vars)
+    expect(absent.count(), 'the set-ups did not meet').toBeGreaterThanOrEqual(2)
+    expect(got).toEqual(got.map(() => OK))
+  })
+
+  it('on a target: an empty folder that another run is filling now: the run tries again', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const home = tempDir()
+    const g = join(home, '.dvitest/git/shared.git')
+    mkdirSync(g, { recursive: true })
+    // the other run's lock on the config, which goes a moment after this run's set-up starts
+    writeFileSync(join(g, 'config.lock'), '')
+    const rc = join(tempDir(), 'rc')
+    writeFileSync(rc, `( sleep 1.5; rm -f '${g}/config.lock' ) >/dev/null 2>&1 &\n`)
+    expect(await onTarget(home, () => send(main, tempDir(), { target: { gitDir: '.dvitest/git/shared.git' } }), { FAKE_SSH_RC: rc })).toEqual(OK)
+  })
+
+  it('on a target: a folder that cannot be made says why', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const home = tempDir()
+    writeFileSync(join(home, 'file'), '')
+    const r = await onTarget(home, () => send(main, tempDir(), { target: { gitDir: 'file/g.git' } }))
+    expect(r.code).toBe(125)
+    expect(r.stderr).toMatch(/keep the history \([^)]*\w[^)]*\)/)
+  })
+
+  it('here: a store with no objects folder is repaired', () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const cache = tempDir()
+    const store = openStore(cache, main)
+    renameSync(join(store, 'objects'), join(tempDir(), 'objects'))
+    expect(openStore(cache, main)).toBe(store)
+    fetchRemote(store, main, git(main, 'rev-parse', 'HEAD'))
+    ownGit(store, ['cat-file', '-e', `${git(main, 'rev-parse', 'HEAD')}:big.bin`])
+    expect(readdirSync(join(cache, 'history'))).toHaveLength(1)
+  })
+})
+
 describe('the shared store is collected', () => {
+  it('again and again, in the background: a collection leaves no message that stops the next one', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const store = openStore(tempDir(), main)
+    ownGit(store, ['config', 'gc.autoPackLimit', '3'])
+    const packs = () => readdirSync(join(store, 'objects/pack')).filter((f) => f.endsWith('.pack')).length
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 4; i++) {
+        git(main, 'commit', '-q', '--allow-empty', '-m', `c${round}.${i}`)
+        fetchRemote(store, main, git(main, 'rev-parse', 'HEAD'))
+      }
+      await vi.waitFor(() => expect(packs()).toBeLessThanOrEqual(3), { timeout: 30_000, interval: 100 })
+      await vi.waitFor(() => expect(existsSync(join(store, 'gc.pid'))).toBe(false), { timeout: 30_000, interval: 100 })
+      expect(existsSync(join(store, 'gc.log')) ? readFileSync(join(store, 'gc.log'), 'utf8') : '').toBe('')
+    }
+  })
+
+  it('a blob a run sends again is new again, so a collection does not take it before the run is sent', () => {
+    const store = openStore(tempDir(), clone('repo', 'https://git.example.com/t/repo.git'))
+    const objects = tempDir()
+    mkdirSync(join(objects, 'ab'))
+    writeFileSync(join(objects, 'ab', 'c'.repeat(38)), 'x')
+    keepObjects(objects, store)
+    const kept = join(store, 'objects/ab', 'c'.repeat(38))
+    age(20, kept)
+    keepObjects(objects, store)
+    expect(Date.now() - statSync(kept).mtimeMs).toBeLessThan(DAY * 1000)
+  })
+
   it('a store with many packs is packed again after a fetch, and still holds the history', () => {
     const main = clone('repo', 'https://git.example.com/t/repo.git')
     const store = openStore(tempDir(), main)
     // git's own limits, made small, and the collection in the foreground
     ownGit(store, ['config', 'gc.autoPackLimit', '3'])
     ownGit(store, ['config', 'gc.autoDetach', 'false'])
+    // the snapshot of another worktree's run: no ref names it
+    const loose = ownGit(store, ['hash-object', '-w', '--stdin'], { input: 'a run of now\n' }).trim()
     const packs = () => readdirSync(join(store, 'objects/pack')).filter((f) => f.endsWith('.pack')).length
     const seen: number[] = []
     const shas: string[] = []
@@ -212,6 +364,17 @@ describe('the shared store is collected', () => {
     }
     expect(Math.max(...seen)).toBeLessThanOrEqual(4)
     for (const s of shas) ownGit(store, ['cat-file', '-e', `${s}:big.bin`])
+    ownGit(store, ['cat-file', '-e', loose])
+  })
+
+  it('a fetch works while another run holds the lock of the remote ref', () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const store = openStore(tempDir(), main)
+    mkdirSync(join(store, 'refs/dvitest'), { recursive: true })
+    writeFileSync(join(store, 'refs/dvitest/remote.lock'), '')
+    const sha = git(main, 'rev-parse', 'HEAD')
+    fetchRemote(store, main, sha)
+    ownGit(store, ['cat-file', '-e', `${sha}:big.bin`])
   })
 })
 
@@ -239,13 +402,20 @@ describe('an unused copy goes after 14 days', () => {
     const elsewhere = copyOn(tempDir(), `x-${H}.git`, 30)
     symlinkSync(elsewhere, join(root, `link-${H}.git`))
     return {
-      gone: [copyOn(root, `old-tree-${H}.git`, 15), copyOn(root, `repo-${H}-v2.git`, 40)],
+      gone: [
+        copyOn(root, `old-tree-${H}.git`, 15),
+        copyOn(root, `repo-${H}-v2.git`, 40),
+        // what a clean-up or a set-up that was killed left
+        copyOn(root, `cut-${H}-v3.git.gone.77`, 0, { layout: false }),
+        copyOn(root, `half-${H}-v3.git.new.78`, 15, { layout: false }),
+      ],
       stay: [
         copyOn(root, `lately-${H}.git`, 13),
         copyOn(root, `push-${H}.git`, 30, { fresh: 'refs/dvitest' }),
         copyOn(root, `ends-${H}.git`, 30, { fresh: 'refs' }),
         copyOn(root, `setup-${H}.git`, 30, { fresh: '.' }),
         copyOn(root, 'mine.git', 30),
+        copyOn(root, `making-${H}-v3.git.new.79`, 1, { layout: false }),
         copyOn(root, `nolayout-${H}.git`, 30, { layout: false }),
         elsewhere,
         join(root, `link-${H}.git`),
@@ -263,25 +433,35 @@ describe('an unused copy goes after 14 days', () => {
         const r = await onTarget(home, () => send(main, tempDir(), { transport, ...(own ? { target: { gitDir: '.dvitest/git/shared.git' } } : {}) }))
         // the fake rtest client sends nothing (125): the set-up and the push went over the same ssh
         expect(r.code).toBe(transport === 'ssh' ? 0 : 125)
-        expect(readdirSync(root)).toContain(own ? 'shared.git' : `${gitInfo(main)!.key}.git`)
-        expect(p.gone.map((f) => existsSync(f))).toEqual(own ? [true, true] : [false, false])
+        const g = join(root, own ? 'shared.git' : `${gitInfo(main)!.key}.git`)
+        expect(refs(g).join('\n')).toMatch(transport === 'ssh' ? /^refs\/dvitest-base\/main / : /refs\/dvitest\/[^/]+\/base /)
+        expect(p.gone.map((f) => existsSync(f))).toEqual(p.gone.map(() => own))
         expect(p.stay.filter((f) => !existsSync(f))).toEqual([])
-        expect(readdirSync(root).filter((f) => f.includes('.gone'))).toEqual([])
+        if (!own) expect(readdirSync(root).filter((f) => f.includes('.gone'))).toEqual([])
       }
     })
   }
 
-  it('a copy in use is new again at each run, so it never ages out', async () => {
+  it('a copy is new again from the set-up on, before the push, so no other run takes it meanwhile', async () => {
     const main = clone('repo', 'https://git.example.com/t/repo.git')
     const home = tempDir()
     const cache = tempDir()
     const g = join(home, '.dvitest/git', `${gitInfo(main)!.key}.git`)
-    await onTarget(home, async () => {
-      await send(main, cache)
-      age(30, join(g, 'refs'), g)
-      await send(main, cache)
-    })
+    await onTarget(home, () => send(main, cache))
+    age(30, join(g, 'refs/dvitest-base'), join(g, 'refs'), g)
+    const r = await onTarget(home, () => send(main, cache), { FAKE_SSH_DROP: 'receive-pack' })
+    expect(r).toMatchObject({ code: 125, stderr: expect.stringContaining('the history push failed') })
     expect(Date.now() - statSync(g).mtimeMs).toBeLessThan(DAY * 1000)
+  })
+
+  it('on a target: at most 5 go per run', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const home = tempDir()
+    const root = join(home, '.dvitest/git')
+    mkdirSync(root, { recursive: true })
+    for (let i = 0; i < 8; i++) copyOn(root, `t${i}-${H}.git`, 20)
+    await onTarget(home, () => send(main, tempDir()))
+    expect(readdirSync(root).filter((f) => f.includes(H))).toHaveLength(3)
   })
 
   it('here: the store, with its known-strings file; CONTROLS stay', () => {
@@ -298,15 +478,34 @@ describe('an unused copy goes after 14 days', () => {
     const old = make(`tree-${h}.git`, 15)
     writeFileSync(join(cache, 'known', `tree-${h}.json`), '{}')
     writeFileSync(join(cache, 'known', `new-${h}.json`), '{}')
-    const stay = [make(`new-${h}.git`, 13), make('mine.git', 30), join(cache, 'known', `new-${h}.json`)]
+    const half = [make(`half-${h}.git.new-Ab12Cd`, 15), make(`cut-${h}.git.gone.77`, 0)]
+    const stay = [make(`new-${h}.git`, 13), make(`making-${h}.git.new-Ab12Ce`, 1), make('mine.git', 30), join(cache, 'known', `new-${h}.json`)]
     const own = openStore(cache, main)
-    expect(existsSync(old)).toBe(false)
+    expect([old, ...half].filter((f) => existsSync(f))).toEqual([])
     expect(existsSync(join(cache, 'known', `tree-${h}.json`))).toBe(false)
     expect(stay.filter((f) => !existsSync(f))).toEqual([])
     // its own store is never removed, however old, and is new again
     age(60, own)
     expect(openStore(cache, main)).toBe(own)
     expect(Date.now() - statSync(own).mtimeMs).toBeLessThan(DAY * 1000)
+  })
+
+  it('here: a store that cannot be removed does not stop the clean-up of the others', () => {
+    const cache = tempDir()
+    const made = ['a', 'b', 'c'].map((n) => join(cache, 'history', `${n}-0123456789abcdef.git`))
+    for (const s of made) {
+      mkdirSync(join(s, 'objects/aa'), { recursive: true })
+      writeFileSync(join(s, 'objects/aa/x'), '')
+      age(20, s)
+    }
+    const stuck = join(made[0]!, 'objects/aa')
+    chmodSync(stuck, 0o555)
+    try {
+      openStore(cache, clone('repo', 'https://git.example.com/t/repo.git'))
+      expect(made.slice(1).filter((f) => existsSync(f))).toEqual([])
+    } finally {
+      for (const e of readdirSync(join(cache, 'history'))) if (e.startsWith('a-')) chmodSync(join(cache, 'history', e, 'objects/aa'), 0o755)
+    }
   })
 
   it('here: a first clean-up of many old stores is spread over runs', () => {

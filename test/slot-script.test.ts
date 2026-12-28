@@ -1038,6 +1038,19 @@ describe('R2/G1: THE GIT CACHE is written only outside the wrap, with hooks and 
       if (kind === 'wrapped') expect(existsSync(g.canary), 'the hook ran').toBe(false)
     })
   }
+  it('a cache the wrap line does not show: 125, and the reason names it', async () => {
+    const g = gitCache('r1')
+    const w = stubWrapper()
+    // the stub line, with the cache's objects out of sight for the wrapped commands
+    const hide = join(tempDir(), 'hide')
+    writeFileSync(hide, `#!/bin/bash\nmv '${g.G}/objects' '${g.G}/objects.away' 2>/dev/null\n"$@"\nrc=$?\nmv '${g.G}/objects.away' '${g.G}/objects' 2>/dev/null\nexit $rc\n`)
+    chmodSync(hide, 0o755)
+    const c = await cell({ env: [['NOWAIT', '1']], history: g, wrap: [hide, ...w.words] })
+    const res = await c.start().done
+    expect(res.code).toBe(125)
+    expect(res.stderr).toContain(`the wrap line does not show the git cache (`)
+    expect(res.stderr).toContain(g.G)
+  })
   it('a .git already in the tree (a core.fsmonitor planted in its config): 125, the fsmonitor never runs, nothing installed', async () => {
     const g = gitCache('r1')
     const c = await cell({ env: [['NOWAIT', '1']], history: g, install: `: > "$O/installed"` })
