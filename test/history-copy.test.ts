@@ -13,7 +13,7 @@
 // - AN UNUSED COPY GOES after 14 days, here and in a target's DEFAULT folder only. CONTROLS that stay:
 //   one used lately (each of the times that says so), a folder of another name, one with no layout
 //   file, a link, and everything when the target names its own `gitDir`.
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -26,7 +26,7 @@ import { fetchRemote, keepObjects, openStore, ownGit } from '../src/remote/store
 import { defaultGitDir, HISTORY_LAYOUT, rtestTransport, sshTransport } from '../src/remote/transports.js'
 import type { Target, TransportRun } from '../src/remote/types.js'
 import { fakeRtest, fakeSsh, withFakeEnv } from './support/fake-tools.js'
-import { cleanupFixtures, REPO, tempDir } from './support/fixture.js'
+import { cleanupFixtures, onCleanup, REPO, tempDir } from './support/fixture.js'
 
 afterAll(cleanupFixtures)
 
@@ -365,6 +365,19 @@ describe('a history folder that is there but holds no repository is filled', () 
     fetchRemote(store, main, git(main, 'rev-parse', 'HEAD'))
     ownGit(store, ['cat-file', '-e', `${git(main, 'rev-parse', 'HEAD')}:big.bin`])
     expect(readdirSync(join(cache, 'history'))).toHaveLength(1)
+  })
+
+  it('here: another process repairs the store now: this one waits for its turn', () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const cache = tempDir()
+    const store = openStore(cache, main)
+    renameSync(join(store, 'objects'), join(tempDir(), 'objects'))
+    // the other one's lock on the config, which goes while this one waits
+    writeFileSync(join(store, 'config.lock'), '')
+    const other = spawn('/bin/sh', ['-c', 'sleep 0.3; rm -f "$1"', 'sh', join(store, 'config.lock')], { stdio: 'ignore' })
+    onCleanup(() => other.kill())
+    expect(openStore(cache, main)).toBe(store)
+    expect(existsSync(join(store, 'objects'))).toBe(true)
   })
 })
 
