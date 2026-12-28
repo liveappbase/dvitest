@@ -412,12 +412,13 @@ async function pushHistory(r: TransportRun, tools: string[], prepare = ''): Prom
       // folder twice at the same time), and one that comes meanwhile never sees half of it. The one that comes
       // second finds the folder there: its own (`mv` put it inside) goes. A FOLDER THAT IS THERE with no
       // repository in it (the owner made it, a mount, a set-up that was killed) is filled in place: a
-      // run that loses to another one there tries again
+      // run that loses to another one there tries again, and does nothing once the other's is there. The
+      // layout file comes by a rename: a run that read an empty one would take the copy for an old one
+      // TWICE: a run of another repository may take a copy away as unused until the touch below
+      // (the touch: the time of its last use, which that clean-up reads)
       // PRIVATE, whatever the umask: the folders up to it 0700, and `--shared=0600` makes every
       // folder a later push adds 0700 too
-      `[ -d "$G/objects" ] || e=$( { umask 077; mk() { printf '%s\\n' ${HISTORY_LAYOUT} > "$1/dvitest-layout" && ${TARGET_GIT} init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$1"; }; if [ -d "$G" ]; then k=0; until mk "$G"; do k=$((k+1)); [ "$k" -lt 5 ] || break; sleep 1; done; else N="$G.new.$$"; mkdir -p "$N" && mk "$N" && { [ -d "$G" ] || mv "$N" "$G"; }; rm -rf "$N" "$G/\${N##*/}"; fi; [ -d "$G/objects" ]; } 2>&1 ) || { printf '%s\\n' "\${e:-$G could not be made}" >&2; exit 125; }`,
-      // the time of its last use, which the clean-up of another run reads
-      'touch "$G" 2>/dev/null',
+      `copy() { [ -d "$G/objects" ] || e=$( { umask 077; mk() { printf '%s\\n' ${HISTORY_LAYOUT} > "$1/dvitest-layout.$$" && mv -f "$1/dvitest-layout.$$" "$1/dvitest-layout" && ${TARGET_GIT} init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$1"; }; if [ -d "$G" ]; then k=0; until [ -d "$G/objects" ] || mk "$G"; do k=$((k+1)); [ "$k" -lt 5 ] || break; sleep 1; done; else N="$G.new.$$"; mkdir -p "$N" && mk "$N" && { [ -d "$G" ] || mv "$N" "$G"; }; rm -rf "$N" "$G/\${N##*/}"; fi; [ -d "$G/objects" ]; } 2>&1 ) || { printf '%s\\n' "\${e:-$G could not be made}" >&2; exit 125; }; touch -c "$G" 2>/dev/null; }; copy; copy`,
       ...(t.gitDir === undefined ? [UNUSED_GO] : []),
       ':',
     ].join('; '),

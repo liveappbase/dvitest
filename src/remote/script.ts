@@ -610,7 +610,7 @@ function wrapScript(p: ScriptParts, wrapWords: readonly string[]): string {
   // the tests, the result tar
   const steps: string[] = [
     `${insideSys} "$DVT_SH" -c ${q(prepStep(h))} dvitest-prep </dev/null; c=$?`,
-    `case $c in 0) ;; 2) notready 'cannot write in the run folder' ;; 3) notready 'the tree already has a .git (its history is set up fresh)' ;; 4) notready "cannot make the run's temp folder" ;; 6) notready "the wrap line does not show the git cache ($G)" ;; *) notready 'the history could not be set up' ;; esac`,
+    `case $c in 0) ;; 2) notready 'cannot write in the run folder' ;; 3) notready 'the tree already has a .git (its history is set up fresh)' ;; 4) notready "cannot make the run's temp folder" ;; 6) notready "the wrap line does not show the history copy ($G)" ;; *) notready 'the history could not be set up' ;; esac`,
   ]
   if (p.treeCheck === true) steps.push(`${insideSys} "$DVT_NODE" -e ${q(TREE_CHECK)} "$T" </dev/null; c=$?`, `[ "$c" = 0 ] || { [ "$c" = 125 ] || notready "the tree could not be checked (exit $c)"; halt; }`)
   if (p.requires.node !== undefined) {

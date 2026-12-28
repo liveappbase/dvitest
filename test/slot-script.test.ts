@@ -1048,7 +1048,7 @@ describe('R2/G1: THE GIT CACHE is written only outside the wrap, with hooks and 
     const c = await cell({ env: [['NOWAIT', '1']], history: g, wrap: [hide, ...w.words] })
     const res = await c.start().done
     expect(res.code).toBe(125)
-    expect(res.stderr).toContain(`the wrap line does not show the git cache (`)
+    expect(res.stderr).toContain(`the wrap line does not show the history copy (`)
     expect(res.stderr).toContain(g.G)
   })
   it('a .git already in the tree (a core.fsmonitor planted in its config): 125, the fsmonitor never runs, nothing installed', async () => {

@@ -201,7 +201,15 @@ export function openStore(cache: string, top: string): string {
       // the other run's store is there: this one's goes. A folder with no repository in it (a set-up that
       // was killed) is filled in place
       if (!existsSync(store)) throw e
-      if (!existsSync(join(store, 'objects'))) init(store)
+      for (let k = 0; !existsSync(join(store, 'objects')); k++) {
+        try {
+          init(store)
+        } catch (e2) {
+          // another run fills it now
+          if (k >= 20) throw e2
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+        }
+      }
     } finally {
       rmSync(made, { recursive: true, force: true })
     }
@@ -374,7 +382,11 @@ export function keepObjects(objects: string, store: string): void {
         const now = new Date()
         utimesSync(join(into, rest), now, now)
       } catch {
-        copyFileSync(join(objects, fan, rest), join(into, rest))
+        // WHOLE, OR NOT THERE: another worktree's run may send the same content now, and a killed one leaves
+        // no half object under its name (git's own name for a half one, which its collection removes)
+        const half = join(into, `tmp_obj_${process.pid}_${rest.slice(0, 12)}`)
+        copyFileSync(join(objects, fan, rest), half)
+        renameSync(half, join(into, rest))
       }
     }
   }

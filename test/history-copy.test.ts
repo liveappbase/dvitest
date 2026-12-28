@@ -283,16 +283,68 @@ describe('a history folder that is there but holds no repository is filled', () 
     expect(got).toEqual(got.map(() => OK))
   })
 
-  it('on a target: an empty folder that another run is filling now: the run tries again', async () => {
+  /** Programs of these names, first on the target's PATH; each runs its lines, then the real one. */
+  const stubs = (lines: Record<string, string>): Record<string, string> => {
+    const bin = tempDir()
+    for (const [name, body] of Object.entries(lines)) {
+      writeFileSync(join(bin, name), `#!/bin/bash\n${body}\nPATH=\${PATH#'${bin}':}; exec ${name} "$@"\n`)
+      chmodSync(join(bin, name), 0o755)
+    }
+    const rc = join(tempDir(), 'rc')
+    writeFileSync(rc, `export PATH='${bin}':"$PATH"\n`)
+    return { FAKE_SSH_RC: rc }
+  }
+
+  it('on a target: another run fills the folder now, and gives up: this run tries again', async () => {
     const main = clone('repo', 'https://git.example.com/t/repo.git')
     const home = tempDir()
     const g = join(home, '.dvitest/git/shared.git')
     mkdirSync(g, { recursive: true })
-    // the other run's lock on the config, which goes a moment after this run's set-up starts
+    // the other run's lock on the config goes when this run waits for its next try
     writeFileSync(join(g, 'config.lock'), '')
-    const rc = join(tempDir(), 'rc')
-    writeFileSync(rc, `( sleep 1.5; rm -f '${g}/config.lock' ) >/dev/null 2>&1 &\n`)
-    expect(await onTarget(home, () => send(main, tempDir(), { target: { gitDir: '.dvitest/git/shared.git' } }), { FAKE_SSH_RC: rc })).toEqual(OK)
+    const vars = stubs({ sleep: `[ ! -e '${g}/config.lock' ] || { rm -f '${g}/config.lock'; echo waited >> '${home}/waited'; }` })
+    expect(await onTarget(home, () => send(main, tempDir(), { target: { gitDir: '.dvitest/git/shared.git' } }), vars)).toEqual(OK)
+    expect(readFileSync(join(home, 'waited'), 'utf8')).toBe('waited\n')
+  })
+
+  it('on a target: another run fills the folder now, and is done first: this run touches nothing of it', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const home = tempDir()
+    const g = join(home, '.dvitest/git/shared.git')
+    const made = join(tempDir(), 'made.git')
+    execFileSync('git', ['init', '-q', '--bare', made], { env: plain })
+    mkdirSync(g, { recursive: true })
+    writeFileSync(join(g, 'config.lock'), '')
+    const vars = stubs({
+      sleep: `[ ! -e '${g}/config.lock' ] || { rm -f '${g}/config.lock'; cp -R '${made}/.' '${g}/'; echo 3 > '${g}/dvitest-layout'; : > '${home}/done'; }`,
+      git: `case " $* " in *' init '*'${g} ') [ ! -e '${home}/done' ] || echo again >> '${home}/again' ;; esac`,
+    })
+    expect(await onTarget(home, () => send(main, tempDir(), { target: { gitDir: '.dvitest/git/shared.git' } }), vars)).toEqual(OK)
+    expect(existsSync(join(home, 'done'))).toBe(true)
+    expect(existsSync(join(home, 'again'))).toBe(false)
+  })
+
+  it('on a target: the layout file is put in place whole, never written over', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const home = tempDir()
+    const g = join(home, '.dvitest/git/shared.git')
+    mkdirSync(g, { recursive: true })
+    // a write into the file fails, a rename over it does not
+    writeFileSync(join(g, 'dvitest-layout'), '3\n', { mode: 0o444 })
+    expect(await onTarget(home, () => send(main, tempDir(), { target: { gitDir: '.dvitest/git/shared.git' } }))).toEqual(OK)
+    expect(readdirSync(g).filter((f) => f.startsWith('dvitest-layout'))).toEqual(['dvitest-layout'])
+  })
+
+  it('on a target: a copy taken away between the look and the touch is made again, and no file is left in its place', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const home = tempDir()
+    const cache = tempDir()
+    const g = join(home, '.dvitest/git', `${gitInfo(main)!.key}.git`)
+    expect(await onTarget(home, () => send(main, cache))).toEqual(OK)
+    const vars = stubs({ touch: `[ -e '${home}/taken' ] || { mv '${g}' '${home}/taken'; }` })
+    expect(await onTarget(home, () => send(main, cache), vars)).toEqual(OK)
+    expect(existsSync(join(home, 'taken/objects'))).toBe(true)
+    expect(statSync(g).isDirectory()).toBe(true)
   })
 
   it('on a target: a folder that cannot be made says why', async () => {
@@ -375,6 +427,33 @@ describe('the shared store is collected', () => {
     const sha = git(main, 'rev-parse', 'HEAD')
     fetchRemote(store, main, sha)
     ownGit(store, ['cat-file', '-e', `${sha}:big.bin`])
+  })
+})
+
+describe('worktrees that send the same new files at once', () => {
+  it('every process gets its snapshot, and the store holds every blob of it', async () => {
+    const main = clone('repo', 'https://git.example.com/t/repo.git')
+    const trees = [main, worktree(main, 'other')]
+    const sha = git(main, 'rev-parse', 'origin/main')
+    const cache = tempDir()
+    fetchRemote(openStore(cache, main), main, sha)
+    for (let round = 0; round < 3; round++) {
+      const files = Array.from({ length: 40 }, (_, i) => [`f${i}.txt`, `new ${round} ${i} ${randomBytes(6).toString('hex')}\n`] as const)
+      for (const t of trees) for (const [f, text] of files) writeFileSync(join(t, f), text)
+      const dir = tempDir()
+      const code = `import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+        const { prepareSend } = await import(${JSON.stringify(join(REPO, 'dist/src/remote/sendcheck.js'))}); const [, cache, top, sha, dir] = process.argv
+        const stage = dir + '/stage-' + process.pid; mkdirSync(stage); writeFileSync(dir + '/ready-' + process.pid, '')
+        while (!existsSync(dir + '/go')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2)
+        console.log(prepareSend(top, sha, stage, cache).snapshot)`
+      const all = Promise.all([...trees, ...trees].map((t) => promisify(execFile)(process.execPath, ['--input-type=module', '-e', code, cache, t, sha, dir])))
+      await vi.waitFor(() => expect(readdirSync(dir).filter((f) => f.startsWith('ready'))).toHaveLength(4), { timeout: 30_000, interval: 20 })
+      writeFileSync(join(dir, 'go'), '')
+      const store = openStore(cache, main)
+      for (const { stdout } of await all) for (const [f, text] of files) expect(ownGit(store, ['cat-file', 'blob', `${stdout.trim()}:${f}`])).toBe(text)
+    }
+    const left = readdirSync(join(openStore(cache, main), 'objects'), { recursive: true }).filter((f) => String(f).includes('tmp_obj'))
+    expect(left).toEqual([])
   })
 })
 
