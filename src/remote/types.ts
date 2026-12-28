@@ -5,6 +5,10 @@
 // (plain ssh and rsync). A transport may also be an object (the Transport interface below), for a
 // project that reaches its machines another way.
 
+/** The layout of the history repository on a target: one written by an older dvitest (no
+ *  layout file, or an older one) may hold commits that were never scanned, and is rebuilt. */
+export const HISTORY_LAYOUT = '3'
+
 /** What a run needs from a target before it starts there. */
 export interface Requires {
   /** The Node.js major version the target must have, for example "24". */

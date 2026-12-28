@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Remote
+
+- One history copy per repository, not one per worktree, here (dvitest's cache folder) and on a target's default folder. A target with a `gitDir` keeps it. The first run after the update makes the new copy and sends the whole history once.
+- A push to a target sends only what is new. Until now nothing was left on the target for a push to build on, so most runs sent the whole history again.
+- A history copy no run used for 14 days is removed, at most 5 at the start of a run: here, and in a target's default folder. This removes the copies per worktree that older versions left. A set `gitDir` is never cleaned.
+- Two runs that make the same copy at the same moment both work. Until now one of them could fail and run here instead.
+- The copy here is collected by git in the background when it holds many packs.
+
 ## 0.2.11
 
 ### Remote

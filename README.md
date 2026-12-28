@@ -813,6 +813,13 @@ Gaps this does not close, both directions:
   target, a repository whose ignore rules match `.dvitest-run/` is not ready (rtest would leave the
   list out), so the run moves, and runs here.
   A clean tree that is on the remote branch already is sent as that commit, with no snapshot.
+  ONE COPY PER REPOSITORY, here and on a target: every worktree of a clone uses the same one. On a
+  target its name is the repository's name, a hash of its origin URL (without a user or password;
+  with no origin, of the clone's git folder) and the layout's number. The base of the last run stays
+  there as a ref (`refs/dvitest-base/<default branch>`), so the next push sends only what is new. A
+  copy no run used for 14 days is removed at the start of a later run, at most 5 per run: here in
+  dvitest's cache folder, and on a target in the default folder only (never where the target sets
+  `gitDir`), and only a folder with a name and a layout file of dvitest's own.
   The repository on the target belongs to dvitest: one made by an older dvitest (which pushed
   HEAD with all its history) is removed and made again, and so is one of the other object format
   (a sha256 checkout gets sha256 repositories there). Set `history: false` on a target to
@@ -1004,7 +1011,7 @@ control socket in the abstract namespace is reachable from inside.
     what it starts in the wrap gets the default back;
   - it makes its own state folder (0700, in `/run/user/<uid>` when it can write there, else the temp
     folder) and reads and writes files only there;
-  - with history: the git cache's refs (the run's two, and refs of runs over a day old), with git's
+  - with history: the git cache's refs (the run's two, the kept base, and refs of runs over a day old), with git's
     hooks and fsmonitor off and no config but the cache's own. The push into the cache (from this
     computer, over ssh) and its set-up run git the same way: `receive-pack` with hooks and fsmonitor
     off and no system or global config, so no hook planted in the cache ever runs;
@@ -1045,8 +1052,8 @@ control socket in the abstract namespace is reachable from inside.
 
   (and a read-only bind of the folder `node` is in, when it is not under `/usr`). The git cache is
   SHARED by the target's runs: only the script, outside the line, writes it. Two runs at once do not
-  harm it: each writes only its own refs (`refs/dvitest/<run>/…`), git locks each ref while it
-  writes it, and a ref a run could not delete goes with the next run's pass over refs a day old.
+  harm it: each writes only its own refs (`refs/dvitest/<run>/…`) and the kept base
+  (`refs/dvitest-base/<default branch>`), git locks each ref while it writes it, and a ref a run could not delete goes with the next run's pass over refs a day old.
 - THE WALL CHECK: before anything of the project runs (and, on a slot target, before the claim), a
   small check runs THROUGH the wrap line, with the system's `sh`. On every target with a wrap, the
   script's state folder must not be there, and with history the git cache must not be writable,

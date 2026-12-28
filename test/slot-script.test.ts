@@ -305,7 +305,7 @@ function gitCache(run: string, more: readonly string[] = []): { G: string; sha: 
 }
 const cacheRefs = (G: string) => execFileSync('git', ['--git-dir', G, 'for-each-ref', '--format=%(refname)', 'refs/dvitest/'], { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' } }).split('\n').filter(Boolean)
 
-async function cell(o: { env?: [string, string][]; slot?: Partial<NonNullable<ScriptParts['slot']>> | null; broker?: Partial<StubBroker['answers']>; install?: string; path?: string; noStop?: boolean; run?: string; wrap?: string[] | null; pathPrepend?: string[]; treeBinFirst?: boolean; requires?: ScriptParts['requires']; fake?: Record<string, string>; history?: { G: string; sha: string }; runDir?: string; sysFirst?: string; wallBoundS?: number; sub?: string; mountInfo?: string; envFor?: (root: string) => [string, string][]; bash?: string } = {}): Promise<Cell> {
+async function cell(o: { env?: [string, string][]; slot?: Partial<NonNullable<ScriptParts['slot']>> | null; broker?: Partial<StubBroker['answers']>; install?: string; path?: string; noStop?: boolean; run?: string; wrap?: string[] | null; pathPrepend?: string[]; treeBinFirst?: boolean; requires?: ScriptParts['requires']; fake?: Record<string, string>; history?: { G: string; sha: string; base?: boolean }; runDir?: string; sysFirst?: string; wallBoundS?: number; sub?: string; mountInfo?: string; envFor?: (root: string) => [string, string][]; bash?: string } = {}): Promise<Cell> {
   const root = tempDir()
   const T = join(root, o.runDir ?? 'run', 'tree')
   mkdirSync(T, { recursive: true })
@@ -328,7 +328,7 @@ async function cell(o: { env?: [string, string][]; slot?: Partial<NonNullable<Sc
     run: o.run ?? 'r1',
     up: o.sub === undefined ? '.' : o.sub.split('/').map(() => '..').join('/'),
     mountInfo,
-    history: o.history === undefined ? null : { gitDir: o.history.G, branch: 'main', head: o.history.sha, base: null },
+    history: o.history === undefined ? null : { gitDir: o.history.G, branch: 'main', head: o.history.sha, base: o.history.base === true ? { name: 'main', sha: o.history.sha } : null },
     requires: o.requires ?? {},
     install: o.install,
     env: [...(o.env ?? []), ...(o.envFor?.(root) ?? [])],
@@ -1025,6 +1025,17 @@ describe('R2/G1: THE GIT CACHE is written only outside the wrap, with hooks and 
       const res = await c.start().done
       expect(res.code, res.stderr).toBe(0)
       expect(cacheRefs(g.G)).toEqual([`refs/dvitest/${now}/head`])
+    })
+  }
+  for (const kind of ['plain', 'wrapped'] as const) {
+    it(`${kind}: the run's refs go and its base is kept, for the next push to build on; no hook ran`, async () => {
+      const g = gitCache('r1')
+      const c = await cell({ env: [['NOWAIT', '1']], history: { ...g, base: true }, ...(kind === 'plain' ? { slot: null, wrap: null } : {}) })
+      const res = await c.start().done
+      expect(res.code, res.stderr).toBe(0)
+      expect(cacheRefs(g.G)).toEqual([])
+      expect(execFileSync('git', ['--git-dir', g.G, 'rev-parse', 'refs/dvitest-base/main'], { encoding: 'utf8' }).trim()).toBe(g.sha)
+      if (kind === 'wrapped') expect(existsSync(g.canary), 'the hook ran').toBe(false)
     })
   }
   it('a .git already in the tree (a core.fsmonitor planted in its config): 125, the fsmonitor never runs, nothing installed', async () => {
