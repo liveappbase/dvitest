@@ -50,17 +50,28 @@ export function parseSlotState(line: string): SlotState | 'off' | null {
   return got as SlotState
 }
 
-/** A broker's state answer, read: free (a claim may be made), busy, none, or one that cannot be
- *  read, with why (for the line). */
-export type SlotAnswer = { state: 'free' } | { state: 'busy' | 'silent' | 'unreadable'; why: string }
+/** A broker's state answer, read: free (a claim may be made), busy (with the busy word the claim
+ *  would answer: `full`, `ci-waiting` or `off`), none, or one that cannot be read, with why (for the
+ *  line). */
+export type SlotAnswer = { state: 'free' } | { state: 'busy'; why: string; word: string } | { state: 'silent' | 'unreadable'; why: string }
+
+/** THE BROKER'S BUSY WORDS THAT ARE CAPACITY: a slot that frees by itself (a run or a CI job ends, a
+ *  lease ends, the broker reads CI's demand), so a run may wait for it. Every other word (`off`,
+ *  `draining`, `no-scope`, `no-limits`, `unknown`, and any word a newer broker adds) is a host or a
+ *  setup that waiting does not change. The one reading of a busy word, at the state read and the claim. */
+const CAPACITY_WORDS: ReadonlySet<string> = new Set(['full', 'ci-waiting', 'held', 'starting'])
+export const busyIsCapacity = (word: string): boolean => CAPACITY_WORDS.has(word)
+
+/** The busy word of a claim's answer as the script prints it (`busy <word>`), or null. */
+export const claimBusyWord = (answer: string): string | null => /^busy (\S+)/.exec(answer.trim())?.[1] ?? null
 
 export function slotAnswer(answer: string | null): SlotAnswer {
   if (answer === null) return { state: 'silent', why: 'the slot broker did not answer' }
   const s = parseSlotState(answer)
-  if (s === 'off') return { state: 'busy', why: 'the slot broker takes no dvitest run now (off)' }
+  if (s === 'off') return { state: 'busy', why: 'the slot broker takes no dvitest run now (off)', word: 'off' }
   if (s === null) return { state: 'unreadable', why: `the slot broker's answer cannot be read (${JSON.stringify(answer.trim().slice(0, 40))})` }
-  if (s.waiters > 0) return { state: 'busy', why: `${s.waiters} CI job${s.waiters === 1 ? '' : 's'} wait${s.waiters === 1 ? 's' : ''} for a slot` }
-  if (s.inUse >= s.limit) return { state: 'busy', why: `every slot is in use (${s.inUse} of ${s.limit})` }
+  if (s.waiters > 0) return { state: 'busy', why: `${s.waiters} CI job${s.waiters === 1 ? '' : 's'} wait${s.waiters === 1 ? 's' : ''} for a slot`, word: 'ci-waiting' }
+  if (s.inUse >= s.limit) return { state: 'busy', why: `every slot is in use (${s.inUse} of ${s.limit})`, word: 'full' }
   return { state: 'free' }
 }
 

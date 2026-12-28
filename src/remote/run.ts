@@ -31,6 +31,12 @@
 // - MARKS COME ONLY FROM A RESULT THAT IS ACCEPTED WHOLE (result.ts): its own tar and the run's tar
 //   inside it; a refused one supplies none, and a started run is RED for the refusal.
 // - A SLOT TARGET'S STATE is read before EVERY attempt there (`admit`): a busy one is skipped.
+//   A BROKER OUT OF CAPACITY IS A FULL TARGET: a slot target with no free slot or CI jobs waiting at
+//   that read, or whose claim answers a capacity word (slot.ts busyIsCapacity), counts as full, as a
+//   limited target at its limit does, so a run whose every attempt found its target full goes back
+//   into the start's wait (`rewait`). `off` and the setup words, a broker that did not answer, an
+//   answer that cannot be read, a transport that cannot ask and a read stopped by us are not full:
+//   waiting does not change them, so the run runs here as before.
 // - A LIMITED TARGET (`maxInFlight`, a machine-file key; route.ts limitOf) on the auto route takes a PLACE
 //   before every attempt there (queue/inflight.ts takePlace), after the policy and the slot's state
 //   and BEFORE the probe, so a run that probes holds its place: under the short lock, the count of
@@ -52,7 +58,7 @@ import { ANSWER_MS, BROKER_SAYS, noAnswer, PARK_MS, REASON, type CheckOutcome } 
 import { moduleProblem } from './modules.js'
 import { fileSetProblem, readResult, resultFiles, type RanFile } from './result.js'
 import { limitOf } from './route.js'
-import { LEASE_MAX_MIN, SLOT_OOM, SLOT_OVER_TIME, SLOT_UNSTOPPED } from './slot.js'
+import { busyIsCapacity, claimBusyWord, LEASE_MAX_MIN, SLOT_OOM, SLOT_OVER_TIME, SLOT_UNSTOPPED } from './slot.js'
 import type { InFlight, InFlightTicket, Place, PlaceWhy } from '../queue/inflight.js'
 import type { Fields } from '../queue/record.js'
 import type { RemoteOptions, Target, Transport, TransportResult, TransportRun } from './types.js'
@@ -115,13 +121,16 @@ export interface RemoteDeps {
   /** Makes the attempt's in-flight file (queue/inflight.ts); absent: `enterInFlight` below. */
   inFlight?: (dir: string, f: InFlight, o?: { unique?: boolean }) => Promise<InFlightTicket | null>
   /** A slot target's broker state, read before EVERY attempt there (the first, a fallback, the
-   *  re-admission): why it is busy, or null. */
-  admit?: (t: Target, signal: AbortSignal) => Promise<string | null>
+   *  re-admission): why it cannot be claimed, with what the read found, or null (free). */
+  admit?: (t: Target, signal: AbortSignal) => Promise<SlotRead | null>
   /** Takes a place on a limited target (queue/inflight.ts takePlace); absent: that one. */
   place?: (dir: string, f: InFlight, max: number) => Promise<Place>
   /** Each reason this attempt found a limited target full (also one that did not skip it); `said`:
    *  this attempt's own line already names it. */
   limitNote?: (target: string, why: PlaceWhy, said?: boolean, folder?: boolean) => boolean | void
+  /** A slot target counted as full at this send because its broker had no capacity (its state read
+   *  or its claim): the wait that follows says why it takes the target. */
+  slotFull?: (target: string) => void
   /** How long the short lock of a limit is waited for (ms); default: PLACE_LOCK_MS (2 s). */
   limitLockMs?: number
   /** The start sends a run whose every target was full back into its wait: such a run never says
@@ -148,6 +157,11 @@ class NoAnswer extends Error {}
 /** A slot broker that did not answer (the state read before an attempt, start.ts, and the claim in
  *  the script, script.ts): the target cannot take the run. */
 export const BROKER_SILENT = REASON.brokerSilent
+
+/** A slot target's state read that found no free slot: the broker's own answer (busy with its word;
+ *  silent; unreadable, slot.ts slotAnswer), a transport that cannot ask, or a read stopped by us; with
+ *  why, for the line. Only a busy word that is capacity (slot.ts busyIsCapacity) makes the target full. */
+export type SlotRead = { state: 'busy'; why: string; word: string } | { state: 'silent' | 'unreadable' | 'cannot-ask' | 'stopped'; why: string }
 
 /** The probe, bounded: a probe that has not answered after `ms` is aborted and counts as none.
  *  Answers null, or the transport's first line (`said`) and the outcome for the target's health. */
@@ -258,11 +272,15 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
     // A SLOT TARGET'S STATE, read again for this attempt: busy -> nothing is sent there
     if (t.slot !== undefined && d.admit !== undefined) {
       // the run's own abort ends the read (Ctrl-C)
-      const busy = await d.admit(t, d.signal).catch(() => 'the read was stopped')
+      const busy = await d.admit(t, d.signal).catch((): SlotRead => ({ state: 'stopped', why: 'the read was stopped' }))
       if (d.signal.aborted) return stop()
       if (busy !== null) {
-        // the read itself reported its outcome (start.ts askSlot)
-        d.out(`dvitest: target "${t.name}" has no free slot (${busy}) — ${next()}`)
+        // the read itself reported its outcome (start.ts askSlot); counted before the line, which says it
+        if (busy.state === 'busy' && busyIsCapacity(busy.word)) {
+          fullSkips++
+          d.slotFull?.(t.name)
+        }
+        d.out(`dvitest: target "${t.name}" has no free slot (${busy.why}) — ${next()}`)
         continue
       }
     }
@@ -427,6 +445,11 @@ export async function remoteRun(i: RemoteInput, d: RemoteDeps): Promise<Outcome>
         // the script names the slot broker's answer at the claim (script.ts): busy, or no answer
         const claim = res.code !== 125 ? null : notReady.startsWith(BROKER_SAYS) ? 'busy' : notReady.startsWith(BROKER_SILENT) ? 'silent' : notReady.startsWith(REASON.brokerUnreadable) ? 'unreadable' : null
         note({ kind: 'not-started', code: res.code, claim })
+        // TAKEN AT THE CLAIM (the state read said free, then the slot went): full, as at the read
+        if (claim === 'busy' && busyIsCapacity(claimBusyWord(notReady.slice(BROKER_SAYS.length)) ?? '')) {
+          fullSkips++
+          d.slotFull?.(t.name)
+        }
         const why =
           res.code === 125 ? (notReady === '' ? 'not ready' : `not ready: ${notReady}`) : res.code === 255 ? REASON.connectionFailed : res.code === 124 ? REASON.timedOut : `it ended with exit code ${res.code} before the run started`
         d.out(`dvitest: target "${t.name}" could not start the run (${why}) — ${next()}`)
