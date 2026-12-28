@@ -194,6 +194,13 @@ export function mapWord(word: string, localTop: string): string {
 
 const SHA = /^[0-9a-f]{40,64}$/
 
+/** ONE KEPT REF, the base of the last run (`refs/dvitest-base/<default branch>`): the run's own refs
+ *  go at its end, and a repository with no ref has nothing a push can build on, so the next push would
+ *  send the whole history again. Set here, not by the push: two pushes at once would want the same
+ *  ref's lock, and one would fail. A set that fails is no fault of the run. */
+const keepBase = (h: NonNullable<ScriptParts['history']>, git: string): string[] =>
+  h.base === null ? [] : [`${git} update-ref ${shellQuote(`refs/dvitest-base/${h.base.name}`)} ${h.base.sha} >/dev/null 2>&1`]
+
 /** The run's history refs go at the end (the EXIT trap), with `git` the program named so. */
 const refsGone = (git: string) => `${git} --git-dir="$G" update-ref -d "refs/dvitest/$RUN/head" >/dev/null 2>&1; ${git} --git-dir="$G" update-ref -d "refs/dvitest/$RUN/base" >/dev/null 2>&1`
 
@@ -266,6 +273,7 @@ function historyLines(h: NonNullable<ScriptParts['history']>, git: string, date:
     '[ -d "$G/objects" ] || notready "the history is not on the target"',
     // the run's refs go at the end; refs of runs older than a day at every start
     ...(trap ? [`trap '${refsGone(git)}' EXIT`] : []),
+    ...keepBase(h, `${git} --git-dir="$G"`),
     `old=$(( $(${date} +%s) - 86400 ))`,
     `${git} --git-dir="$G" for-each-ref --format='%(refname)' refs/dvitest/ 2>/dev/null | while read -r ref; do s=\${ref#refs/dvitest/}; s=\${s%%-*}; case $s in *[!0-9]*|'') continue ;; esac; [ "$((s / 1000))" -lt "$old" ] && ${git} --git-dir="$G" update-ref -d "$ref" >/dev/null 2>&1; done`,
     [
@@ -380,7 +388,8 @@ const wrapWord = (w: string): string => w.split('{run}').map((x) => shellQuote(x
 
 /** The steps in the wrap before the project's own: the run's folders, and its fresh `.git` (the
  *  run's history, objects from the git cache), each git call with hooks and fsmonitor off. Exit 2:
- *  the run folder cannot be written; 3: the tree has a .git already; 4: the temp folder (TMPDIR); 5: git. */
+ *  the run folder cannot be written; 3: the tree has a .git already; 4: the temp folder (TMPDIR); 5: git;
+ *  6: the wrap line does not show the git cache. */
 function prepStep(h: ScriptParts['history']): string {
   const q = shellQuote
   const git = 'git -c core.hooksPath=/dev/null -c core.fsmonitor=false'
@@ -389,6 +398,7 @@ function prepStep(h: ScriptParts['history']): string {
     if (!SHA.test(h.head) || (h.base !== null && !SHA.test(h.base.sha))) throw new Error('dvitest: a sha that cannot be passed on')
     lines.push(
       '{ [ -e .git ] || [ -L .git ]; } && exit 3',
+      '[ -d "$G/objects" ] || exit 6',
       `${git} -c init.defaultBranch=dvitest init -q${h.head.length === 64 ? ' --object-format=sha256' : ''} || exit 5`,
       `printf '%s\\n' "$G/objects" > .git/objects/info/alternates || exit 5`,
       // on a branch: HEAD names it, and the branch is the snapshot. DETACHED (CI checks out a sha):
@@ -561,6 +571,7 @@ function wrapScript(p: ScriptParts, wrapWords: readonly string[]): string {
   } else if (h !== null) L.push(`trap '${ERR_BACK}; trap "" PIPE; refsgone; cleanup' EXIT`)
   if (h !== null) {
     L.push(
+      ...keepBase(h, 'gitc'),
       `old=$(( $("$DVT_DATE" +%s) - 86400 ))`,
       `gitc for-each-ref --format='%(refname)' refs/dvitest/ 2>/dev/null | while read -r ref; do s=\${ref#refs/dvitest/}; s=\${s%%-*}; case $s in *[!0-9]*|'') continue ;; esac; [ "$((s / 1000))" -lt "$old" ] && gitc update-ref -d "$ref" >/dev/null 2>&1; done`,
     )
@@ -599,7 +610,7 @@ function wrapScript(p: ScriptParts, wrapWords: readonly string[]): string {
   // the tests, the result tar
   const steps: string[] = [
     `${insideSys} "$DVT_SH" -c ${q(prepStep(h))} dvitest-prep </dev/null; c=$?`,
-    `case $c in 0) ;; 2) notready 'cannot write in the run folder' ;; 3) notready 'the tree already has a .git (its history is set up fresh)' ;; 4) notready "cannot make the run's temp folder" ;; *) notready 'the history could not be set up' ;; esac`,
+    `case $c in 0) ;; 2) notready 'cannot write in the run folder' ;; 3) notready 'the tree already has a .git (its history is set up fresh)' ;; 4) notready "cannot make the run's temp folder" ;; 6) notready "the wrap line does not show the history copy ($G)" ;; *) notready 'the history could not be set up' ;; esac`,
   ]
   if (p.treeCheck === true) steps.push(`${insideSys} "$DVT_NODE" -e ${q(TREE_CHECK)} "$T" </dev/null; c=$?`, `[ "$c" = 0 ] || { [ "$c" = 125 ] || notready "the tree could not be checked (exit $c)"; halt; }`)
   if (p.requires.node !== undefined) {

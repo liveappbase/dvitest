@@ -74,8 +74,8 @@ import { mkdirSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { SYSTEM_PATH, shellQuote, stateProbe } from './script.js'
 import { scanOutbound } from './sendcheck.js'
-import { OWN_CONFIG, ownEnv, USER_GIT, USER_GIT_ENV, userConfigEnv, userEnv } from './store.js'
-import type { Target, Transport, TransportResult, TransportRun } from './types.js'
+import { OWN_CONFIG, ownEnv, UNUSED_DAYS, UNUSED_PER_RUN, USER_GIT, USER_GIT_ENV, userConfigEnv, userEnv } from './store.js'
+import { HISTORY_LAYOUT, type Target, type Transport, type TransportResult, type TransportRun } from './types.js'
 
 const sshWords = (t: Target): string[] => t.ssh ?? ['ssh']
 
@@ -289,9 +289,7 @@ const notReady = (r: TransportRun, why: string, code = 125): TransportResult => 
   return { code, stdout: Buffer.alloc(0) }
 }
 
-/** The layout of the history repository on a target: one written by an older dvitest (no
- *  layout file, or an older one) may hold commits that were never scanned, and is rebuilt. */
-export const HISTORY_LAYOUT = '3'
+export { HISTORY_LAYOUT }
 
 /** The system's folders the one ssh construction sets as PATH. Only this package's tests change it
  *  (a cell puts a folder of its own first); it is no setting. */
@@ -370,6 +368,22 @@ const rsyncBody = (): string => `cd "$HOME" || exit 125; unset BASH_ENV ENV; PAT
 /** The start of the line the setup says when a walled target's system folders lack a program. */
 const NO_SYSTEM_TOOL = 'dvitest-no-system-tool: '
 
+/** THE UNUSED COPIES GO, in the default folder of the history copies only (a `gitDir` is the user's
+ *  choice): a folder with a name and a layout file of dvitest's own, with no use for UNUSED_DAYS. Each
+ *  run makes the times of three folders new (the copy, its refs, the runs' refs; older releases the
+ *  last two), and EVERY one there must be old: a time that cannot be read keeps the copy. A few per
+ *  run, each renamed first, so no run finds half a copy; what a cut clean-up left goes with the next, and what a killed set-up left
+ *  goes when it is as old. */
+const HEX12 = '[0-9a-f]'.repeat(12)
+const UNUSED_GO = [
+  `i=0; for d in "\${G%/*}"/*-${HEX12}.git "\${G%/*}"/*-${HEX12}-v*.git; do [ -d "$d" ] && [ ! -L "$d" ] && [ "$d" != "$G" ] && [ -f "$d/dvitest-layout" ] || continue`,
+  `w=2; set -- "$d" "$d/refs"; [ -d "$d/refs/dvitest" ] && { w=3; set -- "$@" "$d/refs/dvitest"; }`,
+  `[ "$(( $(find "$@" -prune -type d -mtime +${UNUSED_DAYS - 1} 2>/dev/null | wc -l) ))" = "$w" ] || continue`,
+  `mv "$d" "$d.gone.$$" 2>/dev/null && rm -rf "$d.gone.$$"; i=$((i+1)); [ "$i" -lt ${UNUSED_PER_RUN} ] || break; done`,
+  `for d in "\${G%/*}"/*-${HEX12}.git.gone.* "\${G%/*}"/*-${HEX12}-v*.git.gone.*; do [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "$d"; done`,
+  `for d in "\${G%/*}"/*-${HEX12}-v*.git.new.*; do [ -d "$d" ] && [ ! -L "$d" ] && [ -n "$(find "$d" -prune -type d -mtime +${UNUSED_DAYS - 1} 2>/dev/null)" ] && rm -rf "$d"; done`,
+].join('; ')
+
 /** What a push from the store never does, whatever a config says: follow tags, sign, send push
  *  options, or push submodules. */
 const PUSH_CONFIG = ['-c', 'push.followTags=false', '-c', 'push.gpgSign=false', '-c', 'push.pushOption=', '-c', 'push.recurseSubmodules=no']
@@ -380,7 +394,7 @@ const PUSH_CONFIG = ['-c', 'push.followTags=false', '-c', 'push.gpgSign=false', 
 async function pushHistory(r: TransportRun, tools: string[], prepare = ''): Promise<TransportResult | null> {
   const t = r.target
   const check = walled(t) ? `m=; for p in ${tools.join(' ')}; do command -v "$p" >/dev/null 2>&1 || m="$m, $p"; done; [ -z "$m" ] || { echo "${NO_SYSTEM_TOOL}\${m#, }" >&2; exit 125; }; ` : ''
-  const g = shellQuote(r.gitDir)
+  const g = shellQuote(r.gitDir.replace(/(?<=.)\/+$/, ''))
   // THE OBJECT FORMAT of the history (a sha256 checkout pushes sha256 objects): the repository on
   // the target is made in it, and one of the other format is made again
   const sha256 = r.history !== null && r.history.head.length === 64
@@ -394,10 +408,19 @@ async function pushHistory(r: TransportRun, tools: string[], prepare = ''): Prom
       ...(r.history === null
         ? []
         : [`if [ -d "$G/objects" ] && [ "$(${TARGET_GIT} --git-dir="$G" rev-parse --show-object-format 2>/dev/null)" ${sha256 ? '!=' : '='} sha256 ]; then rm -rf "$G" || exit 125; fi`]),
-      // the layout file first: a run that comes at the same time never sees a repository without it
+      // MADE WHOLE BESIDE IT, then moved in: two runs may make the same copy at once (git cannot make one
+      // folder twice at the same time), and one that comes meanwhile never sees half of it. The one that comes
+      // second finds the folder there: its own (`mv` put it inside) goes. A FOLDER THAT IS THERE with no
+      // repository in it (the owner made it, a mount, a set-up that was killed) is filled in place: a
+      // run that loses to another one there tries again, and does nothing once the other's is there. The
+      // layout file comes by a rename: a run that read an empty one would take the copy for an old one
+      // TWICE: a run of another repository may take a copy away as unused until the touch below
+      // (the touch: the time of its last use, which that clean-up reads)
       // PRIVATE, whatever the umask: the folders up to it 0700, and `--shared=0600` makes every
       // folder a later push adds 0700 too
-      `[ -d "$G/objects" ] || ( umask 077 && mkdir -p "$G" && printf '%s\\n' ${HISTORY_LAYOUT} > "$G/dvitest-layout" && ${TARGET_GIT} init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$G" )`,
+      `copy() { [ -d "$G/objects" ] || e=$( { umask 077; mk() { printf '%s\\n' ${HISTORY_LAYOUT} > "$1/dvitest-layout.$$" && mv -f "$1/dvitest-layout.$$" "$1/dvitest-layout" && ${TARGET_GIT} init -q --bare --shared=0600${sha256 ? ' --object-format=sha256' : ''} "$1"; }; if [ -d "$G" ]; then k=0; until [ -d "$G/objects" ] || mk "$G"; do k=$((k+1)); [ "$k" -lt 5 ] || break; sleep 1; done; else N="$G.new.$$"; mkdir -p "$N" && mk "$N" && { [ -d "$G" ] || mv "$N" "$G"; }; rm -rf "$N" "$G/\${N##*/}"; fi; [ -d "$G/objects" ]; } 2>&1 ) || { printf '%s\\n' "\${e:-$G could not be made}" >&2; exit 125; }; touch -c "$G" 2>/dev/null; }; copy; copy`,
+      ...(t.gitDir === undefined ? [UNUSED_GO] : []),
+      ':',
     ].join('; '),
   )
   if (r.signal.aborted) return { code: 130, stdout: Buffer.alloc(0) }

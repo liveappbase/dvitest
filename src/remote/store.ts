@@ -1,4 +1,5 @@
-// THE HISTORY STORE: a bare repository dvitest owns, in its cache folder, one per checkout. The
+// THE HISTORY STORE: a bare repository dvitest owns, in its cache folder, one per clone (its
+// worktrees share it). The
 // history a target gets is pushed FROM HERE, never from the user's repository: a push from the
 // user's repository reads that repository and its config (its hooks, `push.followTags` and every
 // tag it would follow, `remote.*` and `url.*` rules, notes and replace refs, a credential helper,
@@ -42,9 +43,9 @@
 // be an ancestor of the remote sha by real parents (`isAncestor`).
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 /** The options of every git command dvitest runs in a repository it owns: no hook, no split
  *  index, no file-system monitor, no signing. */
@@ -145,8 +146,39 @@ export function objectFormat(top: string): 'sha1' | 'sha256' {
 
 const sanitize = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_').slice(0, 40) || '_'
 
+/** A history copy nothing used for this many days goes, here and on a target; at most so many at the
+ *  start of one run, so the first clean-up of a full folder holds no run up. */
+export const UNUSED_DAYS = 14
+export const UNUSED_PER_RUN = 5
+
+/** The stores no run used for UNUSED_DAYS go, each with its known-strings file; never `own`. Only a
+ *  folder named as `openStore` names one. A store's own time is its last use: every run makes a
+ *  folder in it (the index of its snapshot), an older release's too. Renamed first, so no run finds
+ *  half a store. A clean-up that fails is no fault of the run. */
+function unusedGo(cache: string, own: string): void {
+  const dir = join(cache, 'history')
+  const old = Date.now() - UNUSED_DAYS * 86_400_000
+  let n = 0
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const at = join(dir, e.name)
+    const name = /^(.+-[0-9a-f]{16})\.git(\.(?:gone\.|new-).+)?$/.exec(e.name)
+    if (!e.isDirectory() || at === own || name === null) continue
+    const gone = name[2]?.startsWith('.gone.') === true
+    try {
+      if (!gone && statSync(at).mtimeMs > old) continue
+      const to = gone ? at : `${at}.gone.${process.pid}`
+      if (!gone) renameSync(at, to)
+      if (name[2] === undefined) rmSync(join(cache, 'known', `${name[1]}.json`), { force: true })
+      rmSync(to, { recursive: true, force: true })
+    } catch {
+      continue // another run cleans up too, or it cannot be removed: the others still go
+    }
+    if (++n >= UNUSED_PER_RUN) return
+  }
+}
+
 /** The store of the checkout at `top`, under `cache`, made on first use (a bare repository of the
- *  same object format). One per checkout: named after the checkout's git folder. PRIVATE, whatever
+ *  same object format). ONE PER CLONE, which its worktrees share: named after the clone's git folder. PRIVATE, whatever
  *  the umask: `--shared=0600` makes git give every folder it adds 0700 and every file no group or
  *  other bit, and the store's own folder is closed again on every open (an older dvitest made it
  *  with the umask). */
@@ -155,12 +187,37 @@ export function openStore(cache: string, top: string): string {
   const dir = join(cache, 'history')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
-  const store = join(dir, `${sanitize(basename(top))}-${createHash('sha256').update(common).digest('hex').slice(0, 16)}.git`)
+  const store = join(dir, `${sanitize(basename(basename(common) === '.git' ? dirname(common) : common).replace(/\.git$/, ''))}-${createHash('sha256').update(common).digest('hex').slice(0, 16)}.git`)
   if (!existsSync(join(store, 'objects'))) {
     const format = objectFormat(top)
-    execFileSync('git', ['init', '-q', '--bare', '--shared=0600', ...(format === 'sha1' ? [] : [`--object-format=${format}`]), store], { env: ownEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
+    // MADE WHOLE BESIDE IT, then moved in: two runs may make it at once, and two `git init` of one
+    // folder fail each other
+    const init = (at: string) => execFileSync('git', ['init', '-q', '--bare', '--shared=0600', ...(format === 'sha1' ? [] : [`--object-format=${format}`]), at], { env: ownEnv(), stdio: ['ignore', 'ignore', 'pipe'] })
+    const made = mkdtempSync(`${store}.new-`)
+    try {
+      init(made)
+      renameSync(made, store)
+    } catch (e) {
+      // the other run's store is there: this one's goes. A folder with no repository in it (a set-up that
+      // was killed) is filled in place
+      if (!existsSync(store)) throw e
+      for (let k = 0; !existsSync(join(store, 'objects')); k++) {
+        try {
+          init(store)
+        } catch (e2) {
+          // another run fills it now
+          if (k >= 20) throw e2
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+        }
+      }
+    } finally {
+      rmSync(made, { recursive: true, force: true })
+    }
   }
   chmodSync(store, 0o700)
+  const now = new Date()
+  utimesSync(store, now, now)
+  unusedGo(cache, store)
   return store
 }
 
@@ -210,7 +267,19 @@ export function fetchRemote(store: string, top: string, remote: string): void {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-  ownGit(store, ['update-ref', 'refs/dvitest/remote', remote])
+  try {
+    ownGit(store, ['update-ref', 'refs/dvitest/remote', remote])
+  } catch {
+    // another run sets it now (its lock). The objects are here; the ref only makes the next pack small
+  }
+  // A SHARED STORE GETS A PACK PER NEW REMOTE SHA and the blobs of every run's snapshot: git's own
+  // collection, in the background, when it finds there are many (it keeps what is under 2 weeks old)
+  try {
+    // (no advice: a background collection writes it into gc.log, and git then starts none for a day)
+    ownGit(store, ['-c', 'advice.graftFileDeprecated=false', 'gc', '--auto', '--quiet'])
+  } catch {
+    /* another collection runs, or it could not: the store works as it is */
+  }
 }
 
 /** Is `base` an ancestor of `remote` (or `remote` itself) IN THE STORE, by real parents? The store
@@ -308,7 +377,17 @@ export function keepObjects(objects: string, store: string): void {
     const into = join(store, 'objects', fan)
     mkdirSync(into, { recursive: true, mode: 0o700 })
     for (const rest of readdirSync(join(objects, fan))) {
-      if (!existsSync(join(into, rest))) copyFileSync(join(objects, fan, rest), join(into, rest))
+      // one that is there is made new again: the collection takes a blob nothing holds once it is old
+      try {
+        const now = new Date()
+        utimesSync(join(into, rest), now, now)
+      } catch {
+        // WHOLE, OR NOT THERE: another worktree's run may send the same content now, and a killed one leaves
+        // no half object under its name (git's own name for a half one, which its collection removes)
+        const half = join(into, `tmp_obj_${process.pid}_${rest.slice(0, 12)}`)
+        copyFileSync(join(objects, fan, rest), half)
+        renameSync(half, join(into, rest))
+      }
     }
   }
 }
