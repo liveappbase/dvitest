@@ -187,7 +187,7 @@ describe('the manual route, a slot target, no ticket', () => {
     const t = heldTicket(q, 'r0.box-a.json', labelFor('r0', 'box-a'))
     expect(ranOn(await dispatch(opts, q, { deps: { admit: async () => null } }))).toEqual(['box-b'])
     t.release()
-    expect(ranOn(await dispatch(opts, q, { deps: { admit: async () => 'every slot is in use (2 of 2)' } }))).toEqual(['box-b'])
+    expect(ranOn(await dispatch(opts, q, { deps: { admit: async () => ({ state: 'busy' as const, why: 'every slot is in use (2 of 2)', word: 'full' }) } }))).toEqual(['box-b'])
     expect(ranOn(await dispatch(opts, q, { deps: { admit: async () => null } })), 'CONTROL: both free').toEqual(['box-a'])
   })
   it('no queue folder: the limited target is full (it cannot be counted), one line; box-b takes the run', async () => {

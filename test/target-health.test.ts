@@ -39,7 +39,7 @@ import { chmodSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { healthOf, notAnswering, noteHealth, parkKey, REASON, targetStates, type CheckOutcome } from '../src/remote/health.js'
-import { BROKER_SILENT, remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
+import { BROKER_SILENT, remoteRun, type RemoteDeps, type RemoteInput, type SlotRead } from '../src/remote/run.js'
 import type { Target, Transport, TransportRun } from '../src/remote/types.js'
 import { cleanupFixtures, tempDir } from './support/fixture.js'
 import { SLOT_OOM, SLOT_OVER_TIME, SLOT_UNSTOPPED } from '../src/remote/slot.js'
@@ -230,7 +230,7 @@ function playing(how: How): Transport {
 const SLOT: Target = { name: 'a', transport: 'rtest', host: HOST, slot: { socket: '/run/broker.sock', cpus: 2, memoryMiB: 1024 } }
 const B2: Target = { name: 'b', transport: 'rtest', host: 'box-b' }
 
-async function attempts(targets: Target[], how: Record<string, How>, o: { admit?: string | null; record?: RemoteDeps['health']; transport?: Transport; into?: string } = {}) {
+async function attempts(targets: Target[], how: Record<string, How>, o: { admit?: SlotRead | null; record?: RemoteDeps['health']; transport?: Transport; into?: string } = {}) {
   const health: [string, boolean, string | undefined][] = []
   const d: RemoteDeps = {
     out: () => {},

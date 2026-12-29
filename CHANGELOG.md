@@ -10,6 +10,7 @@
 - A history copy no run used for 14 days is removed, at most 5 at the start of a run: here, and in a target's default folder. This removes the copies per worktree that older versions left. A set `gitDir` is never cleaned.
 - Two runs that make the same copy at the same moment both work. Until now one of them could fail and run here instead.
 - The copy here is collected by git in the background when it holds many packs.
+- A run sent to slot targets that were all busy at the send (the route read a slot free, another run took it before this one's attempt or claim) now goes back into the wait while the queue's bound allows, as a run that found every limited target full does, instead of running here. A slot out of capacity counts as full: waiters or no free slot at the attempt's state read, or a claim answered `busy full`, `busy ci-waiting`, `busy held` or `busy starting`. Waiting does not change the other answers, so they do not count, and the run runs here as before: `off`, the claim's other busy words (`draining`, `no-scope`, `no-limits`, `unknown`, and any word this dvitest does not know), a broker that does not answer, an answer that cannot be read and a transport that cannot ask. The last target's line says "no target is left to try", and a slot target the wait then takes says `has a free slot` (was `is no longer parked`, or for a limited target `has room under its limit`).
 
 ## 0.2.11
 

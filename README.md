@@ -1096,7 +1096,15 @@ control socket in the abstract namespace is reachable from inside.
   cannot be read, or none: the target is busy for this run, exactly as a parked one is (another
   target, the local queue, the wait, which asks again at each re-check, or a `neverLocal` failure).
   Under `manual`, a busy `DVITEST_TARGET` runs here with one line. The state is a hint; the claim
-  is the decision. The route takes the targets IN ORDER and stops at the first that takes the run:
+  is the decision. AT THE SEND the state is read again: a slot out of CAPACITY there (waiters, or
+  no free slot), or at the claim (`busy full`, `ci-waiting`, `held` or `starting`), counts as FULL,
+  exactly as a limited target at its limit does: when every target the run was sent to was full,
+  the run goes back into the wait while the queue's bound allows, and a target whose slot frees
+  takes it (`target "box" has a free slot — this run goes there`). Waiting does not change the
+  other answers, so they are not full and the run runs here: the state's `off`, the claim's other busy words
+  (`off`, `draining`, `no-scope`, `no-limits`, `unknown`, and any word this dvitest does not
+  know), a broker that does not answer, an answer that cannot be read, or a transport that cannot
+  ask. The route takes the targets IN ORDER and stops at the first that takes the run:
   a later target is asked nothing (it is asked only when the ones before it fail before the run
   starts). The `policy` is asked once for each target in a run, before anything is asked of the
   target; a target it refuses is LEFT OUT of the route (neither free nor busy: never asked over its
@@ -1167,9 +1175,10 @@ busy; a `claim` answer over 256 bytes is no answer. A Ctrl-C here ends a `state`
 with the same id. The busy words are `full`, `ci-waiting`, `off`, `no-scope` (the claim is not from
 the run's scope), `no-limits` (the scope's cpu or memory limit is unset or above the slot), `held`
 (a lease for that id still holds a slot), `draining`, `starting` (the broker has just started and
-has not yet read CI's demand) and `unknown`; dvitest treats each the same. A granted
-lease lasts while the scope `dvt-<id>.scope` has a process: the broker frees the slot when it is
-empty, never on a timer.
+has not yet read CI's demand) and `unknown`; each makes the target not ready, and only `full`,
+`ci-waiting`, `held` and `starting` count as a full target at the send (the slot admission,
+above). A granted lease lasts while the scope `dvt-<id>.scope` has a process: the broker frees the
+slot when it is empty, never on a timer.
 
 ### Failures
 

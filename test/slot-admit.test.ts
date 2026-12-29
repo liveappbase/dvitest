@@ -71,6 +71,11 @@
 //   cut (its re-check interval) leave it as it was; RH5 free at the route, then an answer that cannot
 //   be read at the read before the attempt replaces a seeded ok; RH6 a wait read that is not cut
 //   and gets an answer that cannot be read replaces a seeded ok.
+// - BUSY AT THE SEND (the route read the slot free, the attempt reads it taken): with time left in the
+//   bound the run waits again, reads the state again and is sent once it frees, with the line "has a
+//   free slot" (not "no longer parked"; for a limited target too, not "has room under its limit") and
+//   never "running here". CONTROLS: a broker that does not answer at the send is not full (no wait,
+//   nothing sent); busy with the bound spent: no wait, "stays here", and the skip line says "running here".
 import { execFile } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -79,7 +84,7 @@ import { REMOTE_FEATURES } from '../src/index.js'
 import { QueueRun } from '../src/plugin.js'
 import { checkRemoteOptions } from '../src/remote/config.js'
 import { readMachineFile } from '../src/remote/machine.js'
-import { chooseRoute, type RouteDeps, type RunShape } from '../src/remote/route.js'
+import { chooseRoute, MACHINE_LIMITS, type RouteDeps, type RunShape } from '../src/remote/route.js'
 import { noteHealth, park, parkKey, targetStates } from '../src/remote/health.js'
 import { parseSlotState, SLOT_STATE_CLIENT, slotBusy } from '../src/remote/slot.js'
 import { routeStart, type RouteSeams } from '../src/remote/start.js'
@@ -527,7 +532,7 @@ describe('routeStart end to end: the state is read over the transport', () => {
     vi.spyOn(process.stderr, 'write').mockImplementation(((c: string | Uint8Array, ...rest: never[]) => (lines.push(String(c)), write(c, ...rest))) as never)
     const journal = join(queue, 'admits.jsonl')
     const rows = () => (existsSync(journal) ? readFileSync(journal, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
-    return { start: (seams?: RouteSeams) => routeStart(vitest as never, opts, run, seams), sent, scripts, probes, lines, rows, run, vitest }
+    return { start: (seams?: RouteSeams) => routeStart(vitest as never, opts, run, seams), sent, scripts, probes, lines, rows, run, vitest, opts }
   }
 
   it('DVITEST_TARGET names a slot target whose state has waiters 1: not sent, the line says why', async () => {
@@ -1188,6 +1193,86 @@ describe('routeStart end to end: the state is read over the transport', () => {
     await p.then(() => null, () => null)
     expect(Date.now() - t0, 'ended at the close').toBeLessThan(1500)
     expect(s.sent).toEqual([])
+  })
+  // A RUN THE ROUTE SENT AT ONCE that finds the slot taken at the send: the broker answers the nth
+  // `state` request with seq[n-1] (the last repeats), set as the request is logged, before the
+  // answer: so the route reads it free, the attempt reads it as `seq[1]`, and the wait reads the rest
+  const sequence = (seq: string[]) => {
+    b.answers.state = seq[0]!
+    const push = b.requests.push.bind(b.requests)
+    b.requests.push = (...x) => {
+      const k = push(...x)
+      b.answers.state = seq[Math.min(k - 1, seq.length - 1)]!
+      return k
+    }
+    return () => {
+      b.requests.push = push
+    }
+  }
+  const FREE = 'in_use=0 waiters=0 dvitest_in_use=0 limit=1'
+  const TAKEN = 'in_use=1 waiters=0 dvitest_in_use=0 limit=1'
+  it('busy at the send, with time left: the run waits again, reads the state again, and is sent once the slot frees', async () => {
+    const s = setup({ route: 'auto', requires: { traits: ['gpu'] } } as Partial<RemoteOptions>, { traits: ['gpu'] })
+    // the bound counts from the route's decision, and each state read starts a node: room for three reads
+    s.opts.queue.maxWaitMs = 15_000
+    const stop = sequence([FREE, TAKEN, TAKEN, FREE])
+    try {
+      await s.start()
+    } finally {
+      stop()
+    }
+    expect(s.sent).toEqual(['box'])
+    expect(b.requests.filter((r) => r.line === 'state').length, 'the state was asked again in the wait').toBeGreaterThan(2)
+    const out = s.lines.join('')
+    expect(out).toContain('dvitest: target "box" has no free slot (every slot is in use (1 of 1)) — no target is left to try')
+    expect(out).toContain('dvitest: target "box" has a free slot — this run goes there')
+    expect(out, 'a run that waits again never says it runs here').not.toMatch(/running here/)
+    s.run.close()
+  })
+  it('CONTROL: the broker does not answer at the send: not full, so the run does not wait for the target, and nothing is sent', async () => {
+    const s = setup({ route: 'auto', requires: { traits: ['gpu'] } } as Partial<RemoteOptions>, { traits: ['gpu'] })
+    const stop = sequence([FREE, '', FREE])
+    try {
+      await s.start().catch(() => {})
+    } finally {
+      stop()
+    }
+    expect(s.sent).toEqual([])
+    expect(b.requests.filter((r) => r.line === 'state').length, 'no wait read').toBe(2)
+    expect(s.lines.join('')).toMatch(/dvitest: target "box" has no free slot \(the slot broker did not answer[^)]*\)\) — running here/)
+    s.run.close()
+  })
+  it('CONTROL: busy at the send with the wait\'s bound spent: the run does not wait again, and nothing is sent', async () => {
+    const s = setup({ route: 'auto', requires: { traits: ['gpu'] } } as Partial<RemoteOptions>, { traits: ['gpu'] })
+    // a bound of 1 ms is spent by the time of the send
+    s.opts.queue.maxWaitMs = 1
+    const stop = sequence([FREE, TAKEN, FREE])
+    try {
+      await s.start().catch(() => {})
+    } finally {
+      stop()
+    }
+    expect(s.sent).toEqual([])
+    expect(b.requests.filter((r) => r.line === 'state').length, 'no wait read').toBe(2)
+    expect(s.lines.join('')).toContain('dvitest: this run stays here — no target could start the run')
+    expect(s.lines.join(''), 'the skip line does not promise a wait').toContain('dvitest: target "box" has no free slot (every slot is in use (1 of 1)) — running here')
+    s.run.close()
+  })
+  it('a LIMITED slot target whose slot was taken at the send: the wait takes it once the slot frees and says "has a free slot", not "has room under its limit"', async () => {
+    const s = setup({ route: 'auto', requires: { traits: ['gpu'] } } as Partial<RemoteOptions>, { traits: ['gpu'] })
+    Object.defineProperty(s.opts, MACHINE_LIMITS, { value: Object.freeze({ box: 2 }), enumerable: true })
+    s.opts.queue.maxWaitMs = 15_000
+    const stop = sequence([FREE, TAKEN, TAKEN, FREE])
+    try {
+      await s.start()
+    } finally {
+      stop()
+    }
+    expect(s.sent).toEqual(['box'])
+    const out = s.lines.join('')
+    expect(out).toContain('dvitest: target "box" has a free slot — this run goes there')
+    expect(out).not.toContain('has room under its limit')
+    s.run.close()
   })
   it('CONTROL: still busy at the bound -> the start fails with the never-runs-here line', async () => {
     b.answers.state = 'in_use=3 waiters=0 dvitest_in_use=0 limit=3'

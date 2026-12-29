@@ -44,7 +44,7 @@ import { providersNotSet, targetEnv } from './config.js'
 import { gitInfo, gitRefusal } from './git.js'
 import { ANSWER_MS, cacheDir, park, parkedUntil, parkKey, recordHealth, type CheckOutcome } from './health.js'
 import { chooseRoute, limitOf, namedTargetError, nowhereLine, routeCanSend, WAIT_ON, type RouteChoice, type RunShape } from './route.js'
-import { BROKER_SILENT, remoteRun, type Asked } from './run.js'
+import { BROKER_SILENT, remoteRun, type Asked, type SlotRead } from './run.js'
 import { LEASE_MAX_MIN, slotAnswer } from './slot.js'
 import { targetCommand, targetScript } from './script.js'
 import { listSend, scanOutbound, scanStaged, scanValues, stageSend, writeSent, type SendList, type SendSet } from './sendcheck.js'
@@ -485,6 +485,12 @@ function within<T>(p: Promise<T>, signal: AbortSignal, ms: number): Promise<T | 
 /** A slot target's broker state, through its transport (`slotState`), bounded by `answerMs`: why
  *  the target is busy for this run, or null when it may be claimed. A target with no slot: null. */
 async function askSlot(t: Target, answerMs: number, outer?: AbortSignal, o: { note?: (c: CheckOutcome) => void; cut?: boolean } = {}): Promise<string | null> {
+  return (await readSlot(t, answerMs, outer, o))?.why ?? null
+}
+
+/** The same read, with what it found (run.ts SlotRead): the attempt counts only a busy broker as a
+ *  full target. */
+async function readSlot(t: Target, answerMs: number, outer?: AbortSignal, o: { note?: (c: CheckOutcome) => void; cut?: boolean } = {}): Promise<SlotRead | null> {
   if (t.slot === undefined) return null
   // EVERY READ reports its outcome for the target's health (health.ts healthOf); `cut`: the bound
   // is the caller's own (the wait's interval), so a read that reaches it was stopped by us
@@ -492,7 +498,7 @@ async function askSlot(t: Target, answerMs: number, outer?: AbortSignal, o: { no
   const tr = transportFor(t)
   if (tr.slotState === undefined) {
     note('cannot-ask')
-    return `its transport (${tr.name}) cannot ask a slot broker`
+    return { state: 'cannot-ask', why: `its transport (${tr.name}) cannot ask a slot broker` }
   }
   let timedOut = false
   const ctl = new AbortController()
@@ -511,11 +517,12 @@ async function askSlot(t: Target, answerMs: number, outer?: AbortSignal, o: { no
     ])
     const a = slotAnswer(line)
     note(a.state)
-    return a.state === 'free' ? null : a.why
+    return a.state === 'free' ? null : a
   } catch (e) {
     // stopped by us (a close, a Ctrl-C, the wait's own interval), or no answer from the broker
-    note(outer?.aborted === true || (timedOut && o.cut === true) ? 'stopped' : 'silent')
-    return `${BROKER_SILENT} (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`
+    const stopped = outer?.aborted === true || (timedOut && o.cut === true)
+    note(stopped ? 'stopped' : 'silent')
+    return { state: stopped ? 'stopped' : 'silent', why: `${BROKER_SILENT} (${e instanceof Error ? e.message.split('\n')[0] : String(e)})` }
   } finally {
     clearTimeout(timer)
     outer?.removeEventListener('abort', onAbort)
@@ -867,6 +874,8 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
   // target the wait picks, as ever)
   let recheck: Target[] | null = null
   const refusedSeen = new Set<string>()
+  // the slot targets the last send found out of capacity (run.ts slotFull), for the wait's line
+  const slotFullAtSend = new Set<string>()
   // whether a run whose every target is full at the send waits again: its bound is not spent
   const mayWaitAgain = () => waitOn !== null && w.dir !== null && now() - (boundFrom ?? routedAt) < w.boundMs
   let again = false
@@ -973,9 +982,12 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
         run.keepHere('files changed while waiting')
         return here(`its test files changed while it waited (${before.length} before, ${fresh.length} now)`)
       }
-      // A LIMIT IS NO PARK: a target the wait took because its limit has room says so
-      const took = waited.targets[0]!.name
-      say(`dvitest: target "${took}" ${parkedAtStart.has(took) || !(auto && limitOf(opts, took) !== undefined) ? 'is no longer parked' : 'has room under its limit'} — this run goes there`)
+      // A LIMIT IS NO PARK, AND NOR IS A BUSY SLOT: a target the wait took because its limit has room,
+      // or because its broker now has a free slot, says so; only a parked one is "no longer parked".
+      // After a send, why it was full there decides (a limited slot target can be full either way)
+      const took = waited.targets[0]!
+      const why = parkedAtStart.has(took.name) ? 'is no longer parked' : slotFullAtSend.has(took.name) ? 'has a free slot' : auto && limitOf(opts, took.name) !== undefined ? 'has room under its limit' : took.slot !== undefined ? 'has a free slot' : 'is no longer parked'
+      say(`dvitest: target "${took.name}" ${why} — this run goes there`)
       choice = { kind: 'remote' as const, targets: waited.targets }
     }
     if (choice.kind === 'local') {
@@ -1133,6 +1145,7 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
       try {
         // DECIDED BEFORE THE SEND, for the line the send says; a bound spent during the send keeps the run here (checked again below)
         again = mayWaitAgain()
+        slotFullAtSend.clear()
         outcome = await remoteRun(
           {
             opts,
@@ -1164,10 +1177,11 @@ async function routeOnce(vitest: VitestLike, opts: RemoteOptions & Record<string
             isParked,
             park: (name, until) => park(cache, keyOf(name), until),
             health: (name, o) => healthNote(name)(o),
-            admit: (t, signal) => askSlot(t, answerMs, signal, { note: healthNote(t.name) }),
+            admit: (t, signal) => readSlot(t, answerMs, signal, { note: healthNote(t.name) }),
             now: Date.now,
             signal: ctl.signal,
             limitNote: (target, why, said, folder) => limits.note(target, why, 'dispatch', said, folder),
+            slotFull: (target) => slotFullAtSend.add(target),
             rewait: again,
             ...(seams.limitLockMs === undefined ? {} : { limitLockMs: seams.limitLockMs }),
           },

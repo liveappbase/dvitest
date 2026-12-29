@@ -14,6 +14,12 @@
 // - EVERY ATTEMPT ON A SLOT TARGET (the first, a fallback, the re-admission) reads its state first
 //   (`admit`): busy -> no run there, one line; CONTROL free -> sent; a target with no slot: never
 //   asked. A Ctrl-C while that read is out stops the run at once, nothing sent.
+// - A BROKER OUT OF CAPACITY IS A FULL TARGET (`rewait`): every slot target with no free slot or CI
+//   jobs waiting at its state read, or a claim answered `busy full|ci-waiting|held|starting` ->
+//   `full`, and the last line says "no target is left to try". CONTROLS, from askSlot's real answers
+//   and the script's claim line: one off, silent, unreadable, cannot-ask or stopped read, a claim
+//   answered `busy off|draining|no-scope|no-limits|unknown` or a word not known, or a claim the
+//   broker did not answer -> not full, "running here".
 // - THE TARGET ROLE says `dvitest: failed <run>` for a failed test case, module or suite (its reporter
 //   hooks; in a real run, a file whose import fails); CONTROL: a passed one, or a green run: nothing.
 // - `slot-unstopped` (the target could not show the run's scope empty): one line, the target parked
@@ -29,7 +35,9 @@
 //   refused: RED for the refusal, no memory verdict, not parked.
 import { afterAll, describe, expect, it } from 'vitest'
 import { sayFailed, targetSayers } from '../src/plugin.js'
-import { remoteRun, type RemoteDeps, type RemoteInput } from '../src/remote/run.js'
+import { BROKER_SAYS } from '../src/remote/health.js'
+import { BROKER_SILENT, remoteRun, type RemoteDeps, type RemoteInput, type SlotRead } from '../src/remote/run.js'
+import { busyIsCapacity, slotAnswer } from '../src/remote/slot.js'
 import type { Target, Transport, TransportRun } from '../src/remote/types.js'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -188,7 +196,7 @@ describe('every attempt on a slot target reads its state first', () => {
     const log: string[] = []
     const lines: string[] = []
     const seen: string[] = []
-    const r = await remoteRun(input([OTHER, BOX]), deps(fake([NOTREADY], log), lines, [], async (t) => (seen.push(t.name), '1 CI job waits for a slot')))
+    const r = await remoteRun(input([OTHER, BOX]), deps(fake([NOTREADY], log), lines, [], async (t) => (seen.push(t.name), { state: 'busy' as const, why: '1 CI job waits for a slot', word: 'ci-waiting' })))
     expect(log).toEqual(['run other'])
     expect(seen).toEqual(['box'])
     expect(lines).toContain('dvitest: target "box" has no free slot (1 CI job waits for a slot) — running here')
@@ -203,7 +211,7 @@ describe('every attempt on a slot target reads its state first', () => {
   it('the re-admission after the lease bound reads the state again: waiters -> no second run', async () => {
     const log: string[] = []
     let n = 0
-    const r = await remoteRun(input([BOX]), deps(fake([{ code: 137, stdout: stopped({ 'slot-over-time': '90\n' }) }], log), [], [], async () => (n++ === 0 ? null : '2 CI jobs wait for a slot')))
+    const r = await remoteRun(input([BOX]), deps(fake([{ code: 137, stdout: stopped({ 'slot-over-time': '90\n' }) }], log), [], [], async () => (n++ === 0 ? null : { state: 'busy' as const, why: '2 CI jobs wait for a slot', word: 'ci-waiting' })))
     expect(n).toBe(2)
     expect(log).toEqual(['run box'])
     expect(r).toMatchObject({ kind: 'local' })
@@ -232,6 +240,97 @@ describe('the target role says a failed test once', () => {
     sayFailed('skipped', { DVITEST_ROLE: 'target', DVITEST_RUN: 'r9' }, (l) => out.push(l), {})
     sayFailed('failed', { DVITEST_RUN: 'r9' }, (l) => out.push(l), {})
     expect(out).toEqual([])
+  })
+})
+
+describe('a slot target whose broker is out of CAPACITY at the send counts as full, so the run may wait again', () => {
+  const BOX2: Target = { name: 'box2', transport: 'ssh', host: 'example-host-3', slot: SLOT }
+  // THE REAL ANSWERS: each read below is what askSlot gives for a real broker line (slot.ts
+  // slotAnswer), for a transport that cannot ask, and for a read stopped by us
+  const read = (line: string | null): SlotRead | null => {
+    const a = slotAnswer(line)
+    return a.state === 'free' ? null : a
+  }
+  const FULL = read('in_use=2 waiters=0 dvitest_in_use=0 limit=2')
+  const WAITERS = read('in_use=1 waiters=1 dvitest_in_use=0 limit=2')
+  const OFF = read('off')
+  const SILENT = read(null)
+  const UNREADABLE = read('no such answer')
+  const CANNOT: SlotRead = { state: 'cannot-ask', why: 'its transport (fake) cannot ask a slot broker' }
+  const STOPPED: SlotRead = { state: 'stopped', why: `${BROKER_SILENT} (stopped)` }
+  const byTarget = (m: Record<string, SlotRead | null>) => async (t: Target) => m[t.name] ?? null
+  const rewaitDeps = (t: Transport, lines: string[], admit: RemoteDeps['admit']): RemoteDeps => ({ ...deps(t, lines, [], admit), rewait: true })
+  // the claim's answer as the script prints it (script.ts: `notready "${BROKER_SAYS} $a"`)
+  const claimSays = (answer: string) => ({ code: 125, stdout: Buffer.alloc(0), before: true, said: `dvitest: target not ready: ${BROKER_SAYS} ${answer}\n` })
+  it('every slot in use at one, CI jobs waiting at the other: full, and the last line says no target is left to try', async () => {
+    const log: string[] = []
+    const lines: string[] = []
+    const r = await remoteRun(input([BOX, BOX2]), rewaitDeps(fake([{ code: 0, stdout: whole('0\n') }], log), lines, byTarget({ box: FULL, box2: WAITERS })))
+    expect(log).toEqual([])
+    expect(r).toEqual({ kind: 'local', reason: 'no target could start the run', full: true })
+    expect(lines).toContain('dvitest: target "box2" has no free slot (1 CI job waits for a slot) — no target is left to try')
+  })
+  for (const [name, other] of [
+    ['off (its slots are switched off: they do not free)', OFF],
+    ['silent', SILENT],
+    ['unreadable', UNREADABLE],
+    ['cannot-ask', CANNOT],
+    ['stopped', STOPPED],
+  ] as const) {
+    it(`CONTROL: one in use, one ${name}: not full, the last line says running here`, async () => {
+      const lines: string[] = []
+      const r = await remoteRun(input([BOX, BOX2]), rewaitDeps(fake([{ code: 0, stdout: whole('0\n') }], []), lines, byTarget({ box: FULL, box2: other })))
+      expect(r).toEqual({ kind: 'local', reason: 'no target could start the run' })
+      expect(lines.at(-1)).toMatch(/^dvitest: target "box2" has no free slot \(.*\) — running here$/)
+    })
+  }
+  for (const word of ['full', 'ci-waiting', 'held', 'starting']) {
+    it(`one in use at the state read, the other answers the claim \`busy ${word}\`: full`, async () => {
+      const log: string[] = []
+      const lines: string[] = []
+      const r = await remoteRun(input([BOX, BOX2]), rewaitDeps(fake([claimSays(`busy ${word}`)], log), lines, byTarget({ box: FULL, box2: null })))
+      expect(log).toEqual(['run box2'])
+      expect(r).toEqual({ kind: 'local', reason: 'no target could start the run', full: true })
+      expect(lines.at(-1)).toMatch(/— no target is left to try$/)
+    })
+  }
+  for (const word of ['off', 'draining', 'no-scope', 'no-limits', 'unknown', 'some-future-word']) {
+    it(`CONTROL: the claim answers \`busy ${word}\` (no slot frees for it by waiting): not full, running here`, async () => {
+      const lines: string[] = []
+      const r = await remoteRun(input([BOX, BOX2]), rewaitDeps(fake([claimSays(`busy ${word}`)], []), lines, byTarget({ box: FULL, box2: null })))
+      expect(r).toEqual({ kind: 'local', reason: 'no target could start the run' })
+      expect(lines.at(-1)).toMatch(/— running here$/)
+    })
+  }
+  it('a claim answered `busy full` reports that target as out of capacity (slotFull); CONTROL `busy no-limits`: not reported', async () => {
+    for (const [word, want] of [
+      ['full', ['box2']],
+      ['no-limits', []],
+    ] as const) {
+      const seen: string[] = []
+      const d = { ...rewaitDeps(fake([claimSays(`busy ${word}`)], []), [], byTarget({ box: null, box2: null })), slotFull: (n: string) => void seen.push(n) }
+      await remoteRun(input([BOX2]), d)
+      expect(seen, word).toEqual(want)
+    }
+  })
+  it('CONTROL: the claim refused because the broker did not answer: not full', async () => {
+    const lines: string[] = []
+    const claimSilent = { code: 125, stdout: Buffer.alloc(0), before: true, said: `dvitest: target not ready: ${BROKER_SILENT} (no answer)\n` }
+    const r = await remoteRun(input([BOX, BOX2]), rewaitDeps(fake([claimSilent], []), lines, byTarget({ box: FULL, box2: null })))
+    expect(r).toEqual({ kind: 'local', reason: 'no target could start the run' })
+    expect(lines.at(-1)).toMatch(/— running here$/)
+  })
+})
+
+describe("the broker's busy words: only capacity frees by waiting", () => {
+  it('full, ci-waiting, held and starting are capacity; off, draining, no-scope, no-limits, unknown and a word not known are not', () => {
+    expect(['full', 'ci-waiting', 'held', 'starting'].map(busyIsCapacity)).toEqual([true, true, true, true])
+    expect(['off', 'draining', 'no-scope', 'no-limits', 'unknown', 'some-future-word', '', 'FULL'].map(busyIsCapacity)).toEqual([false, false, false, false, false, false, false, false])
+  })
+  it('the state read names its busy word: no free slot is full, waiters are ci-waiting, off is off', () => {
+    expect(slotAnswer('in_use=2 waiters=0 dvitest_in_use=0 limit=2')).toMatchObject({ state: 'busy', word: 'full' })
+    expect(slotAnswer('in_use=1 waiters=1 dvitest_in_use=0 limit=2')).toMatchObject({ state: 'busy', word: 'ci-waiting' })
+    expect(slotAnswer('off')).toMatchObject({ state: 'busy', word: 'off' })
   })
 })
 
