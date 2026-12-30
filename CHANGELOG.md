@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.13
+
+### Remote
+
+- A doc file named like a secret is no longer stopped by its name alone. The three wildcard name rules (`credentials*`, `*secret*`, `*token*`) stopped every doc about secrets or tokens, whatever it held. A doc file now gets the full content scan instead, as any file with no name hit. A doc file is a regular file whose name has one extension, a doc one (`.md`, `.mdx`, `.rst`, `.adoc`, any case), that no other name rule meets in any case, and whose bytes are valid UTF-8 with no NUL byte. So `credentials.json.md`, `secrets.env.md`, `.env.md`, a UTF-16 or binary doc and a link named like a doc are still stopped by their names. Every exact rule and every other extension are unchanged.
+- The risk this takes: a secret in a shape no pattern knows (in backticks, in a table cell) in a doc named like `token-rotation.md` now leaves, as it does from a doc with any other name.
+- `secretMatchHashes(bytes)`, from the main export, gives the hashes of every string in a file that the send check reads as a credential, sorted and each once, for a check of your own (a lint of your test files, for example). It returns hashes only, never a value: the lowercase hex sha256 of the UTF-8 of each matched string as it was decoded. Compare it only with another `secretMatchHashes` result.
+
 ## 0.2.12
 
 ### Remote
