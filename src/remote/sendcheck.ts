@@ -20,8 +20,17 @@
 // blob, and the raw copy is what leaves. A CRLF checkout of a fixture is scanned, and its matches
 // are known. ONE NAMED EXEMPTION: a VERIFIED Git LFS pointer — the base blob is a pointer (spec v1)
 // whose oid is the sha256 of the raw bytes and whose size is theirs — is the remote's own object,
-// and is not scanned; nothing else is. A file with a credential-like NAME keeps the run here. Its
-// CONTENT is read whole and EVERY match of every pattern is checked: a matched string that is
+// and is not scanned; nothing else is. A file with a credential-like NAME keeps the run here, and
+// its bytes get no PATTERN scan (they are still read, to stage them). The name rules read the
+// basename only: a folder's name does not count. ONE NARROW CASE: a doc file does not meet the three
+// wildcard rules (`credentials*`, `*secret*`, `*token*`) and gets the pattern scan, as any file with
+// no name hit does. A doc file is a REGULAR file (a link keeps every rule) whose name has ONE
+// extension, a doc one (`.md`, `.mdx`, `.rst`, `.adoc`, any case: `credentials.json.md` is not one),
+// that no other name rule meets in any case (`ID_RSA-token.MD` is not one), and whose bytes are
+// valid UTF-8 and hold no NUL byte (one over the size limit is a finding before it is read). THE
+// RISK, ACCEPTED: a value in a shape no pattern knows (in backticks, in a table cell) in such a doc
+// now leaves, as it already did from a doc with any other name. The CONTENT of every other file is
+// read whole, and EVERY match of every pattern is checked: a matched string that is
 // KNOWN (in some blob reachable from the remote ref: known.ts, sha256 hashes only) is shared
 // already; a NEW one keeps the run here. When a filter makes the stored blob differ from the raw
 // bytes, the stored blob (which goes as history) is scanned too. The line names the file and the
@@ -139,6 +148,33 @@ export const DENY_NAMES: readonly [string, RegExp][] = [
   ['*secret*', /secret/i],
   ['*token*', /token/i],
 ]
+
+/** THE WILDCARD NAME RULES a doc file (`docName`, `isText`) does not meet: a doc ABOUT secrets or
+ *  tokens is common, and gets the pattern scan instead. Every other rule meets it as any file. */
+const DOC_NAME_RULES: ReadonlySet<string> = new Set(['credentials*', '*secret*', '*token*'])
+
+/** A doc name: ONE extension, a doc one (any case). `credentials.json.md` is not one. */
+const DOC_FILE = /^[^.]+\.(md|mdx|rst|adoc)$/i
+
+/** The other name rules, in any case: a doc name one of them meets (`ID_RSA-token.MD`) keeps the
+ *  wildcard rules. The rules themselves still match as they are written. */
+const OTHER_NAMES_ANY_CASE: readonly RegExp[] = DENY_NAMES.filter(([label]) => !DOC_NAME_RULES.has(label)).map(([, re]) => new RegExp(re.source, re.flags.includes('i') ? re.flags : `${re.flags}i`))
+
+/** May the wildcard rules pass the file named `name` (its bytes decide too: `isText`)? */
+const docName = (name: string): boolean => DOC_FILE.test(name) && !OTHER_NAMES_ANY_CASE.some((re) => re.test(name))
+
+const UTF8 = new TextDecoder('utf-8', { fatal: true })
+
+/** Text, as a doc is: no NUL byte (so no UTF-16), and valid UTF-8. */
+function isText(buf: Buffer): boolean {
+  if (buf.includes(0)) return false
+  try {
+    UTF8.decode(buf)
+    return true
+  } catch {
+    return false
+  }
+}
 
 /** Content that is a credential by its shape. */
 export const SECRET_PATTERNS: readonly [string, RegExp][] = [
@@ -378,6 +414,15 @@ function* hashesOf(buf: Buffer): Generator<string> {
   for (const set of matchesOf(buf).values()) yield* set
 }
 
+/** THE SEND CHECK'S MATCHER, for a check of your own: the hashes of every string in `bytes` that
+ *  looks like a credential, every pattern and every reading (latin1, UTF-16), exactly as the send
+ *  check finds them. Sorted, each once. Hashes only, never a value. EACH IS the lowercase hex sha256
+ *  of the UTF-8 encoding of the matched string AS DECODED (latin1 or UTF-16), not of the raw bytes:
+ *  compare it only with another `secretMatchHashes` result (the send check compares the same). */
+export function secretMatchHashes(bytes: Buffer): string[] {
+  return [...new Set(hashesOf(bytes))].sort()
+}
+
 /** One staged copy as git keeps it: its mode, and the id of its blob. */
 interface Entry {
   rel: string
@@ -531,15 +576,22 @@ function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, st
 type Scanned = { rel: string; rule: string } | { rel: string; matches: Map<string, Set<string>> }
 
 function scanOne(rel: string, root: string, store: string, objects: string, storedId: string | undefined): Scanned {
-  const byName = DENY_NAMES.find(([, re]) => re.test(basename(rel)))
+  const name = basename(rel)
+  const doc = docName(name)
+  const byName = DENY_NAMES.find(([label, re]) => re.test(name) && !(doc && DOC_NAME_RULES.has(label)))
   if (byName !== undefined) return { rel, rule: `name: ${byName[0]}` }
+  // the wildcard rule a doc name meets: it still applies to a link, and to bytes that are not text
+  const wildcard = doc ? DENY_NAMES.find(([label, re]) => DOC_NAME_RULES.has(label) && re.test(name))?.[0] : undefined
   const path = join(root, rel)
   try {
     const st = lstatSync(path)
+    if (wildcard !== undefined && !st.isFile()) return { rel, rule: `name: ${wildcard}` }
     if (st.isSymbolicLink()) return { rel, matches: matchesOf(Buffer.from(readlinkSync(path, 'buffer'))) }
     if (!st.isFile()) return { rel, matches: new Map() }
     if (st.size > SCAN_MAX_BYTES) return { rel, rule: `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` }
-    const matches = matchesOf(readAll(path, st.size))
+    const bytes = readAll(path, st.size)
+    if (wildcard !== undefined && !isText(bytes)) return { rel, rule: `name: ${wildcard}` }
+    const matches = matchesOf(bytes)
     if (storedId !== undefined) {
       // the blob that is sent as history is the stored form: it is read too
       // it is in the run's own folder, or the store's (the base's own)
