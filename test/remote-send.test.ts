@@ -36,12 +36,29 @@
 //   names it. Nothing reaches the target in each. CONTROLS: an lfs file whose committed blob is a
 //   verified pointer to its working bytes goes, and the bytes arrive; a full clone of the same
 //   history goes.
+// - DOC NAMES, at function level (prepareSend): a REGULAR doc file (.md .mdx .rst .adoc, any case)
+//   does not meet the wildcard name rules (credentials*, *secret*, *token*) and gets the content
+//   scan: clean docs pass; a new GitHub token in one is a finding; a doc whose first token is known
+//   and whose second is new is a finding (CONTROL: the known one alone passes). CONTROLS that stay
+//   findings by name: .env.md and .env.secret.md (.env.*), credentials.json, secrets.txt,
+//   src/secrets.ts, src/token-census.ts, token.txt; a LINK named secrets.md (its regular twin
+//   passes). D1: a doc name with a second extension (credentials.json.md, secrets.env.md,
+//   id_token.json.mdx) and a doc whose bytes are not UTF-8 text (a NUL, a bad UTF-8 byte, UTF-16)
+//   keep the name rule; CONTROL: clean secrets.md, credentials.md, token-rotation.md pass. D2: a doc
+//   name another rule meets in any case (.ENV.secret.MD, ID_RSA-token.MD) keeps the wildcard rules.
+//   One real remote run: a clean docs/secrets.md goes and arrives.
+// - THE MATCHER EXPORT: secretMatchHashes, from the package entry, gives the hashes the send check
+//   finds (matchesOf), every pattern and the UTF-16 reading, and the sha256 of each made-up token;
+//   sorted, not in pattern order, and a string found twice is there once. CONTROL: bytes with no
+//   match give an empty list.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import * as entry from '../src/index.js'
+import { matchesOf, prepareSend } from '../src/remote/sendcheck.js'
 import { cleanupFixtures, freshQueueFixture, REPO, runFixture, tempDir } from './support/fixture.js'
 import { holder, killChildren, waitFor } from './support/queue.js'
 import { copyHarness, freshRemote, git, runRemote, startRemote } from './support/remote.js'
@@ -708,4 +725,146 @@ describe('A-P1: the spec list read for the route is not kept (a later plugin set
     const withTargets = await names('widen', true)
     expect(withTargets.files).toEqual(without.files)
   }, 120_000)
+})
+
+describe('doc names: a doc file with a credential-like name gets the content scan, not the name rule', () => {
+  /** A repository with one commit, which is the remote branch too. `files` go into that commit. */
+  function docRepo(files: Record<string, string> = {}): string {
+    const dir = tempDir()
+    git(dir, 'init', '-q')
+    git(dir, 'config', 'maintenance.auto', 'false')
+    git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    writeFileSync(join(dir, 'a.txt'), 'hello\n')
+    for (const [f, c] of Object.entries(files)) {
+      mkdirSync(join(dir, f, '..'), { recursive: true })
+      writeFileSync(join(dir, f), c)
+    }
+    commit(dir, 'first')
+    pushed(dir)
+    return dir
+  }
+  const put = (dir: string, f: string, c: string) => {
+    mkdirSync(join(dir, f, '..'), { recursive: true })
+    writeFileSync(join(dir, f), c)
+  }
+  const findings = (dir: string) => prepareSend(dir, git(dir, 'rev-parse', 'refs/remotes/origin/main').trim(), tempDir(), tempDir()).findings
+  const CLEAN = '# How to keep secrets\n\nPut each token in your secret store, never in the tree.\n'
+
+  it('docs/secrets.md, credentials.md, SECRETS.MD and a .mdx, .rst and .adoc doc with clean content pass', () => {
+    const dir = docRepo()
+    for (const f of ['docs/secrets.md', 'credentials.md', 'SECRETS.MD', 'docs/token-guide.mdx', 'docs/api-token.rst', 'guide/secret-handling.adoc']) put(dir, f, CLEAN)
+    expect(findings(dir)).toEqual([])
+  })
+
+  it('the same doc with a new GitHub token is a finding: the content scan is reached', () => {
+    const dir = docRepo()
+    put(dir, 'docs/secrets.md', `${CLEAN}\nexample: ${GH()}\n`)
+    expect(findings(dir)).toEqual([{ file: 'docs/secrets.md', rule: 'content: GitHub token' }])
+  })
+
+  it('CONTROLS: every other extension, and every exact name rule, still stop a file by its name', () => {
+    const dir = docRepo()
+    const want: [string, string][] = [
+      ['.env.md', 'name: .env.*'],
+      ['.env.secret.md', 'name: .env.*'],
+      ['credentials.json', 'name: credentials*'],
+      ['secrets.txt', 'name: *secret*'],
+      ['src/secrets.ts', 'name: *secret*'],
+      ['src/token-census.ts', 'name: *token*'],
+      ['token.txt', 'name: *token*'],
+    ]
+    for (const [f] of want) put(dir, f, CLEAN)
+    expect(findings(dir)).toEqual(want.map(([file, rule]) => ({ file, rule })))
+  })
+
+  it('D1: a doc name with a second extension, and a doc whose bytes are not UTF-8 text, keep the name rule; CONTROL: clean secrets.md, credentials.md and token-rotation.md pass', () => {
+    const dir = docRepo()
+    for (const f of ['credentials.json.md', 'secrets.env.md', 'id_token.json.mdx']) put(dir, f, CLEAN)
+    writeFileSync(join(dir, 'secrets-nul.md'), Buffer.concat([Buffer.from(CLEAN), Buffer.from([0]), Buffer.from('more\n')]))
+    writeFileSync(join(dir, 'token-bad.md'), Buffer.concat([Buffer.from(CLEAN), Buffer.from([0xc3, 0x28])]))
+    writeFileSync(join(dir, 'token-wide.md'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(CLEAN, 'utf16le')]))
+    for (const f of ['ctl/secrets.md', 'ctl/credentials.md', 'ctl/token-rotation.md']) put(dir, f, CLEAN)
+    expect(findings(dir)).toEqual([
+      { file: 'credentials.json.md', rule: 'name: credentials*' },
+      { file: 'id_token.json.mdx', rule: 'name: *token*' },
+      { file: 'secrets-nul.md', rule: 'name: *secret*' },
+      { file: 'secrets.env.md', rule: 'name: *secret*' },
+      { file: 'token-bad.md', rule: 'name: *token*' },
+      { file: 'token-wide.md', rule: 'name: *token*' },
+    ])
+  })
+
+  it('D2: a doc whose name meets another name rule in any case keeps the wildcard rules; CONTROL: SECRETS.MD passes', () => {
+    const dir = docRepo()
+    for (const f of ['.ENV.secret.MD', 'ID_RSA-token.MD', 'SECRETS.MD']) put(dir, f, CLEAN)
+    expect(findings(dir)).toEqual([
+      { file: '.ENV.secret.MD', rule: 'name: *secret*' },
+      { file: 'ID_RSA-token.MD', rule: 'name: *token*' },
+    ])
+  })
+
+  it('a LINK named secrets.md is a finding by its name; CONTROL: its regular-file twin with clean content passes', () => {
+    const dir = docRepo()
+    writeFileSync(join(dir, 'plain.txt'), CLEAN)
+    symlinkSync('plain.txt', join(dir, 'secrets.md'))
+    put(dir, 'docs/secrets.md', CLEAN)
+    expect(findings(dir)).toEqual([{ file: 'secrets.md', rule: 'name: *secret*' }])
+  })
+
+  it('a doc whose first token is known on the remote branch and whose second is new is a finding; CONTROL: with the known one alone it passes', () => {
+    const tok = GH()
+    const dir = docRepo({ 'docs/token-guide.md': `${CLEAN}\nexample: ${tok}\n` })
+    put(dir, 'docs/token-guide.md', `${CLEAN}\nexample: ${tok}\nmore text\n`)
+    expect(findings(dir), 'CONTROL: only the known token').toEqual([])
+    put(dir, 'docs/token-guide.md', `${CLEAN}\nexample: ${tok}\nanother: ${GH()}\n`)
+    expect(findings(dir)).toEqual([{ file: 'docs/token-guide.md', rule: 'content: GitHub token' }])
+  })
+
+  it('a remote run with a clean docs/secrets.md goes, and the doc arrives', async () => {
+    const c = `c4doc${id()}`
+    const dir = freshRemote()
+    put(dir, 'docs/secrets.md', `${CLEAN}${c}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls, r.output).toEqual(['probe t1', 'run t1'])
+    expect(holding(runDir(dir), c)).toEqual(['docs/secrets.md'])
+  })
+})
+
+describe("doc names: the package's matcher export gives the send check's own match hashes", () => {
+  const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
+  const sendCheckSees = (b: Buffer) => [...new Set([...matchesOf(b).values()].flatMap((s) => [...s]))].sort()
+
+  it('secretMatchHashes is exported from the entry and returns the hashes matchesOf finds, every pattern and the UTF-16 reading', () => {
+    expect(typeof (entry as Record<string, unknown>).secretMatchHashes, 'exported from the package entry').toBe('function')
+    const hashes = (entry as unknown as { secretMatchHashes: (b: Buffer) => string[] }).secretMatchHashes
+    const gh = GH()
+    const npm = NPM()
+    const latin = Buffer.from(`const a = '${gh}'\nconst b = '${npm}'\n`, 'latin1')
+    expect(hashes(latin)).toEqual(sendCheckSees(latin))
+    expect(hashes(latin)).toEqual([sha(gh), sha(npm)].sort())
+    const other = GH()
+    const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`t = "${other}"\n`, 'utf16le')])
+    expect(hashes(utf16)).toEqual(sendCheckSees(utf16))
+    expect(hashes(utf16)).toContain(sha(other))
+  })
+
+  // the repeat removal is checked as a whole: matchesOf removes a repeat before the export's own Set
+  it('D5: the hashes are sorted, not in pattern order, and a string found twice is there once (repeat removal)', () => {
+    const hashes = (entry as unknown as { secretMatchHashes: (b: Buffer) => string[] }).secretMatchHashes
+    expect(typeof hashes).toBe('function')
+    // fixed made-up values, joined here: the GitHub token's hash sorts AFTER the npm token's
+    const gh = ['gh', 'p_', 'Aa1'.repeat(12)].join('')
+    const npm = ['np', 'm_', 'Bb2'.repeat(12)].join('')
+    const b = Buffer.from(`a = '${gh}'\nb = '${npm}'\nc = '${gh}'\n`)
+    const inPatternOrder = [...matchesOf(b).values()].flatMap((x) => [...x])
+    expect(inPatternOrder, 'the input is in reverse order by pattern').toEqual([sha(gh), sha(npm)])
+    expect(sha(gh) > sha(npm), 'the input is in reverse order by pattern').toBe(true)
+    expect(hashes(b)).toEqual([sha(npm), sha(gh)])
+  })
+
+  it('CONTROL: bytes with no match give an empty list', () => {
+    const hashes = (entry as unknown as { secretMatchHashes: (b: Buffer) => string[] }).secretMatchHashes
+    expect(typeof hashes).toBe('function')
+    expect(hashes(Buffer.from('nothing to see here\n'))).toEqual([])
+  })
 })

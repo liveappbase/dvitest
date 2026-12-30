@@ -9,6 +9,7 @@ export type { QueuePluginOptions, QueueSeam, Decision, SeamContext } from './plu
 export type { QueueOptions } from './queue/config.js'
 export type { HealthOptions, RemoteOptions, Requires, Route, Target, Transport, TransportResult, TransportRun } from './remote/types.js'
 import type { Route } from './remote/types.js'
+export { secretMatchHashes } from './remote/sendcheck.js'
 
 /** The remote options this dvitest has, by name: a config uses one only when its installed dvitest
  *  names it here. `maxInFlight` is not one a config sets: it is the machine-file key this dvitest

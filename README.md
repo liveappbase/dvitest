@@ -889,8 +889,19 @@ does not, the line says that git refuses it.
 
 A scanned file with a credential-like NAME (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
 `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.netrc`, `.pgpass`, `credentials*`,
-`*secret*`, `*token*`) keeps the run here. Its CONTENT is read whole, and every string in it that
-looks like a credential (a private key block, a GitHub, GitLab, Slack, npm, Stripe or Google
+`*secret*`, `*token*`) keeps the run here, and its bytes get no pattern scan. The rules read the
+file's own name only: a folder's name does not count. A doc file is the one exception, for the
+three wildcard names only: a `docs/secrets.md` or a `token-rotation.rst` is not stopped by its
+name, and gets the pattern scan below. A doc file here is a regular file (a link keeps every name
+rule, and is scanned by its own text only) whose name has one extension, a doc one (`.md`, `.mdx`,
+`.rst`, `.adoc`, in any case), that no other name rule meets in any case, and whose bytes are
+valid UTF-8 and hold no NUL byte. So `credentials.json.md`, `secrets.env.md`, `ID_RSA-token.MD`, and
+a doc whose bytes are not valid UTF-8 or hold a NUL byte (most UTF-16 and binary files) are still
+stopped by their names, and so is `.env.md` (it meets `.env.*`). A doc over the size limit (below)
+is a finding before its bytes are read. The risk this takes: a secret in a shape no pattern knows
+(in backticks, in a table cell) in a doc named like `token-rotation.md` now leaves, as it does from
+a doc with any other name. The CONTENT of every other scanned file is read whole, and every string
+in it that looks like a credential (a private key block, a GitHub, GitLab, Slack, npm, Stripe or Google
 token, an AWS key id, a JSON web token, a password in a URL, an assigned secret) is checked: a
 string that is somewhere in the history of the remote ref already (a fake token in a test
 fixture, also one copied into a new file) is shared already, and does not count; a NEW one keeps
@@ -919,6 +930,22 @@ the part and the rule, never the value.
 
 rtest keeps a mirror of what it was sent on its server after the run, so this check is the only
 wall against what is sent; the tree check (above) is the wall against what the mirror keeps.
+
+The content scan is exported for a check of your own (a lint of your test files, for example):
+`secretMatchHashes(bytes)` (from the main export) takes a file's bytes as a `Buffer` and returns
+the hashes of every string in it that the send check reads as a credential, every pattern and every
+reading (UTF-16 too), sorted, each once; no match gives an empty list. It returns hashes only, never
+a value. Each is the lowercase hex sha256 of the UTF-8 encoding of the matched string as it was
+decoded (latin1 or UTF-16), not of the file's raw bytes: compare it only with another
+`secretMatchHashes` result. They are the hashes the send check compares with those of the remote
+ref's history.
+
+```js
+import { readFileSync } from 'node:fs'
+import { secretMatchHashes } from '@liveapp/dvitest'
+
+const hashes = secretMatchHashes(readFileSync('test/fixtures/auth.test.ts'))
+```
 
 ### The slot and the journal
 
