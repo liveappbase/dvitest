@@ -1,6 +1,6 @@
 {
   "name": "@liveapp/dvitest",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "A drop-in pool for vitest 5.",
   "license": "MIT",
   "type": "module",
