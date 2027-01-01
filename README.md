@@ -900,7 +900,19 @@ a doc whose bytes are not valid UTF-8 or hold a NUL byte (most UTF-16 and binary
 stopped by their names, and so is `.env.md` (it meets `.env.*`). A doc over the size limit (below)
 is a finding before its bytes are read. The risk this takes: a secret in a shape no pattern knows
 (in backticks, in a table cell) in a doc named like `token-rotation.md` now leaves, as it does from
-a doc with any other name. The CONTENT of every other scanned file is read whole, and every string
+a doc with any other name. A source file on the merge base is the second exception, for the same
+three wildcard names: when the merge base holds `src/secret-store.ts` or `test/token-cache.test.ts`
+at that path as a regular file (not a link, not a Git LFS pointer), a changed copy is not stopped by
+its name, and gets the pattern scan below: the remote's history has that name already. A source file
+here is one whose last extension is a source one (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
+`.mjs`, `.cjs`, `.py`, `.go`, `.rs`, `.rb`, `.java`, `.kt`, `.swift`, `.c`, `.h`, `.cc`, `.cpp`,
+`.cs`, `.php`, in any case), with no data or config extension before it (`secrets.json.ts` is not
+one), that no other name rule meets in any case, and whose bytes are valid UTF-8 with no NUL byte.
+A NEW file (one the merge base does not hold at that path, a file on a commit you have not pushed
+included), a link, and a data or config file (`config/secrets.yml`, `credentials.json`, `token.txt`)
+are still stopped by their names: a filled-in template is what the name rule is for. The risk this
+takes: a secret in a shape no pattern knows, in such a source file, now leaves, as it does from a
+source file with any other name. The CONTENT of every other scanned file is read whole, and every string
 in it that looks like a credential (a private key block, a GitHub, GitLab, Slack, npm, Stripe or Google
 token, an AWS key id, a JSON web token, a password in a URL, an assigned secret) is checked: a
 string that is somewhere in the history of the remote ref already (a fake token in a test

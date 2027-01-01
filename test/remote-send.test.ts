@@ -53,7 +53,7 @@
 //   match give an empty list.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync, existsSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, unlinkSync, writeFileSync, existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
@@ -827,6 +827,167 @@ describe('doc names: a doc file with a credential-like name gets the content sca
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
     expect(r.calls, r.output).toEqual(['probe t1', 'run t1'])
     expect(holding(runDir(dir), c)).toEqual(['docs/secrets.md'])
+  })
+})
+
+describe('names on the base: a source file the merge base holds by its name gets the content scan, not the wildcard name rules', () => {
+  /** A repository with one commit, which is the remote branch too. `files` go into that commit. */
+  function baseRepo(files: Record<string, string | Buffer> = {}): string {
+    const dir = tempDir()
+    git(dir, 'init', '-q')
+    git(dir, 'config', 'maintenance.auto', 'false')
+    git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    writeFileSync(join(dir, 'a.txt'), 'hello\n')
+    for (const [f, c] of Object.entries(files)) put(dir, f, c)
+    commit(dir, 'first')
+    pushed(dir)
+    return dir
+  }
+  const put = (dir: string, f: string, c: string | Buffer) => {
+    mkdirSync(join(dir, f, '..'), { recursive: true })
+    writeFileSync(join(dir, f), c)
+  }
+  const remoteOf = (dir: string) => git(dir, 'rev-parse', 'refs/remotes/origin/main').trim()
+  const findings = (dir: string, remote: string | null = remoteOf(dir)) => prepareSend(dir, remote, tempDir(), tempDir()).findings
+  const OLD = 'export const store = new Map<string, string>()\n'
+  const NEW = 'export const store = new Map<string, string>()\nexport const size = () => store.size\n'
+  const SOURCES = ['src/secret-store.ts', 'test/token-cache.test.ts', 'lib/credentials_reader.py', 'app/SecretPanel.JSX', 'types/token.d.ts']
+
+  it('a changed source file the base holds, with clean content, passes; CONTROL: the same names as NEW files stay by name', () => {
+    const dir = baseRepo(Object.fromEntries(SOURCES.map((f) => [f, OLD])))
+    for (const f of SOURCES) put(dir, f, NEW)
+    expect(findings(dir)).toEqual([])
+    const ctl = baseRepo()
+    for (const f of SOURCES) put(ctl, f, NEW)
+    expect(findings(ctl).map((f) => f.file).sort()).toEqual([...SOURCES].sort())
+  })
+
+  it('the same file with a NEW GitHub token is a finding: the content scan is reached', () => {
+    const dir = baseRepo({ 'src/secret-store.ts': OLD })
+    put(dir, 'src/secret-store.ts', `${NEW}export const t = '${GH()}'\n`)
+    expect(findings(dir)).toEqual([{ file: 'src/secret-store.ts', rule: 'content: GitHub token' }])
+  })
+
+  it('data and config files keep the name rule on the base too; CONTROL: a source file beside them passes', () => {
+    const data: [string, string][] = [
+      ['config/secrets.yml', 'name: *secret*'],
+      ['credentials.json', 'name: credentials*'],
+      ['token.txt', 'name: *token*'],
+      ['deploy/secret.tf', 'name: *secret*'],
+      ['SECRETS', 'name: *secret*'],
+      ['keys/secret.json.ts', 'name: *secret*'],
+    ]
+    const dir = baseRepo({ ...Object.fromEntries(data.map(([f]) => [f, OLD])), 'src/secret-store.ts': OLD })
+    for (const [f] of data) put(dir, f, NEW)
+    put(dir, 'src/secret-store.ts', NEW)
+    expect(findings(dir)).toEqual(data.map(([file, rule]) => ({ file, rule })).sort((a, b) => (a.file < b.file ? -1 : 1)))
+  })
+
+  it('every other name rule, in any case, still stops a file the base holds; CONTROL: src/secret-store.ts passes', () => {
+    const dir = baseRepo({ 'certs/server.pem': OLD, 'ID_RSA-token.ts': OLD, 'src/secret-store.ts': OLD })
+    for (const f of ['certs/server.pem', 'ID_RSA-token.ts', 'src/secret-store.ts']) put(dir, f, NEW)
+    expect(findings(dir)).toEqual([
+      { file: 'ID_RSA-token.ts', rule: 'name: *token*' },
+      { file: 'certs/server.pem', rule: 'name: *.pem' },
+    ])
+  })
+
+  it('a path the base holds as a LINK does not count; CONTROL: the same path held as a regular file passes', () => {
+    const dir = baseRepo()
+    writeFileSync(join(dir, 'plain.txt'), OLD)
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    symlinkSync('../plain.txt', join(dir, 'src', 'api-token.ts'))
+    commit(dir, 'link')
+    pushed(dir)
+    unlinkSync(join(dir, 'src', 'api-token.ts'))
+    put(dir, 'src/api-token.ts', NEW)
+    expect(findings(dir)).toEqual([{ file: 'src/api-token.ts', rule: 'name: *token*' }])
+    const ctl = baseRepo({ 'src/api-token.ts': OLD })
+    put(ctl, 'src/api-token.ts', NEW)
+    expect(findings(ctl)).toEqual([])
+  })
+
+  it('on the base, bytes that are not text, and a link in the branch, keep the name rule', () => {
+    const dir = baseRepo({ 'src/secret-store.ts': OLD, 'src/token-map.ts': OLD })
+    put(dir, 'src/secret-store.ts', Buffer.concat([Buffer.from(NEW), Buffer.from([0]), Buffer.from('x\n')]))
+    unlinkSync(join(dir, 'src', 'token-map.ts'))
+    symlinkSync('../a.txt', join(dir, 'src', 'token-map.ts'))
+    expect(findings(dir)).toEqual([
+      { file: 'src/secret-store.ts', rule: 'name: *secret*' },
+      { file: 'src/token-map.ts', rule: 'name: *token*' },
+    ])
+  })
+
+  it('the MERGE BASE decides, not what is tracked here: a file on a commit not pushed, and one the remote added after the merge base, stay by name', () => {
+    const dir = baseRepo()
+    put(dir, 'src/secret-local.ts', NEW)
+    commit(dir, 'local, not pushed')
+    expect(findings(dir)).toEqual([{ file: 'src/secret-local.ts', rule: 'name: *secret*' }])
+    const late = baseRepo()
+    const first = git(late, 'rev-parse', 'HEAD').trim()
+    put(late, 'src/secret-late.ts', OLD)
+    commit(late, 'on the remote only')
+    pushed(late)
+    git(late, 'reset', '-q', '--hard', first)
+    put(late, 'src/secret-late.ts', NEW)
+    expect(findings(late)).toEqual([{ file: 'src/secret-late.ts', rule: 'name: *secret*' }])
+  })
+
+  it('a path whose base blob is a Git LFS pointer does not count (the remote has the pointer, not the content)', () => {
+    const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${'a'.repeat(64)}\nsize 12\n`
+    const dir = baseRepo({ 'src/secret-store.ts': pointer })
+    put(dir, 'src/secret-store.ts', NEW)
+    expect(findings(dir)).toEqual([{ file: 'src/secret-store.ts', rule: 'name: *secret*' }])
+  })
+
+  // a pointer may carry extension lines before its oid, and may be up to 1023 bytes (the LFS spec)
+  const lfsPointer = (bytes: number, hex = 64): string => {
+    const at = (k: number): string => `version https://git-lfs.github.com/spec/v1\next-0-${'x'.repeat(k)} sha256:${'b'.repeat(hex)}\noid sha256:${'a'.repeat(64)}\nsize 12\n`
+    const k = bytes - at(0).length
+    expect(k).toBeGreaterThanOrEqual(1)
+    return at(k)
+  }
+  it.each([
+    ['with an extension line, of 200 bytes or less', 190, 40],
+    ['of 1023 bytes, the largest the LFS spec allows', 1023, 64],
+  ])('a path whose base blob is a Git LFS pointer %s does not count either', (_, bytes, hex) => {
+    const pointer = lfsPointer(bytes, hex)
+    expect(Buffer.byteLength(pointer)).toBe(bytes)
+    const dir = baseRepo({ 'src/secret-store.ts': pointer })
+    put(dir, 'src/secret-store.ts', NEW)
+    expect(findings(dir)).toEqual([{ file: 'src/secret-store.ts', rule: 'name: *secret*' }])
+  })
+
+  it('CONTROL: a base blob of 1024 bytes is no LFS pointer, even with a pointer version line, so it counts', () => {
+    const blob = lfsPointer(1024)
+    expect(Buffer.byteLength(blob)).toBe(1024)
+    const dir = baseRepo({ 'src/secret-store.ts': blob })
+    put(dir, 'src/secret-store.ts', NEW)
+    expect(findings(dir)).toEqual([])
+  })
+
+  it('CONTROL: a base source file whose text only starts like a pointer line still counts', () => {
+    const dir = baseRepo({ 'src/secret-store.ts': `// version https://git-lfs.github.com/spec/v1\n${OLD}` })
+    put(dir, 'src/secret-store.ts', NEW)
+    expect(findings(dir)).toEqual([])
+  })
+
+  it('with no remote branch every name rule applies', () => {
+    const dir = baseRepo({ 'src/secret-store.ts': OLD })
+    put(dir, 'src/secret-store.ts', NEW)
+    expect(findings(dir, null)).toEqual([{ file: 'src/secret-store.ts', rule: 'name: *secret*' }])
+  })
+
+  it('a remote run with a changed src/secret-store.ts the base holds goes, and the file arrives', async () => {
+    const c = `c4src${id()}`
+    const dir = freshRemote()
+    put(dir, 'src/secret-store.ts', OLD)
+    commit(dir, 'store')
+    pushed(dir)
+    put(dir, 'src/secret-store.ts', `${NEW}// ${c}\n`)
+    const r = await runRemote(dir, { args: GREEN, env: KEEP })
+    expect(r.calls, r.output).toEqual(['probe t1', 'run t1'])
+    expect(holding(runDir(dir), c)).toEqual(['src/secret-store.ts'])
   })
 })
 
