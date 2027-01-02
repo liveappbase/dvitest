@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.14
+
+### Remote
+
+- A source file that the merge base already holds at the same path is no longer stopped by its name alone. The three wildcard name rules (`credentials*`, `*secret*`, `*token*`) stopped every change to files such as `token-census.ts` or `credentials.ts`, whatever the change held. Such a file now gets the full content scan instead, as a doc file does since 0.2.13. A source file is a regular file with one source extension at the end (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`, `.go`, `.rs`, `.rb`, `.java`, `.kt`, `.swift`, `.c`, `.h`, `.cc`, `.cpp`, `.cs`, `.php`, any case), no data extension before it (so `config.json.ts` is not one), and a name that no other name rule meets in any case.
+- "On the merge base" means that the merge base's entry at that path is a regular file, not a link and not a Git LFS pointer of any form: there the remote had only the link's text or the pointer. A file that is only tracked on this branch, or that the merge base has at another path, keeps every name rule. With no remote branch to compare with, every name rule applies.
+- Every exact rule, and the wildcard rules on a data or config file (`.json`, `.yml`, `.toml`, `.env`, `.tf`, `.tfvars`, no extension, and the rest), are unchanged.
+
 ## 0.2.13
 
 ### Remote
