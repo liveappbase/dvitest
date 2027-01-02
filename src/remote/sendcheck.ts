@@ -29,7 +29,14 @@
 // that no other name rule meets in any case (`ID_RSA-token.MD` is not one), and whose bytes are
 // valid UTF-8 and hold no NUL byte (one over the size limit is a finding before it is read). THE
 // RISK, ACCEPTED: a value in a shape no pattern knows (in backticks, in a table cell) in such a doc
-// now leaves, as it already did from a doc with any other name. The CONTENT of every other file is
+// now leaves, as it already did from a doc with any other name. THE SAME CASE FOR A SOURCE FILE ON
+// THE BASE: a source file (`sourceName`: its last extension a source one, no data or config
+// extension inside, no other name rule met in any case) that the merge base holds at the same path
+// as a REGULAR file that is not an LFS pointer meets the wildcard rules only as a doc does: the
+// remote's history has that name already. A new file, a link, a path the base holds as a link or a
+// pointer, and a data or config file (a filled-in template is what the name rule is for) keep every
+// rule. THE RISK, ACCEPTED: a value in a shape no pattern knows, in such a source file, now leaves,
+// as it already did from a source file with any other name. The CONTENT of every other file is
 // read whole, and EVERY match of every pattern is checked: a matched string that is
 // KNOWN (in some blob reachable from the remote ref: known.ts, sha256 hashes only) is shared
 // already; a NEW one keeps the run here. When a filter makes the stored blob differ from the raw
@@ -162,6 +169,15 @@ const OTHER_NAMES_ANY_CASE: readonly RegExp[] = DENY_NAMES.filter(([label]) => !
 
 /** May the wildcard rules pass the file named `name` (its bytes decide too: `isText`)? */
 const docName = (name: string): boolean => DOC_FILE.test(name) && !OTHER_NAMES_ANY_CASE.some((re) => re.test(name))
+
+/** A source name: its LAST extension a source one (any case; `secret-store.test.ts` is one), no data
+ *  or config extension before it (`secrets.json.ts` is not one). */
+const SOURCE_FILE = /^[^.]+(\.[^.]+)*\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|swift|c|h|cc|cpp|cs|php)$/i
+const DATA_INSIDE = /\.(json|jsonc|json5|ya?ml|toml|ini|conf|cfg|env|txt|tfvars|tf|properties|xml|csv|plist)\./i
+
+/** May the wildcard rules pass a file named `name` that the merge base holds as a regular file (its
+ *  bytes decide too: `isText`)? */
+const sourceName = (name: string): boolean => SOURCE_FILE.test(name) && !DATA_INSIDE.test(name) && !OTHER_NAMES_ANY_CASE.some((re) => re.test(name))
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true })
 
@@ -472,19 +488,27 @@ function rawEntriesOf(list: Pick<SendList, 'top' | 'files'>, root: string): Entr
   return out
 }
 
-/** The blobs of the tree of commit `base` in the store, by path. */
-function treeOf(store: string, base: string): Map<string, string> {
-  const out = new Map<string, string>()
+/** The blobs of the tree of commit `base` in the store, by path, and the paths it holds as a
+ *  regular file (mode 100644 or 100755: not a link). */
+function treeOf(store: string, base: string): { at: Map<string, string>; regular: Set<string> } {
+  const at = new Map<string, string>()
+  const regular = new Set<string>()
   for (const e of z(ownGit(store, ['ls-tree', '-r', '-z', '--full-tree', base]))) {
     const tab = e.indexOf('\t')
-    const [, type, sha] = e.slice(0, tab).split(' ')
-    if (type === 'blob') out.set(e.slice(tab + 1), sha!)
+    const [mode, type, sha] = e.slice(0, tab).split(' ')
+    if (type !== 'blob') continue
+    const rel = e.slice(tab + 1)
+    at.set(rel, sha!)
+    if (mode === '100644' || mode === '100755') regular.add(rel)
   }
-  return out
+  return { at, regular }
 }
 
 /** The real Git LFS pointer (spec v1) of a blob: its oid and size. */
 const LFS_POINTER = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\noid sha256:([0-9a-f]{64})\nsize (0|[1-9][0-9]{0,18})\n$/
+/** Any LFS pointer, extension lines too (the spec: the version line first, under 1024 bytes). It marks a path the
+ *  remote holds only as a pointer; only the strict form above, verified, is exempt from the scan. */
+const LFS_ANY_POINTER = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\n/
 
 /** The sha256 of the file at `path`, read a piece at a time. */
 function fileSha256(path: string): string {
@@ -500,31 +524,38 @@ function fileSha256(path: string): string {
 }
 
 /** THE ONE NAMED EXEMPTION: the files of `cands` whose base blob (in `at`) is a real LFS pointer
- *  to their raw bytes (the oid is the sha256 of the bytes, the size is theirs). */
-function verifiedLfs(store: string, root: string, cands: readonly Entry[], at: Map<string, string>): Set<string> {
+ *  to their raw bytes (the oid is the sha256 of the bytes, the size is theirs). `pointers`: every
+ *  file of `cands` whose base blob is an LFS pointer of any form, extension lines too, verified or not. */
+function verifiedLfs(store: string, root: string, cands: readonly Entry[], at: Map<string, string>): { out: Set<string>; pointers: Set<string> } {
   const out = new Set<string>()
+  const pointers = new Set<string>()
   const files = cands.filter((e) => e.mode !== '120000' && at.has(e.rel))
-  if (files.length === 0) return out
+  if (files.length === 0) return { out, pointers }
   const ids = [...new Set(files.map((e) => at.get(e.rel)!))]
   const small = new Set<string>()
   for (const line of ownGit(store, ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], { input: `${ids.join('\n')}\n` }).split('\n')) {
     const [id, type, size] = line.split(' ')
-    if (type === 'blob' && Number(size) <= 200) small.add(id!)
+    if (type === 'blob' && Number(size) < 1024) small.add(id!)
   }
-  if (small.size === 0) return out
+  if (small.size === 0) return { out, pointers }
   const want = [...small]
   const bytes = ownGitBytes(store, ['cat-file', '--batch'], `${want.join('\n')}\n`)
   const pointer = new Map<string, { oid: string; size: number }>()
+  const anyPointer = new Set<string>()
   let off = 0
   for (const id of want) {
     const nl = bytes.indexOf(0x0a, off)
     const size = Number(bytes.subarray(off, nl).toString('latin1').split(' ')[2])
-    const m = LFS_POINTER.exec(bytes.subarray(nl + 1, nl + 1 + size).toString('latin1'))
+    const text = bytes.subarray(nl + 1, nl + 1 + size).toString('latin1')
+    if (LFS_ANY_POINTER.test(text)) anyPointer.add(id)
+    const m = LFS_POINTER.exec(text)
     if (m !== null) pointer.set(id, { oid: m[1]!, size: Number(m[2]) })
     off = nl + 1 + size + 1
   }
   for (const e of files) {
-    const p = pointer.get(at.get(e.rel)!)
+    const blob = at.get(e.rel)!
+    if (anyPointer.has(blob)) pointers.add(e.rel)
+    const p = pointer.get(blob)
     if (p === undefined) continue
     const path = join(root, e.rel)
     try {
@@ -534,7 +565,7 @@ function verifiedLfs(store: string, root: string, cands: readonly Entry[], at: M
       /* gone: not exempt */
     }
   }
-  return out
+  return { out, pointers }
 }
 
 /** The staged copies as the snapshot will hold them, and the ones to scan. WHAT IS SCANNED is
@@ -543,11 +574,11 @@ function verifiedLfs(store: string, root: string, cands: readonly Entry[], at: M
  *  (filters, eol rules), written into the run's own `objects` folder (never the store);
  *  `filtered`: the copies whose stored blob is not their raw bytes (their stored form is scanned
  *  too). A copy not scanned is the base's blob. */
-function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string, objects: string): { raw: Entry[]; entries: Entry[]; scan: string[]; filtered: Map<string, string> } {
+function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string, objects: string): { raw: Entry[]; entries: Entry[]; scan: string[]; filtered: Map<string, string>; onBase: Set<string> } {
   const raw = rawEntriesOf(list, root)
-  const at = list.base === null ? new Map<string, string>() : treeOf(store, list.base)
+  const { at, regular } = list.base === null ? { at: new Map<string, string>(), regular: new Set<string>() } : treeOf(store, list.base)
   const differ = raw.filter((e) => at.get(e.rel) !== e.sha)
-  const lfs = verifiedLfs(store, root, differ, at)
+  const { out: lfs, pointers } = verifiedLfs(store, root, differ, at)
   const scanned = differ.filter((e) => !lfs.has(e.rel))
   const stored = storedIds(
     list.top,
@@ -568,20 +599,22 @@ function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, st
     filtered.set(e.rel, id)
     return { ...e, sha: id }
   })
-  return { raw, entries, scan: scanned.map((e) => e.rel), filtered }
+  // the paths the base holds as a regular file that is not an LFS pointer: their NAME is the remote's already
+  const onBase = new Set(scanned.filter((e) => regular.has(e.rel) && !pointers.has(e.rel)).map((e) => e.rel))
+  return { raw, entries, scan: scanned.map((e) => e.rel), filtered, onBase }
 }
 
 /** A file's rule: by name, unreadable or too big (never compared with the known set), or the
  *  matches of its content (and of its stored blob, when a filter changed it). */
 type Scanned = { rel: string; rule: string } | { rel: string; matches: Map<string, Set<string>> }
 
-function scanOne(rel: string, root: string, store: string, objects: string, storedId: string | undefined): Scanned {
+function scanOne(rel: string, root: string, store: string, objects: string, storedId: string | undefined, onBase: boolean): Scanned {
   const name = basename(rel)
-  const doc = docName(name)
-  const byName = DENY_NAMES.find(([label, re]) => re.test(name) && !(doc && DOC_NAME_RULES.has(label)))
+  const passable = docName(name) || (onBase && sourceName(name))
+  const byName = DENY_NAMES.find(([label, re]) => re.test(name) && !(passable && DOC_NAME_RULES.has(label)))
   if (byName !== undefined) return { rel, rule: `name: ${byName[0]}` }
-  // the wildcard rule a doc name meets: it still applies to a link, and to bytes that are not text
-  const wildcard = doc ? DENY_NAMES.find(([label, re]) => DOC_NAME_RULES.has(label) && re.test(name))?.[0] : undefined
+  // the wildcard rule a passable name meets: it still applies to a link, and to bytes that are not text
+  const wildcard = passable ? DENY_NAMES.find(([label, re]) => DOC_NAME_RULES.has(label) && re.test(name))?.[0] : undefined
   const path = join(root, rel)
   try {
     const st = lstatSync(path)
@@ -621,8 +654,8 @@ interface ScanResult {
 /** The findings of the files `scan`, read from `root` (the staged copy): a name rule, an unreadable
  *  or too big file, and a matched string that is NOT KNOWN on the remote ref (`remote`; none: every
  *  match is new). The known set is read only when there is a match to check. */
-function scanFiles(scan: readonly string[], root: string, store: string, objects: string, filtered: Map<string, string>, remote: string | null, cache: string): ScanResult {
-  const scanned = scan.map((rel) => scanOne(rel, root, store, objects, filtered.get(rel)))
+function scanFiles(scan: readonly string[], root: string, store: string, objects: string, filtered: Map<string, string>, onBase: ReadonlySet<string>, remote: string | null, cache: string): ScanResult {
+  const scanned = scan.map((rel) => scanOne(rel, root, store, objects, filtered.get(rel), onBase.has(rel)))
   let known: Set<string> | null = null
   let stats: KnownBuild | null = null
   let knownError: string | null = null
@@ -664,8 +697,8 @@ export function scanSend(list: Pick<SendList, 'top' | 'files' | 'base' | 'remote
   if (list.remote !== null) fetchRemote(store, list.top, list.remote)
   const objects = runObjects()
   try {
-    const { scan, filtered } = staged(list, root, store, objects)
-    return [...filterFindings(list.top, root, list.files), ...scanFiles(scan, root, store, objects, filtered, list.remote, cache).findings]
+    const { scan, filtered, onBase } = staged(list, root, store, objects)
+    return [...filterFindings(list.top, root, list.files), ...scanFiles(scan, root, store, objects, filtered, onBase, list.remote, cache).findings]
   } finally {
     rmSync(objects, { recursive: true, force: true })
   }
@@ -707,8 +740,8 @@ export function scanStaged(s: Staged, cache: string, o: { refused?: boolean } = 
   // THE RUN'S OWN OBJECTS: written here, copied into the store only when the scan passed
   const objects = runObjects()
   try {
-    const { raw, entries, scan, filtered } = staged(s, s.dir, store, objects)
-    const { findings, known, knownError } = scanFiles(scan, s.dir, store, objects, filtered, s.remote, cache)
+    const { raw, entries, scan, filtered, onBase } = staged(s, s.dir, store, objects)
+    const { findings, known, knownError } = scanFiles(scan, s.dir, store, objects, filtered, onBase, s.remote, cache)
     let snapshot: string | null = null
     // `refused`: the caller refuses the run already; nothing of it goes into the store
     if (findings.length === 0 && o.refused !== true) {
