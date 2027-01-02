@@ -47,6 +47,18 @@
 //   keep the name rule; CONTROL: clean secrets.md, credentials.md, token-rotation.md pass. D2: a doc
 //   name another rule meets in any case (.ENV.secret.MD, ID_RSA-token.MD) keeps the wildcard rules.
 //   One real remote run: a clean docs/secrets.md goes and arrives.
+// - CODE VALUES AND ENV TEMPLATES: in a source file's text an assigned secret whose value is code (a call, a chain
+//   of names) is no finding; CONTROLS: the same lines in a .sh, .txt, no-extension, .json and config.json.ts file, a
+//   quoted value or chain, env text in a template literal, a string or a comment, a dotted token or passphrase in a
+//   comment or docstring, an env-style key, a random-looking call, a JWT-like chain, a chain with other characters, a
+//   string after a quote of another kind or an escaped quote or a quote in a regular expression, a /* comment, a doc
+//   comment line and one name on a line of a template literal are findings; a source file with a NUL byte, in UTF-16 or as a link keeps the rule. secretMatchHashes(bytes, path): a source path (its file
+//   name) drops a code value, and with a source path the hashes are a subset of those with none. An env template the
+//   base holds passes with new comments and short values; a new line with a value of 16+ characters (any key, export,
+//   a colon form, the 16-character edge, any case of the name, CR line ends, a value over many lines) is
+//   `content: template value`; a long line the base copy has is not, and a trailing comment, a 14-character quoted
+//   and a 15-character value pass. CONTROLS: a new template,
+//   .env.local, .env.example.local, .env.local.example, .env.production, a NUL byte and a link keep `name: .env.*`.
 // - THE MATCHER EXPORT: secretMatchHashes, from the package entry, gives the hashes the send check
 //   finds (matchesOf), every pattern and the UTF-16 reading, and the sha256 of each made-up token;
 //   sorted, not in pattern order, and a string found twice is there once. CONTROL: bytes with no
@@ -988,6 +1000,206 @@ describe('names on the base: a source file the merge base holds by its name gets
     const r = await runRemote(dir, { args: GREEN, env: KEEP })
     expect(r.calls, r.output).toEqual(['probe t1', 'run t1'])
     expect(holding(runDir(dir), c)).toEqual(['src/secret-store.ts'])
+  })
+})
+
+describe('code values and env templates: a value that is code, and an env template the base holds, are not secrets', () => {
+  function baseRepo(files: Record<string, string | Buffer> = {}): string {
+    const dir = tempDir()
+    git(dir, 'init', '-q')
+    git(dir, 'config', 'maintenance.auto', 'false')
+    git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    writeFileSync(join(dir, 'a.txt'), 'hello\n')
+    for (const [f, c] of Object.entries(files)) put(dir, f, c)
+    commit(dir, 'first')
+    pushed(dir)
+    return dir
+  }
+  const put = (dir: string, f: string, c: string | Buffer) => {
+    mkdirSync(join(dir, f, '..'), { recursive: true })
+    writeFileSync(join(dir, f), c)
+  }
+  const findings = (dir: string) => prepareSend(dir, git(dir, 'rev-parse', 'refs/remotes/origin/main').trim(), tempDir(), tempDir()).findings
+  const hashes = (entry as unknown as { secretMatchHashes: (b: Buffer, path?: string) => string[] }).secretMatchHashes
+  // a made-up value of 22 letters and digits, made at run time
+  const V = () => `Q7w${id()}Rt5${id()}`.slice(0, 22)
+  const CODE = 'const to' + 'ken = said.value.replace(/\\s+/g, "");\n'
+  const AS = 'content: assigned secret'
+
+  it('a value that is a call in a source file is code: no finding; CONTROL: the same line in other files is one', () => {
+    const dir = baseRepo()
+    put(dir, 'src/login.ts', CODE)
+    expect(findings(dir)).toEqual([])
+    const call = baseRepo()
+    put(call, 'src/login.ts', 'const apiTo' + 'ken = decodeTo' + 'kenFromHeader(req)\n')
+    expect(findings(call), 'one name, then a call').toEqual([])
+    const callCtl = baseRepo()
+    put(callCtl, 'run.sh', 'const apiTo' + 'ken = decodeTo' + 'kenFromHeader(req)\n')
+    expect(findings(callCtl), 'the call line outside a source file').toEqual([{ file: 'run.sh', rule: AS }])
+    for (const f of ['run.sh', 'notes.txt', 'conf', 'data.json', 'config.json.ts']) {
+      const ctl = baseRepo()
+      put(ctl, f, CODE)
+      expect(findings(ctl), f).toEqual([{ file: f, rule: AS }])
+    }
+  })
+
+  it('a dotted name is code in a source file; a long segment (a JWT-like value) is not', () => {
+    const dir = baseRepo()
+    put(dir, 'src/env.py', 'api_to' + 'ken = settings.github.reviewer_to' + 'ken_name\n')
+    expect(findings(dir)).toEqual([])
+    const jwt = baseRepo()
+    put(jwt, 'src/env.py', `API_TOKEN = eyJ${'a'.repeat(33)}.${'b'.repeat(40)}.${'c'.repeat(20)}\n`)
+    expect(findings(jwt)).toEqual([{ file: 'src/env.py', rule: AS }])
+    const ctl = baseRepo()
+    put(ctl, 'env.sh', 'api_to' + 'ken=settings.github.reviewer_to' + 'ken_name\n')
+    expect(findings(ctl)).toEqual([{ file: 'env.sh', rule: AS }])
+  })
+
+  it.each([
+    ['a double-quoted value', (v: string) => `const apiToken = "${v}"\n`],
+    ["a single-quoted value", (v: string) => `const apiToken = '${v}'\n`],
+    ['a quoted chain of names', (v: string) => `const apiToken = "cfg.store.${v}"\n`],
+    ['env text in a template literal', (v: string) => `const env = \`\nDB_PASSWORD=${v}\n\`\n`],
+    ['a comment', (v: string) => `// SECRET_KEY: ${v}\n`],
+  ])('in a source file %s is still a finding', (_, line) => {
+    const dir = baseRepo()
+    put(dir, 'src/conf.ts', line(V()))
+    expect(findings(dir)).toEqual([{ file: 'src/conf.ts', rule: AS }])
+  })
+
+  // a made-up value in the shape of a bot token: three parts, the first 24 characters of mixed case and digits
+  const BOT = () => `MTk${'4Nj'.repeat(3)}${id().slice(0, 4)}Q4Xy.Cl2FMQ.ZnCjm1XVW7vRze4b7Cq4se7kKWs`
+  const Q3 = '"'.repeat(3)
+  it.each([
+    ['a dotted token in a // comment', 'src/bot.ts', () => `// DISCORD_TOKEN=${BOT()}\n`],
+    ['a dotted token in a docstring', 'src/bot.py', () => `${Q3}\nbot_token=${BOT()}\n${Q3}\n`],
+    ['a dotted passphrase in a # comment', 'src/admin.py', () => '# admin_pa' + 'ssword=correct.horse.battery.staple\n'],
+    ['a chain of names with an env-style key', 'src/env.py', () => 'API_TO' + 'KEN = settings.github.reviewer_to' + 'ken_name\n'],
+    ['env text in a string on the line', 'src/s.ts', () => 'const s = "api_to' + 'ken=abcd.efghijklmnopqrs"\n'],
+    ['env text in a template literal on the line', 'src/s.ts', () => 'const e = `db_pa' + 'ssword=abcd.efghijklmnopqrs`\n'],
+    ['a call in a comment', 'src/c.ts', () => '// ap' + 'i_key=abcd1234efgh5678ijkl(prod)\n'],
+    ['a call of a random-looking name', 'src/c.ts', () => 'const ap' + 'iKey = abcd1234EFGH5678ijkl(x)\n'],
+    ['a short chain that starts like a JWT', 'src/env.py', () => 'api_to' + 'ken = eyJabc.defghijk.lmnop\n'],
+    ['a dotted value with other characters', 'src/env.py', () => 'api_to' + 'ken = abcd-efgh.ijkl/mnop\n'],
+    ['env text in a string after a quote of another kind', 'src/s.ts', () => `log("don't"); const env = 'db_pa${''}ssword=abcd.efgh.ijkl.mnop'\n`],
+    ['env text in a string with an escaped quote', 'src/s.ts', () => 'const s = "say \\"api_to' + 'ken=abcd.efgh.ijkl.mnop\\""\n'],
+    ['env text in a string after a quote in a regular expression', 'src/s.ts', () => `s.replace(/"/g, ''); t = "api_to${''}ken=abcd.efgh.ijkl.mnop"\n`],
+    ['env text in a single-quoted string', 'src/s.ts', () => "const s = 'api_to" + "ken=abcd.efghijklmnopqrs'\n"],
+    ['a value in a /* comment', 'src/c.ts', () => '/* ap' + 'i_key=abcd.efgh.ijkl.mnop */\n'],
+    ['a value in a doc comment line', 'src/c.ts', () => ' * api_to' + 'ken=abcd.efgh.ijkl.mnop\n'],
+    ['one name, not a call, on a line of a template literal', 'src/s.ts', () => 'const env = `\nap' + 'i_key=deadbeefdeadbeefdeadbeef\n`\n'],
+  ])('in a source file %s is still a finding', (_, file, text) => {
+    const dir = baseRepo()
+    put(dir, file, text())
+    expect(findings(dir)).toEqual([{ file, rule: AS }])
+  })
+
+  it('a source file that is not text keeps the rule: a NUL byte, UTF-16, and a link whose text is code', () => {
+    const nul = baseRepo()
+    put(nul, 'src/login.ts', Buffer.concat([Buffer.from(CODE), Buffer.from([0])]))
+    expect(findings(nul)).toEqual([{ file: 'src/login.ts', rule: AS }])
+    const u16 = baseRepo()
+    put(u16, 'src/login.ts', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(CODE, 'utf16le')]))
+    expect(findings(u16)).toEqual([{ file: 'src/login.ts', rule: AS }])
+    const link = baseRepo()
+    symlinkSync('x/api_to' + 'ken=said.value.replace(', join(link, 'login.ts'))
+    expect(findings(link)).toEqual([{ file: 'login.ts', rule: AS }])
+  })
+
+  it('secretMatchHashes takes a path: a source path drops a code value, no path or another path keeps it', () => {
+    const b = Buffer.from(CODE)
+    const all = hashes(b)
+    expect(all).toHaveLength(1)
+    expect(hashes(b, undefined)).toEqual(all)
+    expect(hashes(b, 'a.sh')).toEqual(all)
+    expect(hashes(b, 'src/a.ts')).toEqual([])
+    expect(hashes(b, 'dir.json.d/a.ts'), 'only the file name counts').toEqual([])
+    expect(hashes(b, 'src/config.json.ts')).toEqual(all)
+    expect(hashes(b, 0 as unknown as string), 'a second argument that is not a string is no path').toEqual(all)
+  })
+
+  it('with a source path the hashes are a subset of those with none (so the known set, built with none, covers them)', () => {
+    const texts = [CODE, `const a = "${V()}"\nconst to${''}ken = x.y.zzzzzzzzzzzzzzzz\n`, `SE${''}CRET=${V()}\nap${''}i_key = a.b.c(`, `t = \`\nTO${''}KEN=${V()}\n\`\nk = q.w.eeeeeeeeeeeeeeeeeeee(1)\n`]
+    for (const t of texts) {
+      const none = new Set(hashes(Buffer.from(t)))
+      for (const h of hashes(Buffer.from(t), 'src/x.ts')) expect(none.has(h), t).toBe(true)
+    }
+    const mixed = Buffer.from(`const apiTo${''}ken = "${V()}"\nconst to${''}ken = x.y.zzzzzzzzzzzzzzzz\n`)
+    expect(hashes(mixed, 'src/x.ts').length, 'a drop happened, and not of every match').toBe(1)
+    expect(hashes(mixed)).toHaveLength(2)
+  })
+
+  const TEMPLATES = ['.env.example', 'docker/.env.sample', '.env.template', 'app/.env.dist']
+  const BASE_ENV = '# the settings\nPORT=8080\nLOG_LEVEL=info\n'
+
+  it('an env template the base holds, with new comments and short values, passes; CONTROL: as a NEW file it stays by name', () => {
+    const dir = baseRepo(Object.fromEntries(TEMPLATES.map((f) => [f, BASE_ENV])))
+    for (const f of TEMPLATES) put(dir, f, `${BASE_ENV}# what the door does, in a long comment line of more than sixteen\n# AGENT_DOOR=on\nMODE=dev\n`)
+    expect(findings(dir)).toEqual([])
+    const ctl = baseRepo()
+    for (const f of TEMPLATES) put(ctl, f, BASE_ENV)
+    expect(findings(ctl).map((f) => f.rule)).toEqual(TEMPLATES.map(() => 'name: .env.*'))
+  })
+
+  it.each([
+    ['a new long value, any key', (v: string) => `DB_PASS=${v}\n`],
+    ['a quoted one after export', (v: string) => `export SESSION_KEY="${v}"\n`],
+    ['a colon form', (v: string) => `APP_KEY: ${v}\n`],
+  ])('an env template the base holds with %s is a finding', (_, line) => {
+    const dir = baseRepo({ '.env.example': BASE_ENV })
+    put(dir, '.env.example', `${BASE_ENV}${line(V())}`)
+    expect(findings(dir)).toEqual([{ file: '.env.example', rule: 'content: template value' }])
+  })
+
+  it.each([
+    ['a short value with a trailing comment', 'PORT=8080  # the port the server listens on\n'],
+    ['a quoted value of 14 characters', 'NAME="abcdefghijklmn"\n'],
+    ['an unquoted value of 15 characters', 'NAME=abcdefghijklmno\n'],
+  ])('an env template the base holds with %s passes', (_, line) => {
+    const dir = baseRepo({ '.env.example': BASE_ENV })
+    put(dir, '.env.example', `${BASE_ENV}${line}`)
+    expect(findings(dir)).toEqual([])
+  })
+
+  it('the 16-character edge, any case of the name, line ends of CR only, and a value over many lines', () => {
+    const edge = baseRepo({ '.env.example': BASE_ENV })
+    put(edge, '.env.example', `${BASE_ENV}NAME=abcdefghijklmnop\n`)
+    expect(findings(edge)).toEqual([{ file: '.env.example', rule: 'content: template value' }])
+    const upper = baseRepo({ '.ENV.EXAMPLE': BASE_ENV })
+    put(upper, '.ENV.EXAMPLE', `${BASE_ENV}DB_PASS=${V()}\n`)
+    expect(findings(upper)).toEqual([{ file: '.ENV.EXAMPLE', rule: 'content: template value' }])
+    const cr = baseRepo({ '.env.example': BASE_ENV.replaceAll('\n', '\r') })
+    put(cr, '.env.example', `${BASE_ENV.replaceAll('\n', '\r')}DB_PASS=${V()}\r`)
+    expect(findings(cr)).toEqual([{ file: '.env.example', rule: 'content: template value' }])
+    const crLong = `${BASE_ENV}SENTRY_URL=${V()}\n`.replaceAll('\n', '\r')
+    const crBase = baseRepo({ '.env.example': crLong })
+    put(crBase, '.env.example', `${crLong}# moved\r`)
+    expect(findings(crBase), 'a long line of a base copy with CR line ends is the remote one').toEqual([])
+    const multi = baseRepo({ '.env.example': BASE_ENV })
+    put(multi, '.env.example', `${BASE_ENV}DB_PASS="\n${V()}\n"\n`)
+    expect(findings(multi)).toEqual([{ file: '.env.example', rule: 'content: template value' }])
+  })
+
+  it('a long line the base copy already has is no finding (it is the remote one)', () => {
+    const line = `SENTRY_URL=${V()}\n`
+    const dir = baseRepo({ '.env.example': `${BASE_ENV}${line}` })
+    put(dir, '.env.example', `${line}${BASE_ENV}# moved\n`)
+    expect(findings(dir)).toEqual([])
+  })
+
+  it('other env names, a link and bytes that are not text keep the .env.* rule on the base too', () => {
+    for (const f of ['.env.local', '.env.example.local', '.env.local.example', '.env.production']) {
+      const dir = baseRepo({ [f]: BASE_ENV })
+      put(dir, f, `${BASE_ENV}MODE=dev\n`)
+      expect(findings(dir), f).toEqual([{ file: f, rule: 'name: .env.*' }])
+    }
+    const nul = baseRepo({ '.env.example': BASE_ENV })
+    put(nul, '.env.example', Buffer.concat([Buffer.from(BASE_ENV), Buffer.from([0])]))
+    expect(findings(nul)).toEqual([{ file: '.env.example', rule: 'name: .env.*' }])
+    const link = baseRepo({ '.env.example': BASE_ENV })
+    unlinkSync(join(link, '.env.example'))
+    symlinkSync('a.txt', join(link, '.env.example'))
+    expect(findings(link)).toEqual([{ file: '.env.example', rule: 'name: .env.*' }])
   })
 })
 

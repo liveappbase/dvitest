@@ -912,7 +912,23 @@ A NEW file (one the merge base does not hold at that path, a file on a commit yo
 included), a link, and a data or config file (`config/secrets.yml`, `credentials.json`, `token.txt`)
 are still stopped by their names: a filled-in template is what the name rule is for. The risk this
 takes: a secret in a shape no pattern knows, in such a source file, now leaves, as it does from a
-source file with any other name. The CONTENT of every other scanned file is read whole, and every string
+source file with any other name. An env template on the merge base is the third exception: when
+the merge base holds `.env.example`, `.env.sample`, `.env.template` or `.env.dist` (any case) at
+that path as a regular file, a changed copy whose bytes are text is not stopped by the `.env.*` rule.
+It gets the pattern scan, and one more check: a line that the merge base's copy does not have and
+that sets a value of 16 or more characters (`NAME=value`, `export NAME="value"`, `NAME: value`; the
+quotes of a value quoted whole, or the trailing `# comment` of an unquoted one, are not counted),
+whatever the name, or that is no setting and no comment and has 16 or more characters (a line of a
+value over many lines), keeps the run here (`content: template value`). So a real `.env` copied over the template stays. A new template, a
+link, and `.env.local` or any other `.env.*` name keep the rule. In a source file (the same source
+extensions, anywhere, as text), an assigned secret that is code is not a credential: its key is a
+code name (`token`, `apiToken`, not `API_TOKEN`), nothing before it on its line is a comment mark or
+a quote, and its value has no quotes and is names joined by dots (`token = said.value.replace(...)`,
+`api_token = settings.github.name`) or one name followed by `(`, with no part that looks random (13
+or more characters of upper case, lower case and digits) or starts like a JSON web token. A quoted
+value, an env-style key, and a `NAME=value` on a line in a comment or a string are still found. The
+risk this takes: such a line inside a string or a comment that began on an earlier line (a
+template literal, a docstring) is read as code. The CONTENT of every other scanned file is read whole, and every string
 in it that looks like a credential (a private key block, a GitHub, GitLab, Slack, npm, Stripe or Google
 token, an AWS key id, a JSON web token, a password in a URL, an assigned secret) is checked: a
 string that is somewhere in the history of the remote ref already (a fake token in a test
@@ -950,13 +966,18 @@ reading (UTF-16 too), sorted, each once; no match gives an empty list. It return
 a value. Each is the lowercase hex sha256 of the UTF-8 encoding of the matched string as it was
 decoded (latin1 or UTF-16), not of the file's raw bytes: compare it only with another
 `secretMatchHashes` result. They are the hashes the send check compares with those of the remote
-ref's history.
+ref's history. Give the file's path as the second argument to read it as the send check reads that
+file: for a source file (its file name decides, and its bytes must be text), an assigned secret
+that is code is left out.
+With no path, every match is in the list, as the send check reads the remote ref's history; the list
+with a path is always part of the list with none.
 
 ```js
 import { readFileSync } from 'node:fs'
 import { secretMatchHashes } from '@liveapp/dvitest'
 
-const hashes = secretMatchHashes(readFileSync('test/fixtures/auth.test.ts'))
+const path = 'test/fixtures/auth.test.ts'
+const hashes = secretMatchHashes(readFileSync(path), path)
 ```
 
 ### The slot and the journal

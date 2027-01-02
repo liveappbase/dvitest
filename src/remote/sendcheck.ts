@@ -36,7 +36,20 @@
 // remote's history has that name already. A new file, a link, a path the base holds as a link or a
 // pointer, and a data or config file (a filled-in template is what the name rule is for) keep every
 // rule. THE RISK, ACCEPTED: a value in a shape no pattern knows, in such a source file, now leaves,
-// as it already did from a source file with any other name. The CONTENT of every other file is
+// as it already did from a source file with any other name. AN ENV TEMPLATE ON THE BASE: a file
+// named `.env.example`, `.env.sample`, `.env.template` or `.env.dist` (any case) that the merge base
+// holds the same way is not stopped by the `.env.*` rule when its bytes are text; a line the base
+// copy does not have that sets a value of 16 or more characters is a finding (`template value`),
+// whatever its key, so a real `.env` copied over the template stays. A new template, a link and
+// other `.env.*` names keep the rule. A VALUE THAT IS CODE: in a source file's text (`sourceName`,
+// any path, and text bytes) an `assigned secret` match is not one when its key is a code name (a
+// lower case letter in it), the text before it on its line has no comment mark and no quote, and its
+// value is unquoted names joined by dots (`said.value.replace`) or a name followed by `(`, with no
+// part that reads as random or starts like a JWT (`codeValue`). It only leaves matches out, so the
+// known set (read with no such case) covers what is left. THE RISK, ACCEPTED: such a line inside a
+// string or a comment that began on an earlier line (a template literal, a docstring) is read as
+// code. Missed in every file, as before: a value in backticks, a prefixed string (`f"..."`,
+// `@"..."`, `r#"..."#`) and `:=`. The CONTENT of every other file is
 // read whole, and EVERY match of every pattern is checked: a matched string that is
 // KNOWN (in some blob reachable from the remote ref: known.ts, sha256 hashes only) is shared
 // already; a NEW one keeps the run here. When a filter makes the stored blob differ from the raw
@@ -178,6 +191,28 @@ const DATA_INSIDE = /\.(json|jsonc|json5|ya?ml|toml|ini|conf|cfg|env|txt|tfvars|
 /** May the wildcard rules pass a file named `name` that the merge base holds as a regular file (its
  *  bytes decide too: `isText`)? */
 const sourceName = (name: string): boolean => SOURCE_FILE.test(name) && !DATA_INSIDE.test(name) && !OTHER_NAMES_ANY_CASE.some((re) => re.test(name))
+
+/** A source file's text: a source name (`sourceName`, wherever the file is) whose bytes are text. In it a secret is a string,
+ *  so an `assigned secret` match whose value is code is not one (`codeValue`). */
+const sourceText = (name: string, bytes: Buffer): boolean => sourceName(name) && isText(bytes)
+
+/** AN ENV TEMPLATE: a file of settings with made-up values, meant to be copied. On the merge base, its name is not a finding;
+ *  a new line with a long value is (`templateValue`). */
+const ENV_TEMPLATE = /^\.env\.(example|sample|template|dist)$/i
+
+/** A line of an env template that sets a value of 16 or more characters (the quotes of a value quoted whole, or the trailing
+ *  comment of an unquoted one, left out), or that is no setting and no comment and has 16 or more characters. */
+function templateValue(line: string): boolean {
+  const t = line.trim()
+  if (t === '' || t.startsWith('#')) return false
+  const m = /^(?:export\s+)?[A-Za-z_][A-Za-z0-9_.-]*\s*[=:]\s*(.*)$/.exec(t)
+  // not a setting (a line of a value over many lines, for one): its length counts
+  if (m === null) return t.replace(/\s/g, '').length >= 16
+  let v = m[1]!.trim()
+  if (v.length >= 2 && (v[0] === '"' || v[0] === "'") && v.endsWith(v[0])) v = v.slice(1, -1)
+  else v = v.replace(/\s+#.*$/, '')
+  return v.length >= 16
+}
 
 const UTF8 = new TextDecoder('utf-8', { fatal: true })
 
@@ -381,13 +416,18 @@ export function literalsIn(text: string): Set<string> {
 /** Every match of the rule `name` (pattern `re`) in `text`, as `matchAll` finds them. `seen`: the
  *  literals the text holds (`literalsIn`), when the caller has them. */
 export function allMatches(name: string, re: RegExp, text: string, seen: Set<string> = literalsIn(text)): string[] {
+  return matchSpans(name, re, text, seen).map((m) => m.text)
+}
+
+/** `allMatches` with where each match ends in `text`. */
+function matchSpans(name: string, re: RegExp, text: string, seen: Set<string>): { text: string; end: number }[] {
   const need = REQUIRED[name]
   if (need !== undefined && !need.some((l) => seen.has(l))) return []
   const a = ANCHORED[name]
-  if (a === undefined) return [...text.matchAll(new RegExp(re.source, `${re.flags.replace('g', '')}g`))].map((m) => m[0])
+  if (a === undefined) return [...text.matchAll(new RegExp(re.source, `${re.flags.replace('g', '')}g`))].map((m) => ({ text: m[0], end: m.index + m[0].length }))
   const sticky = new RegExp(re.source, `${re.flags.replace(/[gy]/g, '')}y`)
   const anchor = new RegExp(a.anchor.source, a.anchor.flags)
-  const out: string[] = []
+  const out: { text: string; end: number }[] = []
   let from = 0
   for (let m = anchor.exec(text); m !== null; m = anchor.exec(text)) {
     let s = m.index
@@ -399,7 +439,7 @@ export function allMatches(name: string, re: RegExp, text: string, seen: Set<str
     sticky.lastIndex = s
     const hit = sticky.exec(text)
     if (hit !== null && hit[0].length > 0) {
-      out.push(hit[0])
+      out.push({ text: hit[0], end: sticky.lastIndex })
       from = sticky.lastIndex
       anchor.lastIndex = from
     }
@@ -410,16 +450,45 @@ export function allMatches(name: string, re: RegExp, text: string, seen: Set<str
 /** The sha256 of a matched string: what the known set holds, never the string. */
 const hashOf = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
 
-/** EVERY match of every pattern in every text of `buf`, as hashes, by rule (in pattern order). */
-export function matchesOf(buf: Buffer): Map<string, Set<string>> {
+/** THE VALUE OF AN `assigned secret` MATCH, and whether it was quoted. */
+const ASSIGNED_VALUE = /^([A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY)[A-Za-z0-9_]*)["']?\s*[:=]\s*(['"]?)([A-Za-z0-9/+_.=-]{16,})$/i
+/** Names joined by dots (`said.value.replace`), or one name. */
+const NAMES = /^[A-Za-z_]\w{0,31}(?:\.[A-Za-z_]\w{0,31})*$/
+/** A part that reads as random, not as a name: 13 or more characters with upper case, lower case and a digit. */
+const RANDOM = (part: string): boolean => part.length >= 13 && /[A-Z]/.test(part) && /[a-z]/.test(part) && /[0-9]/.test(part)
+
+/** Whether an `assigned secret` match in a source file's text is code. ALL must hold: its key is a code name (it has a lower
+ *  case letter: `token`, `apiToken`, not `API_TOKEN`); the text before it on its line has no comment mark and no quote at all
+ *  (so it is not env text in a comment or a string on that line, whatever quote came first); its value is not quoted; it is names joined by dots (two or more)
+ *  or a name the text goes on from with `(` (a call); no part reads as random (`RANDOM`) or starts like a JWT (`eyJ`).
+ *  `before`: the text of the match's line before it; `next`: the character after it. */
+function codeValue(match: string, before: string, next: string | undefined): boolean {
+  const m = ASSIGNED_VALUE.exec(match)
+  if (m === null || m[2] !== '' || !/[a-z]/.test(m[1]!)) return false
+  if (/\/\/|\/\*|#|^\s*\*|['"`]/.test(before)) return false
+  const value = m[3]!
+  if (!NAMES.test(value)) return false
+  const parts = value.split('.')
+  if (parts.some((p) => RANDOM(p) || p.startsWith('eyJ'))) return false
+  return parts.length >= 2 || next === '('
+}
+
+/** EVERY match of every pattern in every text of `buf`, as hashes, by rule (in pattern order). `code`: the bytes are a source
+ *  file's text (`sourceText`), so an `assigned secret` match whose value is code (`codeValue`) is left out. It only leaves
+ *  matches out, so what it gives is a subset of what it gives with no `code`: the known set, built with none, covers it. */
+export function matchesOf(buf: Buffer, code = false): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>()
   for (const text of textsOf(buf)) {
     const seen = literalsIn(text)
     for (const [name, re] of EVERY) {
-      for (const m of allMatches(name, re, text, seen)) {
+      for (const m of matchSpans(name, re, text, seen)) {
+        if (code && name === 'assigned secret') {
+          const start = m.end - m.text.length
+          if (codeValue(m.text, text.slice(text.lastIndexOf('\n', start - 1) + 1, start), text[m.end])) continue
+        }
         let set = out.get(name)
         if (set === undefined) out.set(name, (set = new Set()))
-        set.add(hashOf(m))
+        set.add(hashOf(m.text))
       }
     }
   }
@@ -435,8 +504,9 @@ function* hashesOf(buf: Buffer): Generator<string> {
  *  check finds them. Sorted, each once. Hashes only, never a value. EACH IS the lowercase hex sha256
  *  of the UTF-8 encoding of the matched string AS DECODED (latin1 or UTF-16), not of the raw bytes:
  *  compare it only with another `secretMatchHashes` result (the send check compares the same). */
-export function secretMatchHashes(bytes: Buffer): string[] {
-  return [...new Set(hashesOf(bytes))].sort()
+export function secretMatchHashes(bytes: Buffer, path?: string): string[] {
+  const code = typeof path === 'string' && sourceText(basename(path), bytes)
+  return [...new Set([...matchesOf(bytes, code).values()].flatMap((set) => [...set]))].sort()
 }
 
 /** One staged copy as git keeps it: its mode, and the id of its blob. */
@@ -574,7 +644,7 @@ function verifiedLfs(store: string, root: string, cands: readonly Entry[], at: M
  *  (filters, eol rules), written into the run's own `objects` folder (never the store);
  *  `filtered`: the copies whose stored blob is not their raw bytes (their stored form is scanned
  *  too). A copy not scanned is the base's blob. */
-function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string, objects: string): { raw: Entry[]; entries: Entry[]; scan: string[]; filtered: Map<string, string>; onBase: Set<string> } {
+function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, store: string, objects: string): { raw: Entry[]; entries: Entry[]; scan: string[]; filtered: Map<string, string>; onBase: Map<string, string> } {
   const raw = rawEntriesOf(list, root)
   const { at, regular } = list.base === null ? { at: new Map<string, string>(), regular: new Set<string>() } : treeOf(store, list.base)
   const differ = raw.filter((e) => at.get(e.rel) !== e.sha)
@@ -599,8 +669,8 @@ function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, st
     filtered.set(e.rel, id)
     return { ...e, sha: id }
   })
-  // the paths the base holds as a regular file that is not an LFS pointer: their NAME is the remote's already
-  const onBase = new Set(scanned.filter((e) => regular.has(e.rel) && !pointers.has(e.rel)).map((e) => e.rel))
+  // the paths the base holds as a regular file that is not an LFS pointer (their NAME is the remote's already), each with its base blob
+  const onBase = new Map(scanned.filter((e) => regular.has(e.rel) && !pointers.has(e.rel)).map((e) => [e.rel, at.get(e.rel)!] as const))
   return { raw, entries, scan: scanned.map((e) => e.rel), filtered, onBase }
 }
 
@@ -608,10 +678,11 @@ function staged(list: Pick<SendList, 'top' | 'files' | 'base'>, root: string, st
  *  matches of its content (and of its stored blob, when a filter changed it). */
 type Scanned = { rel: string; rule: string } | { rel: string; matches: Map<string, Set<string>> }
 
-function scanOne(rel: string, root: string, store: string, objects: string, storedId: string | undefined, onBase: boolean): Scanned {
+function scanOne(rel: string, root: string, store: string, objects: string, storedId: string | undefined, baseId: string | undefined): Scanned {
   const name = basename(rel)
-  const passable = docName(name) || (onBase && sourceName(name))
-  const byName = DENY_NAMES.find(([label, re]) => re.test(name) && !(passable && DOC_NAME_RULES.has(label)))
+  const passable = docName(name) || (baseId !== undefined && sourceName(name))
+  const template = baseId !== undefined && ENV_TEMPLATE.test(name)
+  const byName = DENY_NAMES.find(([label, re]) => re.test(name) && !(passable && DOC_NAME_RULES.has(label)) && !(template && label === '.env.*'))
   if (byName !== undefined) return { rel, rule: `name: ${byName[0]}` }
   // the wildcard rule a passable name meets: it still applies to a link, and to bytes that are not text
   const wildcard = passable ? DENY_NAMES.find(([label, re]) => DOC_NAME_RULES.has(label) && re.test(name))?.[0] : undefined
@@ -619,12 +690,20 @@ function scanOne(rel: string, root: string, store: string, objects: string, stor
   try {
     const st = lstatSync(path)
     if (wildcard !== undefined && !st.isFile()) return { rel, rule: `name: ${wildcard}` }
+    if (template && !st.isFile()) return { rel, rule: 'name: .env.*' }
     if (st.isSymbolicLink()) return { rel, matches: matchesOf(Buffer.from(readlinkSync(path, 'buffer'))) }
     if (!st.isFile()) return { rel, matches: new Map() }
     if (st.size > SCAN_MAX_BYTES) return { rel, rule: `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` }
     const bytes = readAll(path, st.size)
     if (wildcard !== undefined && !isText(bytes)) return { rel, rule: `name: ${wildcard}` }
-    const matches = matchesOf(bytes)
+    if (template) {
+      if (!isText(bytes)) return { rel, rule: 'name: .env.*' }
+      const base = execFileSync('git', ['--git-dir', store, 'cat-file', 'blob', baseId!], { env: ownEnv({}), maxBuffer: SCAN_MAX_BYTES + 1024, stdio: ['ignore', 'pipe', 'ignore'] })
+      const had = new Set(base.toString('utf8').split(/\r\n|\r|\n/))
+      if (bytes.toString('utf8').split(/\r\n|\r|\n/).some((l) => !had.has(l) && templateValue(l))) return { rel, rule: 'content: template value' }
+    }
+    const code = sourceText(name, bytes)
+    const matches = matchesOf(bytes, code)
     if (storedId !== undefined) {
       // the blob that is sent as history is the stored form: it is read too
       // it is in the run's own folder, or the store's (the base's own)
@@ -632,7 +711,7 @@ function scanOne(rel: string, root: string, store: string, objects: string, stor
       const size = Number(ownGit(store, ['cat-file', '-s', storedId], { env }).trim())
       if (size > SCAN_MAX_BYTES) return { rel, rule: `content: too big to scan (over ${SCAN_MAX_BYTES / 1024 / 1024} MB)` }
       const blob = execFileSync('git', ['--git-dir', store, 'cat-file', 'blob', storedId], { env: ownEnv(env), maxBuffer: SCAN_MAX_BYTES + 1024, stdio: ['ignore', 'pipe', 'ignore'] })
-      for (const [rule, set] of matchesOf(blob)) {
+      for (const [rule, set] of matchesOf(blob, code && isText(blob))) {
         const into = matches.get(rule)
         if (into === undefined) matches.set(rule, set)
         else for (const h of set) into.add(h)
@@ -654,8 +733,8 @@ interface ScanResult {
 /** The findings of the files `scan`, read from `root` (the staged copy): a name rule, an unreadable
  *  or too big file, and a matched string that is NOT KNOWN on the remote ref (`remote`; none: every
  *  match is new). The known set is read only when there is a match to check. */
-function scanFiles(scan: readonly string[], root: string, store: string, objects: string, filtered: Map<string, string>, onBase: ReadonlySet<string>, remote: string | null, cache: string): ScanResult {
-  const scanned = scan.map((rel) => scanOne(rel, root, store, objects, filtered.get(rel), onBase.has(rel)))
+function scanFiles(scan: readonly string[], root: string, store: string, objects: string, filtered: Map<string, string>, onBase: ReadonlyMap<string, string>, remote: string | null, cache: string): ScanResult {
+  const scanned = scan.map((rel) => scanOne(rel, root, store, objects, filtered.get(rel), onBase.get(rel)))
   let known: Set<string> | null = null
   let stats: KnownBuild | null = null
   let knownError: string | null = null
